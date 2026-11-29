@@ -5115,9 +5115,9 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             if bootstrap and original_positive and cold_native_writer is False:
                 # The ordinary MATH-14 closeout includes both retained 18s lane reservations.
                 aggregate_cpu_ns = 88_000_000_000
-            if original_positive and selected_math == "MATH-06" and cold_native_writer is False:
-                # Hosted MATH-06 reached AGENT_ORCH1 readback at 52.265625s.
-                # Keep 36s reserved and allow more than the observed hosted tail through closeout.
+            if original_positive and selected_math in ("MATH-06", "MATH-07") and cold_native_writer is False:
+                # Hosted MATH-06 used 52.265625s at AGENT_ORCH1 acceptance readback.
+                # Hosted MATH-07 used 53.09375s at SVC1 ACK readback. Keep 36s reserved through closeout.
                 aggregate_cpu_ns = 104_000_000_000
             if selected_math == "MATH-21" and review_cut is None:
                 # 36s retained + 51.546875s at PRETRADE1 + 2.5 times the 7.59375s local tail.
