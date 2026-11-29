@@ -78,6 +78,7 @@ PRODUCTION_NAMES = (
     "evidence.py",
     "evidence_execution.py",
     "model_risk.py",
+    "probability_model.py",
     "quantum_benchmark.py",
     "llm_gateway.py",
     "existing_owner_projection.py",

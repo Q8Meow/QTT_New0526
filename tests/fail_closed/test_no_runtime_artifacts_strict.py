@@ -258,6 +258,31 @@ def test_scanner_rejects_static_blocked_action_code(tmp_path):
     assert any("subprocess git clone" in violation for violation in violations)
     assert any("order execution call" in violation for violation in violations)
     assert any("model predict call" in violation for violation in violations)
+    _assert_lp04_offline_parity_boundary()
+
+
+def _assert_lp04_offline_parity_boundary() -> None:
+    relative = Path(
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/probability_model.py"
+    )
+    source = (Path(__file__).resolve().parents[2] / relative).read_text(encoding="utf-8")
+    enabled = ["forbid_neural_inference"]
+    assert scanner._scan_python_content(relative, source, enabled) == []
+    call = "native_sigmoid = sigmoid.predict(native_margins)"
+    assert source.count(call) == 1
+    variants = (
+        source.replace(call, call + "\n        sigmoid.predict(native_margins)"),
+        source.replace(call, "native_predict = sigmoid.predict\n        native_sigmoid = native_predict(native_margins)"),
+        source.replace(call, "sigmoid = replacement\n        " + call),
+        source + "\n\ndef runtime_score(model, row):\n    return model.predict(row)\n",
+        source + "\n\ndef skip_native_environment():\n    return _fit_regression_parameters((), ())\n",
+        source.replace("verify_probability_model_environment(samples.scope.environment_ref)", "pass", 1),
+    )
+    for changed in variants:
+        failures = scanner._scan_python_content(relative, changed, enabled)
+        assert any("LP04 offline parity call boundary differs" in failure for failure in failures)
+    wrong_path = scanner._scan_python_content(relative.with_name("adjacent_model.py"), source, enabled)
+    assert any("forbidden model predict call" in failure for failure in wrong_path)
 
 
 def test_scanner_rejects_static_source_acceptance_and_connector_binding(tmp_path):

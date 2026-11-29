@@ -3986,6 +3986,7 @@ def test_s1_pit_data_phase_a_contract_matrix(case: PITCase) -> None:
     case.run()
     if case.name == 'kalshi':
         _assert_lp02_kalshi_native_translation()
+        _exercise_lp04_kalshi_terminal_schedule()
     if case.name == 'gemini':
         _assert_lp02_gemini_native_translation()
     if case.name == 'polymarket_retail':
@@ -3993,17 +3994,12 @@ def test_s1_pit_data_phase_a_contract_matrix(case: PITCase) -> None:
         _assert_lp02_retail_native_translation()
 
 
-def _assert_lp02_kalshi_native_translation():
-    """Declared synthetic originals; expected fields and lattice are independent."""
-    import base64
-    from decimal import Inexact, localcontext
+def _lp02_kalshi_seed():
+    """Shared synthetic Kalshi book, source binding and registered stream request."""
     from src.qtt.stage1_prediction_markets.market_data_ingest import adapter as owner
     from src.qtt.stage1_prediction_markets.market_data_ingest.binding import PublicMetadataSnapshotV1
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.context import _native_utc_nanoseconds
-    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
-    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import PublicNativeObservationV1, _public_identity_v1
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.source_policy import PublicDataSourceBindingV1
-    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.point_in_time import PITEventKindV2
 
     contract = _contract_by_value('KALSHI_US_DCM_DIRECT')
     wall = _native_utc_nanoseconds((_T0 + timedelta(seconds=1)).isoformat())
@@ -4047,6 +4043,19 @@ def _assert_lp02_kalshi_native_translation():
         contract.source_contract_version, ('SYNTHETIC-TICKER',), None, None, binding.binding_id,
         (metadata.metadata_id,), 'SYNTHETIC::CAPTURE_REQUEST',
         {'id': 1, 'cmd': 'subscribe', 'params': {'channels': ['orderbook_delta'], 'market_tickers': ['SYNTHETIC-TICKER']}})
+    return contract, binding, metadata, request, wall
+
+
+def _assert_lp02_kalshi_native_translation():
+    """Declared synthetic originals; expected fields and lattice are independent."""
+    import base64
+    from decimal import Inexact, localcontext
+    from src.qtt.stage1_prediction_markets.market_data_ingest import adapter as owner
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import PublicNativeObservationV1, _public_identity_v1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.point_in_time import PITEventKindV2
+
+    contract, binding, metadata, request, wall = _lp02_kalshi_seed()
     context = dict(request=request, contract=contract, wall_clock_source_id='SYNTHETIC::CLOCK')
 
     def translate(payload, *, selected=binding, selected_metadata=metadata, ordinal=1):
@@ -4730,6 +4739,306 @@ def _assert_lp02_kalshi_metadata(contract,source,metadata,stream_request,wall):
     assert successor_request.metadata_refs==(successors[0].metadata_id,)
     assert metadata.price_bands!=successors[0].price_bands and metadata.generation+1==successors[0].generation
     return source,metadata,requests,tuple(json.dumps(body).encode() for body in bodies)
+
+
+def _exercise_lp04_kalshi_terminal_schedule(callback=None, *, secondary=False, no_void=False):
+    """Publish same-market prospective revisions and exercise their original forecast cuts."""
+    import time
+
+    from src.qtt.stage1_prediction_markets.market_data_ingest.binding import (
+        KALSHI_SCHEDULE_FIELD_V1, KALSHI_SCHEDULE_POINTER_V1, KALSHI_SCHEDULE_UNIT_V1,
+    )
+    from src.qtt.stage1_prediction_markets.orderbook_event_state_snapshot import handoff
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.context import _native_utc_nanoseconds
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        resolve_public_terminal_feature_input_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.point_in_time import (
+        PITDataContractErrorV1, PITReasonCodeV1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import (
+        PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import (
+        _create_synthetic_public_storage_root_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.source_policy import (
+        resolve_public_contractual_settlement_v1,
+    )
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_b import test_service_operations
+
+    contract, source, metadata, request, anchor_ns = _lp02_kalshi_seed()
+    anchor = _T0 + timedelta(seconds=1)
+    expiry = anchor_ns + 60_000_000_000
+    metadata = replace(metadata, price_bands=(("0", "1", "0.01"),))
+    source = replace(
+        source,
+        field_bindings=(*tuple(
+            (row[0], row[1], "USD_PER_CONTRACT" if row[0] in {"yes_price", "no_price"} else row[2], *row[3:])
+            for row in source.field_bindings
+        ), *(
+            (name, wire, "DECLARED_NATIVE_UNIT", source.original_evidence_refs[0], pointer, "EXACT_IDENTITY")
+            for name, wire, pointer in (
+                ("control_id", "INTEGER", "/id"),
+                ("control_sid", "INTEGER", "/msg/sid"),
+                ("control_channel", "STRING", "/msg/channel"),
+            )
+        ), (
+            KALSHI_SCHEDULE_FIELD_V1, "STRING", KALSHI_SCHEDULE_UNIT_V1, source.original_evidence_refs[0],
+            KALSHI_SCHEDULE_POINTER_V1, "EXACT_RFC3339",
+        )),
+    )
+    source, metadata, catalog, bodies = _assert_lp02_kalshi_metadata(contract, source, metadata, request, anchor_ns)
+    schedule_use = {
+        "consumer_id": PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1,
+        "schedule_pointer": KALSHI_SCHEDULE_POINTER_V1,
+        "feature_pack_id": "TVP-01",
+        "lead_bucket": "LEAD_1H",
+        "use_limit": "US-01",
+        "terms_version": "SYN::LP04_BINARY_TERMS_V1",
+        "maximum_feature_age_ns": 5_000_000_000,
+    }
+    early_schedule = (anchor + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    yes_level, no_level = (("0.42", "18"), ("0.54", "12")) if secondary else (("0.45", "30"), ("0.53", "10"))
+    original_book = []
+
+    def capture(name, schedule, inspection, *, delay=0, release_delay_ns=0, entitled=True, settled=False,
+                previous_schedule=None, documentary_schedule=True, store=None, with_book=True,
+                book_levels=None, lead="LEAD_1H"):
+        selected_source = replace(
+            source, permitted_consumer_ids=(*source.permitted_consumer_ids, PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1)
+            if entitled else source.permitted_consumer_ids,
+        )
+        market = json.loads(bodies[0])
+        market["market"][KALSHI_SCHEDULE_FIELD_V1] = schedule
+        market["market"]["close_time"] = "2026-08-30T12:45:01Z"
+        catalog_bodies = (json.dumps(market).encode(), *bodies[1:])
+        selected_catalog = catalog
+        if previous_schedule is not None:
+            previous_market = json.loads(catalog_bodies[0])
+            previous_market["market"][KALSHI_SCHEDULE_FIELD_V1] = previous_schedule
+            catalog_bodies = (json.dumps(previous_market).encode(), *bodies[1:], catalog_bodies[0])
+            selected_catalog = (*catalog, replace(catalog[0], request_id="SYN::LP04_SCHEDULE_REMOVED"))
+        requests = tuple(
+            replace(row, capture_request_ref=f"SYN::LP04_TERMINAL::{name}")
+            for row in (*selected_catalog, request)
+        )
+        moment = anchor + timedelta(seconds=delay)
+        if settled:
+            selected_source = replace(selected_source, known_at_ns=_native_utc_nanoseconds(moment.isoformat()))
+        selected_yes, selected_no = (yes_level, no_level) if book_levels is None else book_levels
+        frames = tuple(json.dumps(row) for row in (
+            {"type": "subscribed", "id": 1, "msg": {"sid": 7, "channel": "orderbook_delta"}},
+            {"type": "orderbook_snapshot", "sid": 7, "seq": 1, "msg": {
+                "market_ticker": metadata.instrument_id, "yes_dollars_fp": [selected_yes],
+                "no_dollars_fp": [selected_no], "ts": (moment - timedelta(seconds=1)).isoformat(),
+            }},
+        ))
+        if not with_book:
+            frames = frames[:1]  # Acknowledged subscription with no committed book event.
+        terminal_case = {
+            "moment": moment, "terms_expires_ns": expiry,
+            "schedule_use": {**schedule_use, "lead_bucket": lead} if documentary_schedule else None, "no_void": no_void,
+            "terms_reviewed_at": anchor, "monotonic_start": 10_000_000_000 + delay * 1_000_000_000,
+            "release_delay_ns": release_delay_ns, "inspect": inspection,
+            "storage_root": inventory_root if store is None else store,
+        }
+        term_case = {"rules": None}
+        if settled:
+            term_case["settlement_outcome"] = "YES"
+        _assert_lp02_publication_service(
+            contract, selected_source, metadata, requests, catalog_bodies, frames,
+            fee_case=term_case, terminal_case=terminal_case,
+        )
+
+    def context_for(entry, moment=anchor):
+        state, = entry[3].values()
+        return replace(
+            test_service_operations._context(), context_id="SYN::LP04_TERMINAL_SOURCE_CONTEXT",
+            as_of=moment, observed_at=moment, source_epoch_id=entry[10], input_version=entry[11],
+            maximum_age=timedelta(seconds=10),
+            scope=test_service_operations.ComputationScopeV1(
+                state.market_id, state.profile_id.value, metadata.event_id_or_none, state.instrument_id,
+                "MODE_CONTEXT::CONTRACT_ONLY", state.state_id,
+            ),
+        )
+
+    def deny(handle, context, reason, fragment, *, schedule=None, lead="LEAD_1H"):
+        with pytest.raises(PITDataContractErrorV1, match=fragment) as caught:
+            resolve_public_terminal_feature_input_v1(
+                publication=handle, context=context, schedule_publication=schedule, lead_bucket=lead,
+            )
+        assert caught.value.pit_reason_code is reason
+
+    def early(handle, entry, permission):
+        context = context_for(entry)
+        original = resolve_public_terminal_feature_input_v1(publication=handle, context=context)
+        assert original.book_available_ns == original.schedule_available_ns == original.decision_anchor_ns == anchor_ns
+        assert original.scheduled_resolution_ns == anchor_ns + 3_600_000_000_000
+        expected = ("0.42", "0.46", "18", "12") if secondary else ("0.45", "0.47", "30", "10")
+        assert (original.yes_bid, original.yes_ask, original.bid_contracts, original.ask_contracts,
+                original.tick, original.payout) == (*expected, "0.01", "1")
+        assert original.provenance == "SYNTHETIC_CONFORMANCE_ONLY"
+        assert original.lead_bucket == "LEAD_1H"
+        assert (original.no_void_proof_ref is not None) is no_void
+        assert original.expires_at_ns == anchor_ns + schedule_use["maximum_feature_age_ns"]
+        revision, = entry[16]
+        assert revision.native_time == early_schedule and revision.observation_ref == original.schedule_observation_ref
+        assert entry[7].typed_payload.commit_evidence["prospective_schedule_revisions_json"] == deterministic_json((revision,))
+        if callback is not None:
+            callback(handle, context)
+            return
+        original_book.append((handle, context))
+        with pytest.raises(ComputationControlPlaneError, match="original completed issuance"):
+            handoff._require_public_publication_handle_v1(publication=handle, native_only=True)
+        deny(object.__new__(type(handle)), context, PITReasonCodeV1.PIT_RIGHTS_NOT_ADMITTED, "original publication")
+        deny(handle, context, PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "outside the frozen roster", lead="LEAD_2H")
+        deny(handle, context, PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "unavailable under the original",
+             lead="LEAD_6H")
+        with pytest.MonkeyPatch.context() as cache:
+            cache.delitem(handoff._PUBLIC_TERMINAL_ROOT_ROSTERS_V1,
+                          handoff._public_terminal_storage_key_v1(inventory_root))
+            deny(handle, context, PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "complete original terminal")
+        with pytest.raises(ComputationControlPlaneError, match="final"):
+            resolve_public_contractual_settlement_v1(
+                metadata=entry[4][0], translations=(), known_as_of_ns=anchor_ns,
+                effective_at_ns=anchor_ns, position_outcome="YES",
+            )
+        corrected_at = anchor + timedelta(seconds=1)
+        corrected_time = (corrected_at + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def corrected(late_handle, late_entry, _permission):
+            deny(handle, context, PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "after the decision cutoff",
+                 schedule=late_handle)
+            reread = resolve_public_terminal_feature_input_v1(publication=handle, context=context)
+            assert reread == original
+            newer = resolve_public_terminal_feature_input_v1(
+                publication=handle, context=context_for(entry, corrected_at), schedule_publication=late_handle,
+            )
+            assert resolve_public_terminal_feature_input_v1(
+                publication=handle, context=context_for(entry, corrected_at),
+            ) == newer
+            assert newer.scheduled_resolution_ns == original.scheduled_resolution_ns + 1_000_000_000
+            assert newer.schedule_revision != original.schedule_revision and newer.schedule_observation_ref != original.schedule_observation_ref
+            assert newer.book_available_ns == original.book_available_ns < newer.schedule_available_ns
+            assert newer.book_publication_ref == original.book_publication_ref
+            assert newer.schedule_publication_ref == late_entry[7].record_id != original.schedule_publication_ref
+            assert newer.terms_ref == original.terms_ref
+            with pytest.MonkeyPatch.context() as clock:
+                clock.setattr(time, "time_ns", lambda: original.expires_at_ns)
+                deny(handle, context, PITReasonCodeV1.PIT_FRESHNESS_EXPIRED, "accepted use interval")
+            permission._failed = True
+            try:
+                deny(handle, context, PITReasonCodeV1.PIT_RIGHTS_NOT_ADMITTED, "permission changed")
+            finally:
+                permission._failed = False
+
+        capture("CORRECTION", corrected_time, corrected, delay=1, with_book=False)
+
+        def settled_label(label_handle, label_entry, _permission):
+            label_at = anchor + timedelta(seconds=2)
+            label_ns = _native_utc_nanoseconds(label_at.isoformat())
+            assert label_entry[17][0] == label_ns
+            kwargs = dict(metadata=label_entry[4][0], translations=(),
+                          effective_at_ns=label_ns, position_outcome="YES")
+            with pytest.raises(ComputationControlPlaneError, match="metadata unavailable"):
+                resolve_public_contractual_settlement_v1(**kwargs, known_as_of_ns=anchor_ns)
+            label = resolve_public_contractual_settlement_v1(**kwargs, known_as_of_ns=label_ns)
+            assert label["value_per_contract"] == "1"
+            deny(label_handle, context_for(label_entry, label_at), PITReasonCodeV1.PIT_LIFECYCLE_BLOCKED,
+                 "unresolved open contract")
+            assert resolve_public_terminal_feature_input_v1(publication=handle, context=context) == original
+
+        capture("LABEL", early_schedule, settled_label, delay=2, settled=True)
+
+    def make_inventory(directory, name):
+        path = Path(directory).resolve() / f"terminal-{name}.db"
+        path.touch()
+        return _create_synthetic_public_storage_root_v1(
+            database_path=path, root_ref="SYN::SCALAR_ROOT", expires_at_ns=expiry,
+        )
+
+    def prepare_latest(old_handle, old_entry, _permission, *, store):
+        next_anchor = anchor + timedelta(seconds=1)
+        next_schedule = (next_anchor + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def latest(handle, entry, _permission):
+            context = context_for(entry, next_anchor)
+            deny(old_handle, context_for(old_entry, next_anchor), PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                 "book is not the latest", schedule=handle)
+            deny(handle, context, PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                 "schedule is not the latest", schedule=old_handle)
+            selected = resolve_public_terminal_feature_input_v1(publication=handle, context=context)
+            assert selected.yes_bid == "0.43" and selected.yes_ask == "0.48"
+            assert selected.book_publication_ref == selected.schedule_publication_ref == entry[7].record_id
+            with pytest.MonkeyPatch.context() as cache:
+                cache.delitem(handoff._PUBLIC_PUBLICATION_HANDLES_V1, id(handle))
+                deny(old_handle, context_for(old_entry, next_anchor), PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                     "complete original terminal")
+            tie_schedule = (next_anchor + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            capture("CONFLICTING_SCHEDULE", tie_schedule, lambda _handle, _entry, _permission: deny(
+                handle, context, PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "conflicting latest terminal schedule",
+            ), delay=1, with_book=False, store=store)
+            capture("CONFLICTING_BOOK", next_schedule, lambda _handle, _entry, _permission: deny(
+                handle, context, PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "conflicting latest terminal book",
+            ), delay=1, store=store, book_levels=(("0.41", "29"), ("0.52", "10")))
+
+        capture("LATEST", next_schedule, latest, delay=1, store=store,
+                book_levels=(("0.43", "31"), ("0.52", "10")))
+
+    with TemporaryDirectory() as directory:
+        inventory_root = make_inventory(directory, "history")
+        capture("EARLY", early_schedule, early)
+        if callback is None:
+            # A new synthetic capability can write another admitted capture to
+            # this file. The persisted older issuances cannot recreate its
+            # missing original owner-release inventory.
+            reissued = _create_synthetic_public_storage_root_v1(
+                database_path=inventory_root.path, root_ref=inventory_root.root_ref, expires_at_ns=expiry,
+            )
+            def cold_reissued(handle, entry, _permission):
+                deny(handle, context_for(entry), PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "complete original terminal")
+                (prior, context), = original_book
+                deny(prior, context, PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "complete original terminal")
+
+            capture("COLD_REISSUED", early_schedule, cold_reissued, store=reissued)
+            capture("NULL", None, lambda handle, entry, _: deny(
+                handle, context_for(entry), PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "prospective scheduled resolution",
+            ), previous_schedule=early_schedule, store=make_inventory(directory, "null"))
+            capture("UNENTITLED", early_schedule, lambda handle, entry, _: deny(
+                handle, context_for(entry), PITReasonCodeV1.PIT_RIGHTS_NOT_ADMITTED, "does not permit terminal research",
+            ), entitled=False, store=make_inventory(directory, "unentitled"))
+            capture("MISSING_SCHEDULE_TERMS", early_schedule, lambda handle, entry, _: deny(
+                handle, context_for(entry), PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "accepted terminal schedule terms",
+            ), documentary_schedule=False, store=make_inventory(directory, "missing-terms"))
+
+            def late_release(handle, entry, _permission):
+                assert entry[8] == anchor_ns and entry[17][0] == anchor_ns + 1
+                assert _native_utc_nanoseconds(entry[7].recorded_at.isoformat()) == anchor_ns
+                deny(handle, context_for(entry), PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE, "after the decision cutoff")
+
+            capture("LATE_RELEASE", early_schedule, late_release, release_delay_ns=1,
+                    store=make_inventory(directory, "late-release"))
+            latest_store = make_inventory(directory, "latest")
+            capture("OLD", early_schedule, lambda handle, entry, permission: prepare_latest(
+                handle, entry, permission, store=latest_store,
+            ), store=latest_store)
+
+            def six_hour(handle, entry, _permission):
+                proof = resolve_public_terminal_feature_input_v1(
+                    publication=handle, context=context_for(entry), lead_bucket="LEAD_6H",
+                )
+                assert proof.lead_bucket == "LEAD_6H"
+                assert proof.scheduled_resolution_ns - proof.decision_anchor_ns == 6 * 3_600_000_000_000
+                with pytest.MonkeyPatch.context() as clock:
+                    clock.setattr(time, "time_ns", lambda: anchor_ns + 1_000)
+                    deny(handle, context_for(entry, anchor + timedelta(microseconds=1)),
+                         PITReasonCodeV1.PIT_ANCHOR_REQUIRED, "exact declared lead", lead="LEAD_6H")
+
+            capture("SIX_HOUR", (anchor + timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ"), six_hour,
+                    lead="LEAD_6H", store=make_inventory(directory, "six-hour"))
 
 
 def _assert_lp02_native_candidate_record(translation, contract, metadata):
@@ -21705,7 +22014,7 @@ def _assert_lp02_https_deadline(permission,request):
                 session.close_v1()
 
 
-def _assert_lp02_publication_service(contract,source_binding,metadata,requests,http_bodies,ws_bodies,*,expected_price=None,expected_book=None,expected_lifecycle_blocked=False,expected_reference=None,expected_preliminary='UNSELECTED',expected_sequence_unavailable=False,fee_case=None,expected_capture_denial=None,separate_refresh_sources=False,continuity_failure=None,exercise_https_deadline=False):
+def _assert_lp02_publication_service(contract,source_binding,metadata,requests,http_bodies,ws_bodies,*,expected_price=None,expected_book=None,expected_lifecycle_blocked=False,expected_reference=None,expected_preliminary='UNSELECTED',expected_sequence_unavailable=False,fee_case=None,expected_capture_denial=None,separate_refresh_sources=False,continuity_failure=None,exercise_https_deadline=False,terminal_case=None):
     """Original synthetic transport through real file commits, issuance and service."""
     import time
     from types import MappingProxyType, SimpleNamespace
@@ -21723,8 +22032,8 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
     from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_b.test_service_operations import (
         _assert_lp02_scalar_service, _assert_lp02_book_services)
 
-    wall=_native_utc_nanoseconds((_T0+timedelta(seconds=1)).isoformat())
-    moment=_T0+timedelta(seconds=1)
+    moment=(_T0+timedelta(seconds=1) if terminal_case is None else terminal_case['moment'])
+    wall=_native_utc_nanoseconds(moment.isoformat())
     operations=tuple(dict.fromkeys(row.operation_id for row in requests))
     authenticated=any(op in {'K_WS','P_WS'} for op in operations)
     account_required=authenticated or fee_case is not None
@@ -21741,7 +22050,8 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
     capture=PublicCaptureRequestV1(requests[0].capture_request_ref,scope,(source_binding.binding_id,),
         'SYN::SCALAR_ACCOUNT_QUALIFICATION' if account_required else None,wall+45_000_000_000,operations,
         (metadata.instrument_id,),'SYN::SCALAR_SESSION','PHASE_A_PUBLIC_CAPTURE')
-    _,review,review_facts,declaration=_source_use_action_proposals(moment)
+    _,review,review_facts,declaration=_source_use_action_proposals(
+        moment if terminal_case is None else terminal_case['terms_reviewed_at'])
     qualified=()
     additional_sources=()
     if fee_case is not None:
@@ -21754,7 +22064,8 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
             (row[0],row[1],'quantity_increment_or_none',row[3]) if row[1].endswith('/quantityIncrement') else row
             for row in metadata.field_lineage))
         account_facts=dict(account_scope_ref=scope.account_scope_ref_or_none,product_scope_ref='BINARY',
-            effective_from_ns=0,effective_until_ns=wall+60_000_000_000,generation=1,
+            effective_from_ns=0,effective_until_ns=(wall+60_000_000_000 if terminal_case is None
+                else terminal_case['terms_expires_ns']),generation=1,
             fee_profile_id_or_none='SYN::HYPOTHETICAL_FEE_PROFILE',balance_increment_text_or_none='0.01',
             maker_tier_or_none=None,taker_tier_or_none=None,promotion_eligibility_or_none=None,
             limitations=['SYNTHETIC_ACCOUNT_NOT_NATIVE_QUALIFIED'])
@@ -21762,13 +22073,18 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
             event_id_or_none=metadata.event_id_or_none,series_id_or_none=metadata.series_id_or_none,
             product_class=metadata.product_class,price_orientation=metadata.price_orientation,
             payout_amount_or_none=metadata.payout_amount_or_none,payout_basis_or_none=metadata.payout_basis_or_none,
-            effective_from_ns=0,effective_until_ns=wall+60_000_000_000,generation=1,
+            effective_from_ns=0,effective_until_ns=(wall+60_000_000_000 if terminal_case is None
+                else terminal_case['terms_expires_ns']),generation=1,
             grid_rules_or_none=dict(price_origin_or_none=metadata.price_origin_or_none,
                 quantity_origin_or_none=metadata.quantity_origin_or_none,
                 quantity_increment_or_none=metadata.quantity_increment_or_none),
             resolution_or_none=(dict(state='RESOLVED',outcome=fee_case['settlement_outcome'],final=True,
                 revision='SYN::RESOLUTION_1',effective_at_ns=source_binding.known_at_ns)
                 if 'settlement_outcome' in fee_case else None))]
+        if terminal_case is not None:
+            contract_terms[0]['schedule_use_or_none']=terminal_case['schedule_use']
+            if terminal_case['no_void']:
+                contract_terms[0]['void_contractually_impossible_or_none']=True
         source_binding,review_facts,evidence=_assert_lp02_accepted_source_projection(source_binding,review_facts,
             fee_case['rules'],account_facts,contract_terms)
         qualified=(project_accepted_public_field_bindings_v1(source_binding=source_binding,
@@ -21861,12 +22177,18 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
         capture=replace(capture,source_binding_refs=(*capture.source_binding_refs,*(row.binding_id for row in additional_sources)))
         requests=tuple(replace(row,source_binding_ref=refresh_sources[row.request_id].binding_id)
             if row.request_id in refresh_sources else row for row in requests)
-    mono=[10_000_000_000]
+    mono=[10_000_000_000 if terminal_case is None else terminal_case['monotonic_start']]
     def sample_mono():
         mono[0]+=1000
         return mono[0]
+    session = None
+    def sample_wall():
+        if terminal_case is not None and session is not None and session._closed:
+            return wall + terminal_case['release_delay_ns']
+        return wall
+
     with pytest.MonkeyPatch.context() as patch, TemporaryDirectory() as directory:
-        patch.setattr(time,'time_ns',lambda:wall)
+        patch.setattr(time,'time_ns',sample_wall)
         patch.setattr(time,'monotonic_ns',sample_mono)
         with _synthetic_source_use_root() as h:
             resources=MappingProxyType(dict(configuration=object(),configuration_generation=1,storage_root=object(),
@@ -21875,7 +22197,8 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
             patch.setattr(native,'_public_resources_resident_v1',lambda root,selected,now:None)
             tag='PUBLIC_SOURCE_USE_ACTION_V1'
             first=h.sign(dict(schema_version=tag,action='REVIEW_ACCEPT',scope=scope,original=review,
-                review_facts=review_facts,requested_expires_at_utc=moment+timedelta(seconds=60)))
+                review_facts=review_facts,requested_expires_at_utc=min(
+                    moment+timedelta(seconds=60), review_facts.source_expires_at_utc)))
             second=h.sign(dict(schema_version=tag,action='USE_ADMIT',scope=scope,original=declaration,
                 expected_review_ref=first.review.record_id,requested_expires_at_utc=moment+timedelta(seconds=55)))
             third=h.sign(dict(schema_version=tag,action='OBSERVE_ONCE',scope=scope,capture=capture,
@@ -21884,10 +22207,13 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
             catalog_indices=tuple(index for index,row in enumerate(requests) if row.operation_id in {'K_MARKET','K_EVENT','K_SERIES','P_MARKET','G_EVENT','G_EVENTS'})
             # Catalog versions must be compiled from captured bytes; seed
             # metadata never forecasts an original ID from this new session.
-            path=Path(directory).resolve()/'synthetic-scalar.db'
-            path.touch()
-            root=storage._create_synthetic_public_storage_root_v1(database_path=path,root_ref=scope.storage_root_ref,
-                expires_at_ns=scope.retention_expires_at_ns)
+            if terminal_case is None:
+                path=Path(directory).resolve()/'synthetic-scalar.db'
+                path.touch()
+                root=storage._create_synthetic_public_storage_root_v1(database_path=path,root_ref=scope.storage_root_ref,
+                    expires_at_ns=scope.retention_expires_at_ns)
+            else:
+                root=terminal_case['storage_root']
             rate=source.PublicRequestRateBindingV1('SYN::SCALAR_RATE',scope.profile_id,operations,'SYN::SCALAR_COUNTER',
                 source_binding.source_ids if additional_sources else source_binding.original_evidence_refs,
                 0,wall+60_000_000_000,'SYN::SCALAR_ALLOCATION',len(requests),
@@ -21997,6 +22323,9 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
                     assert handoff._public_selected_metadata_sources_v1(publication=handles[0],
                         metadata=entry[4],known_as_of_ns=wall)==((source_binding,*additional_sources)
                             if 'terms_transition' in fee_case else (source_binding,))
+                    if terminal_case is not None:
+                        terminal_case['inspect'](handles[0], entry, permission)
+                        return
                     _assert_lp02_published_fee_values(handles[0],applicability,fee_case,wall)
                     if 'terms_transition' in fee_case:
                         _assert_lp02_scalar_service(handles[0],expected_price='0.4900')

@@ -1184,14 +1184,14 @@ def validate_filesystem_boundaries(repo_root: pathlib.Path) -> list[str]:
         if _resolve(repo_root, path).exists():
             failures.append(f"PR96 must not create PR97 or AtomicRows bundle artifact: {path.as_posix()}")
     for path in PR99_STATIC_BUILDER_ARTIFACT_PATHS:
-        lp03_baseline_path = (
-            branch_context.branch == ci_branch_context.S1_LP03_EVIDENCE_PLATFORM_RESTART_BRANCH
+        scoped_baseline_path = (
+            branch_context.branch in ci_branch_context.EXACT_SCOPE_LAUNCH_BRANCHES
             and path == _ATOMICROWS_BUILDER
         )
         artifact = _resolve(repo_root, path)
-        present = os.path.lexists(artifact) if lp03_baseline_path else artifact.exists()
+        present = os.path.lexists(artifact) if scoped_baseline_path else artifact.exists()
         if present and not pr99_static_builder_allowed:
-            if lp03_baseline_path and _is_unchanged_lp03_atomicrows_builder(repo_root):
+            if scoped_baseline_path and _is_unchanged_lp03_atomicrows_builder(repo_root):
                 continue
             failures.append(f"PR96 must not create PR97 or AtomicRows bundle artifact: {path.as_posix()}")
     if not downstream_pr97_or_later:

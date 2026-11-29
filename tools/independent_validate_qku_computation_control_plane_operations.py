@@ -1414,6 +1414,8 @@ def _has_exact_false_marker(
 def _runtime_topology_failures(
     file_name: str,
     tree: ast.Module,
+    *,
+    require_lp04_owners: bool = False,
 ) -> tuple[str, ...]:
     policy = RUNTIME_TOPOLOGY_EXCEPTIONS.get(file_name)
     native_sqlite_imports, native_sqlite_calls = _lp03_sqlite_topology_nodes_v1(file_name, tree)
@@ -1422,6 +1424,10 @@ def _runtime_topology_failures(
     permitted_call_count = 0
     source_thread_imports: set[ast.ImportFrom] = set()
     public_thread_imports: set[ast.Import] = set()
+    probability_thread_imports = _lp04_resident_synchronizer_imports(file_name, tree)
+    profiles = _LP04_SYNCHRONIZERS.get(file_name, ())
+    if require_lp04_owners and len(probability_thread_imports) != len(profiles):
+        failures.append("ROLE-07 resident lock constructor or binding differs from its approved owner")
     if file_name == "source_policy.py":
         owners = [node for node in tree.body if isinstance(node, ast.ClassDef)
                   and node.name == "KalshiFeeObservationOwnerV1"]
@@ -1508,6 +1514,8 @@ def _runtime_topology_failures(
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".", 1)[0]
+                if root == "concurrent" and (profiles or file_name == "probability_model.py"):
+                    failures.append(f"runtime import {alias.name}")
                 if root not in FORBIDDEN_IMPORT_ROOTS:
                     continue
                 if node in public_thread_imports or node in native_sqlite_imports:
@@ -1524,6 +1532,8 @@ def _runtime_topology_failures(
                     failures.append(f"runtime import {alias.name}")
         elif isinstance(node, ast.ImportFrom) and node.module:
             root = node.module.split(".", 1)[0]
+            if root == "concurrent" and (profiles or file_name == "probability_model.py"):
+                failures.append(f"runtime import {node.module}")
             if root in FORBIDDEN_IMPORT_ROOTS:
                 parameter_policy_exception = (
                     file_name == "parameter_policy.py"
@@ -1537,7 +1547,7 @@ def _runtime_topology_failures(
                     == (("Lock", None),)
                 )
                 if (not parameter_policy_exception and not cache_publication_exception
-                        and node not in source_thread_imports):
+                        and node not in source_thread_imports and node not in probability_thread_imports):
                     failures.append(f"runtime import {node.module}")
         elif isinstance(node, ast.Call):
             qualified_name = _qualified_callable_name(node.func)
@@ -1549,7 +1559,9 @@ def _runtime_topology_failures(
             if node in native_sqlite_calls:
                 continue
             terminal_name = qualified_name.rsplit(".", 1)[-1]
-            if terminal_name in FORBIDDEN_CALL_NAMES:
+            if terminal_name in FORBIDDEN_CALL_NAMES or (
+                (profiles or file_name == "probability_model.py") and terminal_name in _LP04_WORKER_CALLS
+            ):
                 failures.append(f"runtime call {qualified_name or terminal_name}")
     if policy is not None:
         if permitted_import_count != 1:
@@ -1573,6 +1585,84 @@ def _runtime_topology_failures(
     return tuple(failures)
 
 
+_LP04_SYNCHRONIZERS = {
+    "model_risk.py": (
+        ("ContractualProbabilityValidityOwnerV2", "__init__", "RLock", "self._lock = RLock()"),
+        ("CalibratedProbabilityModelOwnerV1", "__init__", "RLock", "self._lock = RLock()"),
+    ),
+    "evidence.py": (
+        ("ComputationEvidenceServiceV1", "bind_probability_research_v2", "RLock",
+         "result._probability_review_binding = (result, reviewer_id, review_context, RLock(), {}, verifier_host)"),
+    ),
+    "input_resolver.py": (
+        ("CanonicalOwnerPacketRegistryV1", "__init__", "Lock", "self._terminal_probability_bind_lock_v2 = Lock()"),
+    ),
+}
+_LP04_WORKER_CALLS = {"Thread", "Timer", "Process", "Pool", "ThreadPoolExecutor", "ProcessPoolExecutor"}
+
+
+def _lp04_resident_synchronizer_imports(file_name: str, tree: ast.Module) -> frozenset[ast.ImportFrom]:
+    profiles = _LP04_SYNCHRONIZERS.get(file_name, ())
+    if not profiles:
+        return frozenset()
+    approved = set()
+    constructor_names = set()
+    names = {symbol for _, _, symbol, _ in profiles}
+    for class_name, method_name, symbol, expected in profiles:
+        owners = [
+            cls for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == class_name
+        ]
+        if len(owners) != 1:
+            return frozenset()
+        methods = [
+            function for function in owners[0].body
+            if isinstance(function, ast.FunctionDef) and function.name == method_name
+        ]
+        if len(methods) != 1:
+            return frozenset()
+        body = methods[0].body
+        imports = [
+            (index, node) for index, node in enumerate(body)
+            if isinstance(node, ast.ImportFrom) and not node.level and node.module == "threading"
+            and len(node.names) == 1 and node.names[0].name == symbol and node.names[0].asname is None
+        ]
+        assignments = [
+            (index, node) for index, node in enumerate(body)
+            if isinstance(node, ast.Assign) and ast.unparse(node) == expected
+        ]
+        if len(imports) != 1 or len(assignments) != 1 or imports[0][0] >= assignments[0][0]:
+            return frozenset()
+        target = assignments[0][1].targets[0]
+        writes = [
+            node for node in ast.walk(owners[0])
+            if isinstance(node, ast.Attribute) and node.attr == target.attr
+            and not isinstance(node.ctx, ast.Load)
+        ]
+        if writes != [target]:
+            return frozenset()
+        approved.add(imports[0][1])
+        constructor_names.update(
+            value for value in ast.walk(assignments[0][1].value) if isinstance(value, ast.Name) and value.id == symbol
+        )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in names and node not in constructor_names:
+            return frozenset()
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and node not in approved and any(
+            (entry.asname or entry.name.split(".", 1)[0]) in names for entry in node.names
+        ):
+            return frozenset()
+        if isinstance(node, ast.arg) and node.arg in names:
+            return frozenset()
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar, ast.ClassDef,
+                             ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            return frozenset()
+        if isinstance(node, ast.MatchMapping) and node.rest in names:
+            return frozenset()
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and not names.isdisjoint(node.names):
+            return frozenset()
+    return frozenset(approved)
+
+
 def validate_runtime_topology_source(
     *,
     file_name: str,
@@ -1593,7 +1683,7 @@ def main() -> int:
         parsed[path.name] = tree
         failures.extend(
             f"{path.name}: {failure}"
-            for failure in _runtime_topology_failures(path.name, tree)
+            for failure in _runtime_topology_failures(path.name, tree, require_lp04_owners=True)
         )
     validation = parsed.get("validation.py")
     models = parsed.get("models.py")

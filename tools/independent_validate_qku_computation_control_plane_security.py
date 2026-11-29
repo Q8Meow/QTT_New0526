@@ -121,6 +121,163 @@ def _is_certified_parameter_resource_import(
     }
 
 
+_LP04_RESIDENT_LOCK_PROFILES = {
+    "evidence.py": (
+        ("ComputationEvidenceServiceV1", "bind_probability_research_v2", "RLock",
+         "result._probability_review_binding = (result, reviewer_id, review_context, RLock(), {}, verifier_host)"),
+    ),
+    "input_resolver.py": (
+        ("CanonicalOwnerPacketRegistryV1", "__init__", "Lock", "self._terminal_probability_bind_lock_v2 = Lock()"),
+    ),
+    "model_risk.py": (
+        ("CalibratedProbabilityModelOwnerV1", "__init__", "RLock", "self._lock = RLock()"),
+        ("ContractualProbabilityValidityOwnerV2", "__init__", "RLock", "self._lock = RLock()"),
+    ),
+}
+_LP04_METADATA_PROFILES = {
+    "implementation_registry.py": ("_build_paired_cluster_plan_v36", "available_version = version('numpy')"),
+    "probability_model.py": ("verify_probability_model_environment", "observed = version(name)"),
+}
+_LP04_WORKER_NAMES = frozenset((
+    "Thread", "Timer", "Process", "Pool", "ThreadPoolExecutor", "ProcessPoolExecutor", "start_new_thread",
+))
+
+
+def _exact_local_import(
+    method: ast.FunctionDef, module: str, names: tuple[str, ...],
+) -> ast.ImportFrom | None:
+    matches = [
+        item for item in method.body if isinstance(item, ast.ImportFrom) and item.level == 0
+        and item.module == module and tuple((alias.name, alias.asname) for alias in item.names)
+        == tuple((name, None) for name in names)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _unapproved_symbol_binding(node: ast.AST, names: frozenset[str]) -> bool:
+    if isinstance(node, (ast.ImportFrom, ast.Import)):
+        return any((alias.asname or alias.name.split(".", 1)[0]) in names for alias in node.names)
+    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.ExceptHandler,
+                         ast.MatchAs, ast.MatchStar)):
+        return node.name in names
+    if isinstance(node, ast.arg):
+        return node.arg in names
+    if isinstance(node, ast.MatchMapping):
+        return node.rest in names
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return not names.isdisjoint(node.names)
+    return False
+
+
+def _lp04_security_lock_imports(file_name: str, tree: ast.Module) -> frozenset[ast.ImportFrom]:
+    profiles = _LP04_RESIDENT_LOCK_PROFILES.get(file_name, ())
+    if not profiles:
+        return frozenset()
+    bound = frozenset(symbol for _, _, symbol, _ in profiles)
+    admissions = set()
+    constructor_references = set()
+    for owner, method_name, symbol, statement in profiles:
+        classes = [item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == owner]
+        if len(classes) != 1:
+            return frozenset()
+        methods = [item for item in classes[0].body if isinstance(item, ast.FunctionDef) and item.name == method_name]
+        if len(methods) != 1:
+            return frozenset()
+        method = methods[0]
+        admission = _exact_local_import(method, "threading", (symbol,))
+        assignment_shape = ast.dump(ast.parse(statement).body[0])
+        stores = [item for item in method.body if isinstance(item, ast.Assign)
+                  and ast.dump(item) == assignment_shape]
+        if admission is None or len(stores) != 1 or method.body.index(admission) >= method.body.index(stores[0]):
+            return frozenset()
+        target = stores[0].targets[0]
+        owner_writes = [
+            item for item in ast.walk(classes[0]) if isinstance(item, ast.Attribute)
+            and item.attr == target.attr and isinstance(item.ctx, (ast.Store, ast.Del))
+        ]
+        if owner_writes != [target]:
+            return frozenset()
+        admissions.add(admission)
+        constructor_references.update(
+            item for item in ast.walk(stores[0]) if isinstance(item, ast.Name) and item.id == symbol
+        )
+    for item in ast.walk(tree):
+        if isinstance(item, ast.Name) and item.id in bound and item not in constructor_references:
+            return frozenset()
+        if item not in admissions and _unapproved_symbol_binding(item, bound):
+            return frozenset()
+    return frozenset(admissions)
+
+
+def _lp04_security_metadata_import(file_name: str, tree: ast.Module) -> ast.ImportFrom | None:
+    profile = _LP04_METADATA_PROFILES.get(file_name)
+    if profile is None:
+        return None
+    owner, statement = profile
+    functions = [item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == owner]
+    if len(functions) != 1:
+        return None
+    method = functions[0]
+    admission = _exact_local_import(method, "importlib.metadata", ("PackageNotFoundError", "version"))
+    if admission is None:
+        return None
+    context = method.body
+    if file_name == "probability_model.py":
+        loops = [item for item in method.body if isinstance(item, ast.For)
+                 and ast.unparse(item.target) == "(name, expected)" and ast.unparse(item.iter) == "_MODEL_PINS"]
+        if len(loops) != 1:
+            return None
+        context = loops[0].body
+    assignment_shape = ast.dump(ast.parse(statement).body[0])
+    checks = [
+        item for item in context if isinstance(item, ast.Try) and len(item.body) == len(item.handlers) == 1
+        and ast.dump(item.body[0]) == assignment_shape and isinstance(item.handlers[0].type, ast.Name)
+        and item.handlers[0].type.id == "PackageNotFoundError" and not item.orelse and not item.finalbody
+    ]
+    if len(checks) != 1 or checks[0].lineno <= admission.lineno:
+        return None
+    check = checks[0]
+    names = frozenset(("PackageNotFoundError", "version"))
+    reference_nodes = {check.body[0].value.func, check.handlers[0].type}
+    for item in ast.walk(method):
+        if isinstance(item, ast.Name) and item.id in names and item not in reference_nodes:
+            return None
+        if item is not admission and _unapproved_symbol_binding(item, names):
+            return None
+    return admission
+
+
+def _lp04_security_import_failures(
+    file_name: str, tree: ast.Module, admitted_locks: frozenset[ast.ImportFrom],
+    admitted_metadata: ast.ImportFrom | None,
+) -> tuple[str, ...]:
+    if file_name not in _LP04_RESIDENT_LOCK_PROFILES and file_name not in _LP04_METADATA_PROFILES:
+        return ()
+    failures = []
+    if len(admitted_locks) != len(_LP04_RESIDENT_LOCK_PROFILES.get(file_name, ())):
+        failures.append("resident lock owner, local construction or binding differs")
+    if file_name in _LP04_METADATA_PROFILES and admitted_metadata is None:
+        failures.append("offline distribution metadata owner, import or direct version lookup differs")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "id", getattr(node.func, "attr", None))
+            if name in _LP04_WORKER_NAMES:
+                failures.append(f"unauthorized worker call {name}")
+        modules = (
+            tuple(item.name for item in node.names) if isinstance(node, ast.Import) else
+            (node.module or "",) if isinstance(node, ast.ImportFrom) else ()
+        )
+        if any(module.split(".", 1)[0] in {"concurrent", "multiprocessing"} for module in modules):
+            failures.append("unauthorized worker module import")
+        if isinstance(node, ast.Import) and "threading" in (module.split(".", 1)[0] for module in modules):
+            failures.append("unauthorized production threading module import")
+        if isinstance(node, ast.ImportFrom) and node.module == "_thread" and any(
+            entry.name in _LP04_WORKER_NAMES for entry in node.names
+        ):
+            failures.append("unauthorized native worker import")
+    return tuple(failures)
+
+
 def _directly_imports_module(tree: ast.Module, module_name: str) -> bool:
     return any(
         isinstance(node, ast.Import)
@@ -364,6 +521,8 @@ def main() -> int:
     failures.extend(validate_st12e_domain("security"))
     authority_tree: ast.Module | None = None
     certified_import_count = 0
+    offline_metadata_import_count = 0
+    resident_probability_lock_count = 0
     other_importlib_import_count = 0
     dynamic_import_call_count = 0
     cache_lock_import_count = 0
@@ -371,6 +530,14 @@ def main() -> int:
     cache_lock_publication_count = 0
     for path in sorted(PACKAGE.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        resident_locks = _lp04_security_lock_imports(path.name, tree)
+        offline_metadata = _lp04_security_metadata_import(path.name, tree)
+        resident_probability_lock_count += len(resident_locks)
+        offline_metadata_import_count += offline_metadata is not None
+        failures.extend(
+            f"{path.name}: {failure}" for failure in
+            _lp04_security_import_failures(path.name, tree, resident_locks, offline_metadata)
+        )
         source_use_thread_imports = set()
         if path.name == "source_policy.py":
             for cls in tree.body:
@@ -391,7 +558,7 @@ def main() -> int:
                     other_importlib_import_count += 1
             elif isinstance(node, ast.ImportFrom) and node.module:
                 root = node.module.split(".", 1)[0]
-                if root == "threading":
+                if root == "threading" and node not in resident_locks:
                     signature = tuple(
                         (alias.name, alias.asname) for alias in node.names
                     )
@@ -412,7 +579,7 @@ def main() -> int:
                     node,
                 ):
                     certified_import_count += 1
-                elif root in FORBIDDEN_IMPORT_ROOTS:
+                elif root in FORBIDDEN_IMPORT_ROOTS and node is not offline_metadata:
                     failures.append(f"{path.name}: unsafe import {root}")
                     if root == "importlib":
                         other_importlib_import_count += 1
@@ -532,6 +699,8 @@ def main() -> int:
             "parameter_policy.py does not contain exactly two certified "
             "package-resource imports"
         )
+    if offline_metadata_import_count != 2 or resident_probability_lock_count != 4:
+        failures.append("LP04 offline metadata or resident lock admission census differs")
     if other_importlib_import_count:
         failures.append("a non-certified importlib-root import exists")
     if len(resource_root_functions) != 1:
@@ -751,6 +920,11 @@ def main() -> int:
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
+    print(
+        f"LP04_SECURITY_LOCAL_IMPORTS_VALIDATED "
+        f"offline_metadata_imports={offline_metadata_import_count} "
+        f"resident_lock_imports={resident_probability_lock_count}"
+    )
     print(
         f"{SUCCESS_MARKER} "
         f"certified_importlib_resource_import_count={certified_import_count} "

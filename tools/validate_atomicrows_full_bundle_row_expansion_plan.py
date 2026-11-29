@@ -829,15 +829,15 @@ def validate_no_forbidden_artifacts(repo_root: pathlib.Path, plan: dict[str, Any
     )
     pr99_static_builder_allowed = _pr99_static_builder_branch_allowed(branch_context.branch)
     for path in PR99_STATIC_BUILDER_ARTIFACT_PATHS:
-        lp03_baseline_path = (
-            branch_context.branch == ci_branch_context.S1_LP03_EVIDENCE_PLATFORM_RESTART_BRANCH
+        scoped_baseline_path = (
+            branch_context.branch in ci_branch_context.EXACT_SCOPE_LAUNCH_BRANCHES
             and path == pr96_gate._ATOMICROWS_BUILDER
         )
         artifact = _resolve(repo_root, path)
-        present = os.path.lexists(artifact) if lp03_baseline_path else artifact.exists()
+        present = os.path.lexists(artifact) if scoped_baseline_path else artifact.exists()
         if not present or pr99_static_builder_allowed:
             continue
-        if lp03_baseline_path and pr96_gate._is_unchanged_lp03_atomicrows_builder(repo_root):
+        if scoped_baseline_path and pr96_gate._is_unchanged_lp03_atomicrows_builder(repo_root):
             continue
         failures.append(f"forbidden downstream artifact exists: {path.as_posix()}")
     for path in FORBIDDEN_RUNTIME_PATHS:

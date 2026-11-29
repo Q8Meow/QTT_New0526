@@ -39,6 +39,73 @@ PUBLIC_FIELD_TRANSFORMS_V1 = frozenset({
     "EXISTING_REGISTERED_DERIVATION",
 })
 
+KALSHI_SCHEDULE_POINTER_V1 = "/market/expected_expiration_time"
+KALSHI_SCHEDULE_FIELD_V1 = "expected_expiration_time"
+KALSHI_SCHEDULE_UNIT_V1 = "RFC3339_UTC"
+
+
+@dataclass(frozen=True, slots=True)
+class PublicTerminalScheduleRevisionV1:
+    instrument_id: str
+    metadata_id: str
+    catalog_revision: str
+    observation_ref: str
+    source_binding_ref: str
+    native_contract_version: str
+    native_time: str
+    scheduled_resolution_ns: int
+    received_wall_ns: int
+
+
+def _public_terminal_schedule_revisions_v1(*, metadata, originals, translations, plans):
+    """Verify prospective schedule lineage from the replayed and sealed original batch."""
+    import base64
+    from .adapter import _public_native_tree_v1
+    from ..qku_computation_control_plane.context import _public_exact_clock_v1
+    from ..qku_computation_control_plane.receipts import PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1
+
+    by_original = {row.observation_id: row for row in originals}
+    by_translation = {row.observation_ref: row for row in translations}
+    revisions = []
+    for item in metadata:
+        lineage = tuple(row for row in item.field_lineage
+                        if row[1] == KALSHI_SCHEDULE_POINTER_V1 or row[2] == KALSHI_SCHEDULE_FIELD_V1)
+        if not lineage:
+            continue
+        _native_require(len(lineage) == 1 and item.profile_id is Stage1VenueProfileIdV1.KALSHI_US_DCM_DIRECT,
+                        "ambiguous prospective schedule lineage")
+        retained = lineage[0]
+        original_ref = retained[0]
+        _native_require(original_ref in by_original and original_ref in by_translation and original_ref in plans,
+                        "prospective schedule lacks its original catalog observation")
+        original = by_original[original_ref]
+        translation = by_translation[original_ref]
+        request, source, projected, contract = plans[original_ref]
+        _native_require(original.operation_id == request.operation_id == "K_MARKET"
+                        and original.profile_id is item.profile_id and request.request_id == original.request_ref
+                        and request.instrument_ids == (item.instrument_id,)
+                        and source.binding_id in original.source_binding_refs
+                        and original.native_contract_version == contract.source_contract_version
+                        and PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1 in source.permitted_consumer_ids
+                        and retained in translation.field_lineage and len(projected) == 1
+                        and retained in projected[0].field_lineage
+                        and original.received_wall_ns <= projected[0].known_at_ns <= item.known_at_ns,
+                        "prospective schedule original, scope or knowledge differs")
+        raw = original.raw_body_b64
+        body = _public_native_tree_v1(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)),
+                                      maximum_bytes=1048576)
+        time = body["market"].get(KALSHI_SCHEDULE_FIELD_V1)
+        market = translation.normalized_frame.parsed_source_scalar_tree_or_none["market"]
+        _native_require(type(time) is str and market.get(KALSHI_SCHEDULE_FIELD_V1) == time
+                        and market["ticker"] == item.instrument_id and market["event_ticker"] == item.event_id_or_none,
+                        "prospective schedule differs from its original market field")
+        exact = _public_exact_clock_v1(time, unit="RFC3339")
+        revisions.append(PublicTerminalScheduleRevisionV1(
+            item.instrument_id, item.metadata_id, projected[0].metadata_id, original_ref, source.binding_id,
+            original.native_contract_version, time, int(exact["utc_ns_text"]), original.received_wall_ns,
+        ))
+    return tuple(revisions)
+
 
 def _public_field_lineage_v1(rows):
     _native_require(type(rows) is tuple and 0 < len(rows) <= 4096, "missing field lineage")
@@ -147,7 +214,8 @@ def _validate_public_contract_terms_v1(*, facts, field_bindings, original_ref):
     identities = set()
     for index, row in enumerate(facts):
         _native_require(type(row) in (dict, MappingProxyType) and required <= set(row)
-                        <= required | {"grid_rules_or_none"},
+                        <= required | {"grid_rules_or_none", "schedule_use_or_none",
+                                       "void_contractually_impossible_or_none"},
                         "accepted contract terms have missing or extra fields")
         for name in ("instrument_id", "market_id", "product_class", "price_orientation"):
             _native_ident(row[name])
@@ -178,6 +246,27 @@ def _validate_public_contract_terms_v1(*, facts, field_bindings, original_ref):
                     number = Fraction(_native_retail_decimal_string_v1(value))
                     _native_require(number > 0 if name == "quantity_increment_or_none" else number >= 0,
                                     "invalid accepted documentary grid rule")
+        schedule_use = row.get("schedule_use_or_none")
+        if schedule_use is not None:
+            from ..qku_computation_control_plane.receipts import (
+                PUBLIC_TERMINAL_LEAD_NS_V1, PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1,
+            )
+
+            _native_require(type(schedule_use) in (dict, MappingProxyType) and set(schedule_use) == {
+                "consumer_id", "schedule_pointer", "feature_pack_id", "lead_bucket", "use_limit",
+                "terms_version", "maximum_feature_age_ns",
+            }, "invalid accepted schedule use fields")
+            _native_ident(schedule_use["terms_version"])
+            _native_require(schedule_use["consumer_id"] == PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1
+                and schedule_use["schedule_pointer"] == KALSHI_SCHEDULE_POINTER_V1
+                and schedule_use["feature_pack_id"] == "TVP-01"
+                and type(schedule_use["lead_bucket"]) is str and schedule_use["lead_bucket"] in PUBLIC_TERMINAL_LEAD_NS_V1
+                and schedule_use["use_limit"] == "US-01"
+                and _public_nanoseconds_v1(schedule_use["maximum_feature_age_ns"]) > 0,
+                "accepted schedule terms do not own the selected research use")
+        no_void = row.get("void_contractually_impossible_or_none")
+        _native_require(no_void is None or no_void is True and row["product_class"] == "BINARY",
+                        "invalid explicit no-void contract term")
         resolution = row["resolution_or_none"]
         if resolution is not None:
             _native_require(type(resolution) in (dict, MappingProxyType)
@@ -325,6 +414,31 @@ def _public_metadata_lineage_sources_v1(*, metadata, inputs, originals, native_o
             if not any(dependency is row for row in result):
                 result.append(dependency)
     return tuple(result)
+
+
+def _public_terminal_terms_v1(*, metadata, inputs, accepted_sources, known_as_of_ns):
+    """Read the explicit schedule-use clause on the original accepted terms."""
+    selected = []
+    for projection in inputs.get("qualified_source_bindings", ()):
+        source = projection[0]
+        if projection[4] is not False or not any(source is row for row in accepted_sources):
+            continue
+        for bundle in projection[2]:
+            packet = bundle["accepted_packet"]
+            original = packet["accepted_source_evidence_packet_id"]
+            if packet["production_external_fact_authority"] is not False:
+                continue
+            for index, terms in enumerate(packet["extracted_fact_payload"].get("contract_terms", ())):
+                rule = terms.get("schedule_use_or_none")
+                term_path = f"/contract_terms/{index}/payout_amount_or_none"
+                if (rule is not None and terms["instrument_id"] == metadata.instrument_id
+                        and terms["effective_from_ns"] <= known_as_of_ns < terms["effective_until_ns"]
+                        and (original, term_path, "payout_amount", "EXACT_IDENTITY") in metadata.field_lineage):
+                    selected.append((source, original, terms, rule))
+    if len(selected) != 1:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "UNAVAILABLE_SOURCE_FIELD: accepted terminal schedule terms")
+    return selected[0]
 
 
 def _validate_public_metadata_grid_lineage_v1(*, metadata, originals, translations,

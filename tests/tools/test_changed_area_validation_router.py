@@ -251,6 +251,7 @@ def test_qku_shared_integration_paths_use_the_exact_allowlists() -> None:
                 *inventory.S1_LAUNCH_GRAPH_ALLOWED_EXACT_PATHS,
                 *inventory.S1_PIT_DATA_PHASE_A_01_ALLOWED_EXACT_PATHS,
                 *inventory.S1_PLUGIN_PACKAGE_CURRENTIZATION_ALLOWED_EXACT_PATHS,
+                inventory.S1_LP04_PROBABILITY_MODEL_PATH,
             )
         )
     for path in inventory.QKU_ALLOWED_EXACT_PATHS:

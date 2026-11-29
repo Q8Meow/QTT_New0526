@@ -1362,6 +1362,69 @@ def _lp03_published_source_readback_import_v1(relative: str, tree: ast.Module) -
     return first
 
 
+_LP04_RESIDENT_LOCKS = {
+    "model_risk.py": (
+        ("ContractualProbabilityValidityOwnerV2", "__init__", "RLock", "self._lock = RLock()"),
+        ("CalibratedProbabilityModelOwnerV1", "__init__", "RLock", "self._lock = RLock()"),
+    ),
+    "evidence.py": (
+        ("ComputationEvidenceServiceV1", "bind_probability_research_v2", "RLock",
+         "result._probability_review_binding = (result, reviewer_id, review_context, RLock(), {}, verifier_host)"),
+    ),
+    "input_resolver.py": (
+        ("CanonicalOwnerPacketRegistryV1", "__init__", "Lock", "self._terminal_probability_bind_lock_v2 = Lock()"),
+    ),
+}
+_WORKER_CONSTRUCTORS = frozenset(("Thread", "Timer", "Process", "Pool", "ThreadPoolExecutor", "ProcessPoolExecutor"))
+
+
+def _lp04_resident_lock_imports_v2(file_name: str, tree: ast.Module) -> frozenset[int]:
+    """Recognize direct local constructors and reject other bindings of their symbols."""
+    profiles = _LP04_RESIDENT_LOCKS.get(file_name, ())
+    symbols = {name for _, _, name, _ in profiles}
+    admitted = set()
+    calls = set()
+    for owner, method, name, assignment in profiles:
+        classes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner]
+        if len(classes) != 1:
+            return frozenset()
+        methods = [node for node in classes[0].body if isinstance(node, ast.FunctionDef) and node.name == method]
+        if len(methods) != 1:
+            return frozenset()
+        body = methods[0].body
+        import_shape = ast.dump(ast.parse(f"from threading import {name}").body[0])
+        store_shape = ast.dump(ast.parse(assignment).body[0])
+        local_imports = [node for node in body if ast.dump(node) == import_shape]
+        stores = [node for node in body if ast.dump(node) == store_shape]
+        if len(local_imports) != 1 or len(stores) != 1 or body.index(local_imports[0]) >= body.index(stores[0]):
+            return frozenset()
+        target = stores[0].targets[0]
+        if any(
+            isinstance(node, ast.Attribute) and node.attr == target.attr and node is not target
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            for node in ast.walk(classes[0])
+        ):
+            return frozenset()
+        admitted.add(id(local_imports[0]))
+        calls.update(id(node.func) for node in ast.walk(stores[0]) if isinstance(node, ast.Call))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in symbols and id(node) not in calls:
+            return frozenset()
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and id(node) not in admitted:
+            if any((alias.asname or alias.name.split(".", 1)[0]) in symbols for alias in node.names):
+                return frozenset()
+        if (
+            isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.ExceptHandler,
+                              ast.MatchAs, ast.MatchStar)) and node.name in symbols
+            or isinstance(node, ast.arg) and node.arg in symbols
+            or isinstance(node, ast.MatchMapping) and node.rest in symbols
+            or isinstance(node, (ast.Global, ast.Nonlocal)) and symbols.intersection(node.names)
+        ):
+            return frozenset()
+    return frozenset(admitted)
+
+
 def _no_runtime_topology() -> bool:
     from tools.validate_no_runtime_artifacts import kalshi_fee_native_admission_v1, source_use_native_contract_v1
 
@@ -1387,7 +1450,11 @@ def _no_runtime_topology() -> bool:
     cache_lock_import_count = 0
     cache_lock_assignment_count = 0
     cache_lock_publication_count = 0
-    for path, tree in _package_ast():
+    probability_path = package / "probability_model.py"
+    if not probability_path.is_file():
+        return False
+    probability_tree = ast.parse(probability_path.read_text(encoding="utf-8"), filename=str(probability_path))
+    for path, tree in (*_package_ast(), (probability_path, probability_tree)):
         relative = path.relative_to(REPO_ROOT).as_posix()
         kalshi_admitted, admission_errors = kalshi_fee_native_admission_v1(
             relative, tree
@@ -1397,6 +1464,10 @@ def _no_runtime_topology() -> bool:
         if source_use_native_contract_v1(relative, tree):
             return False
         public_thread_imports = _public_owner_thread_imports_v1(relative, tree)
+        probability_thread_imports = _lp04_resident_lock_imports_v2(path.name, tree)
+        lp04_lock_profiles = _LP04_RESIDENT_LOCKS.get(path.name, ())
+        if len(probability_thread_imports) != len(lp04_lock_profiles):
+            return False
         published_source_import = _lp03_published_source_readback_import_v1(relative, tree)
         source_use_thread_imports = set()
         if relative == 'src/qtt/stage1_prediction_markets/qku_computation_control_plane/source_policy.py':
@@ -1427,6 +1498,16 @@ def _no_runtime_topology() -> bool:
             else None
         )
         for node in ast.walk(tree):
+            if lp04_lock_profiles or path == probability_path:
+                if isinstance(node, ast.Import) and any(alias.name.split(".", 1)[0] == "concurrent"
+                                                       for alias in node.names):
+                    return False
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".", 1)[0] == "concurrent":
+                    return False
+                if isinstance(node, ast.Call):
+                    terminal_name = getattr(node.func, "id", getattr(node.func, "attr", None))
+                    if terminal_name in _WORKER_CONSTRUCTORS:
+                        return False
             if isinstance(node, ast.Import) and any(
                 alias.name.split(".", 1)[0] in forbidden_modules
                 for alias in node.names
@@ -1460,6 +1541,7 @@ def _no_runtime_topology() -> bool:
                     not parameter_policy_exception
                     and not cache_publication_exception
                     and id(node) not in source_use_thread_imports
+                    and id(node) not in probability_thread_imports
                     and node is not quote_import
                 ):
                     return False
