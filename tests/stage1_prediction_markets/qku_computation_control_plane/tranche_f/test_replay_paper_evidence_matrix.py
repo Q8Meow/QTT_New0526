@@ -730,6 +730,9 @@ def test_input_lock_and_lane_contract_matrix(tmp_path: Path) -> None:
     expiry_root = tmp_path / "protocol_expiry"
     expiry_root.mkdir()
     _assert_lp03_authorization_data_contract(expiry_root, registration_expiry_only=True)
+    binding_expiry_root = tmp_path / "binding_expiry"
+    binding_expiry_root.mkdir()
+    _assert_lp03_authorization_data_contract(binding_expiry_root, binding_return_expiry_only=True)
     for queue_cut in (None, "queue_ack_1ns"):
         queue_root = tmp_path / ("queue_original" if queue_cut is None else queue_cut)
         queue_root.mkdir()
@@ -1322,7 +1325,7 @@ def _note_lp03_review_expiry(error, math_id, case):
 
 def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="MATH-03", review_cut=None, published_kelly_source=None, edge_native_failure=False,
         measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False, cpu_boundary_witness=False,
-        registration_expiry_only=False) -> None:
+        registration_expiry_only=False, binding_return_expiry_only=False) -> None:
     """Data/authentication only; these placeholder file IDs authorize no store.
 
     Real admission/publication/receiver tests must bind actual original stores.
@@ -1712,7 +1715,8 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
         _assert_lp03_role_store_binding_contract(tmp_path, config, fixture_keys, envelope, message,
             selected_math=selected_math, review_cut=review_cut, published_kelly_source=published_kelly_source, edge_native_failure=edge_native_failure,
             measured_edge_source=measured_edge_source, measured_decay_fit=measured_decay_fit, cold_native_writer=cold_native_writer,
-            cpu_boundary_witness=cpu_boundary_witness, registration_expiry_only=registration_expiry_only)
+            cpu_boundary_witness=cpu_boundary_witness, registration_expiry_only=registration_expiry_only,
+            binding_return_expiry_only=binding_return_expiry_only)
     except Exception as error:
         from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ContractValidationError
         from traceback import walk_tb
@@ -4941,8 +4945,16 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         and (requested_fixture_cut, registration_cut, review_cut) in (
             (("registration", "zero_budget"), "zero_budget", None),
             (("review", "cumulative_serialization"), None, "cumulative_serialization")))
+    binding_return_expiry = (register and not cpu_boundary_witness and cold_native_writer is False
+        and selected_math == "MATH-03" and requested_case == ("MATH-03", None, False, False)
+        and requested_fixture_cut == ("compilation", "binding_return_expiry") and compilation_cut == "binding_return_expiry"
+        and all(value is None for value in (expect_rejection, seal_cut, registration_cut, attempt_cut, review_cut,
+                                           private26_cut, published_kelly_source, measured_edge_source, measured_decay_fit)))
     if requested_fixture_cut is not None:
-        assert funded_lane or sharpe_sibling, (requested_case, requested_fixture_cut, review_cut, registration_cut, attempt_cut)
+        assert funded_lane or sharpe_sibling or binding_return_expiry, (
+            requested_case, requested_fixture_cut, review_cut, registration_cut, attempt_cut)
+    if compilation_cut == "binding_return_expiry":
+        assert binding_return_expiry
     assert selected_math in ("MATH-06","MATH-07","MATH-02", "MATH-01", "MATH-03", "MATH-04", "MATH-05", "MATH-08", "MATH-09", "MATH-10", "MATH-11", "MATH-14", "MATH-15", "MATH-16", "MATH-17", "MATH-18", "MATH-19", "MATH-20", "MATH-21", "MATH-22", "MATH-23", "MATH-24", "MATH-25", "MATH-12", "MATH-13", "MATH-26", "MATH-27", "MATH-28", "MATH-29", "MATH-30", "MATH-31", "MATH-37", "MATH-32", "MATH-33", "MATH-35", "MATH-36", "MATH-38", "MATH-39", "MATH-40", "MATH-41", "MATH-42", "MATH-43", "MATH-44", "MATH-45", "MATH-50", "MATH-51", "MATH-52")
     cashflow=selected_math in ("MATH-06","MATH-07")
     edge = selected_math == "MATH-02"
@@ -5103,6 +5115,10 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             if bootstrap and original_positive and cold_native_writer is False:
                 # The ordinary MATH-14 closeout includes both retained 18s lane reservations.
                 aggregate_cpu_ns = 88_000_000_000
+            if original_positive and selected_math == "MATH-06" and cold_native_writer is False:
+                # Hosted MATH-06 reached AGENT_ORCH1 readback at 52.265625s.
+                # Keep 36s reserved and allow more than the observed hosted tail through closeout.
+                aggregate_cpu_ns = 104_000_000_000
             if selected_math == "MATH-21" and review_cut is None:
                 # 36s retained + 51.546875s at PRETRADE1 + 2.5 times the 7.59375s local tail.
                 aggregate_cpu_ns = 112_000_000_000
@@ -5878,8 +5894,12 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         if registration_cut == "protocol_expiry":
             assert selected_math == "MATH-03"
             protocol_expiry = time_ns() + 60_000_000_000
-        elif registration_cut == "protocol_final_return_expiry" or compilation_cut == "binding_return_expiry":
+        elif registration_cut == "protocol_final_return_expiry":
             protocol_expiry = time_ns() + 5_000_000_000
+        elif binding_return_expiry:
+            # Match the isolated MATH-03 registration expiry fixture's finite window.
+            protocol_expiry = time_ns() + 60_000_000_000
+            assert protocol_expiry < envelope.exclusive_expiry_wall_ns
         statistic_absence = m.EvidenceAbsenceV1("NOT_APPLICABLE_TO_DETERMINISTIC_CONFORMANCE")
         coverage_refs = ((published_packet.packet_id,) if kelly28 else ()) + tuple(packet.packet_id for packet in packets)
         numerical_limits = dict(max_input_bits=4096, max_work_bits=65536, max_serialized_bytes=65536)
@@ -7504,17 +7524,59 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                     assert registered.binding_record is None
                     assert store._connection.execute("SELECT COUNT(*) FROM receipt_records").fetchone()[0] == receipt_count
                 else:
-                    assert compilation_cut == "binding_return_expiry"
-                    from time import time_ns
+                    assert binding_return_expiry
+                    from sys import _getframe
+                    from traceback import walk_tb
+                    from src.qtt.agents.pr169_agent_orch1_resolvers import _EvidenceIssuerStateV1
+
                     original_objects = _EvidenceBoundStoreV1._require_original_objects_v1
+                    current = _EvidenceIssuerStateV1._registration_current_v1
+                    checkpoint = []
+
                     def expire_at_binding_return(retained, host, adapter):
                         original_objects(retained, host, adapter)
                         if adapter is store and registered.binding_state == "COMMITTED_AND_READBACK" and not cut_observed:
+                            guard = _getframe(1)
+                            assert guard.f_code is current.__code__ and guard.f_locals["operation"] is registered
+                            caller = guard.f_back.f_back
+                            assert caller.f_code is ReplayPaperCohortCompilerV1.compile_registered_experiment_v1.__code__
+                            assert caller.f_locals["self"] is compiler and "candidate_slots" in caller.f_locals
+                            assert state.operation is registered and not store._connection.in_transaction
+                            assert registered.protocol is registered.resolved_policy_original[0]
+                            assert registered.protocol == parameter_protocol
+                            commit, readback = registered.binding_commit_observation, registered.binding_readback_observation
+                            assert commit is not None and readback is not None and len(registered.binding_readback_refs) == 5
+
+                            wall, mono, _ = state.clock.observe_v1()
+                            keys = guard.f_locals["keys"]
+                            _, _, owner_message, signed_envelope = registered.envelope_entry
+                            rights = tuple(policy for _, policies in registered.policies for policy in policies)
+                            parent_wall = min(owner_message.exclusive_expiry_wall_ns, signed_envelope.exclusive_expiry_wall_ns,
+                                              *(key.exclusive_expiry_wall_ns for key in keys),
+                                              *(min(policy.exclusive_expiry_wall_ns, policy.exclusive_retention_wall_ns)
+                                                for policy in rights))
+                            parent_mono = original_deadline.exclusive_deadline_monotonic_ns
+                            target = protocol_expiry + 1_000_000
+                            assert commit[0] <= readback[0] <= wall < protocol_expiry < target < parent_wall
+                            assert commit[1] <= readback[1] <= mono and target - wall < parent_mono - mono
+                            checkpoint.append((mono, parent_wall, parent_mono))
                             cut_observed.append(True)
-                            _lp03_wait_until_native_clock_v1(time_ns, registered.protocol.exclusive_expiry_wall_ns + 1_000_000)
+
+                            def binding_wall_ns():
+                                wall_now, mono_now, _ = state.clock.observe_v1()
+                                assert wall_now < parent_wall and max(0, target - wall_now) < parent_mono - mono_now
+                                return wall_now
+
+                            _lp03_wait_until_native_clock_v1(binding_wall_ns, target)
+
                     patch.setattr(_EvidenceBoundStoreV1, "_require_original_objects_v1", expire_at_binding_return)
-                    with pytest.raises(ComputationControlPlaneError, match="LP03_PARAMETER_PROTOCOL_EXPIRED"):
+                    with pytest.raises(ComputationControlPlaneError, match="LP03_PARAMETER_PROTOCOL_EXPIRED") as refusal:
                         compiler.compile_registered_experiment_v1(compile_request, registration_resolver=issuer_context)
+                    guard, = (frame.f_locals for frame, _ in walk_tb(refusal.value.__traceback__) if frame.f_code is current.__code__)
+                    (entry_mono, parent_wall, parent_mono), = checkpoint
+                    assert guard["operation"] is registered and guard["original"][0] is registered.protocol
+                    assert protocol_expiry == registered.protocol.exclusive_expiry_wall_ns <= guard["wall"] < parent_wall
+                    assert entry_mono <= guard["mono"] < parent_mono
                     assert registered.binding_commit_observation is not None and registered.binding_readback_observation is not None
                     assert store._connection.execute("SELECT COUNT(*) FROM receipt_records").fetchone()[0] == receipt_count + 3
             assert cut_observed == [True] and registered.binding_state == "BINDING_FAILED_REQUIRES_AUDIT"
@@ -15205,7 +15267,7 @@ def _assert_lp03_worker_data_protocol(attempt, envelope, inputs):
 
 def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_keys, envelope, owner_message, *, selected_math="MATH-03", review_cut=None, published_kelly_source=None, edge_native_failure=False,
         measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False, cpu_boundary_witness=False,
-        registration_expiry_only=False) -> None:
+        registration_expiry_only=False, binding_return_expiry_only=False) -> None:
     """Actual role-file/schema setup and denial, not grant/readback acceptance."""
     from functools import partial
     import os
@@ -15312,6 +15374,15 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
         seal_snapshot = partial(_assert_lp03_original_snapshot_and_seal,
             requested_case=(selected_math, review_cut, edge_native_failure, cold_native_writer),
             cpu_boundary_witness=cpu_boundary_witness)
+        if binding_return_expiry_only:
+            from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import initialize_st12f_parameter_registry_v1
+            assert selected_math == "MATH-03" and review_cut is None
+            assert not (registration_expiry_only or cpu_boundary_witness or edge_native_failure or cold_native_writer)
+            actual_message = replace(owner_message, payload=json.loads(deterministic_json(actual_envelope)))
+            seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message, hosts, bindings,
+                initialize_st12f_parameter_registry_v1(), adapters, register=True, compilation_cut="binding_return_expiry",
+                requested_fixture_cut=("compilation", "binding_return_expiry"))
+            return
         if registration_expiry_only:
             from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import initialize_st12f_parameter_registry_v1
             assert selected_math == "MATH-03" and review_cut is None
@@ -15909,9 +15980,8 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
                     "policy_source_member_after_native"):
             seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
                 hosts, bindings, original_parameters, adapters, register=True, registration_cut=cut)
-        for cut in ("snapshot_substitution", "binding_return_expiry"):
-            seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
-                hosts, bindings, original_parameters, adapters, register=True, compilation_cut=cut)
+        seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
+            hosts, bindings, original_parameters, adapters, register=True, compilation_cut="snapshot_substitution")
         seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
             hosts, bindings, original_parameters, adapters, baseline_currency="EUR", expect_rejection="LP03_ASSEMBLY_CURRENCY_BASIS_MISMATCH")
         for cut in ("tail_expiry", "tail_commit_observation_failure"):

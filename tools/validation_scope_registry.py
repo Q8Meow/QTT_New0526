@@ -53,6 +53,7 @@ S1_LP04_PROBABILITY_MODEL_ALLOWED_EXACT_PATHS = frozenset(
         "tests/stage1_prediction_markets/qku_computation_control_plane/security/test_threat_model_completeness.py",
         "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_b/test_service_operations.py",
         "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_model_risk_llm_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_replay_paper_evidence_matrix.py",
         "tests/tools/test_ci_branch_context.py",
         "tests/tools/test_changed_area_validation_router.py",
         "tests/tools/test_validation_inventory.py",
