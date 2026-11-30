@@ -5109,6 +5109,12 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             execution = replace(execution, max_cpu_ns=18_000_000_000)
             # Two extra 8s reservations plus up to 8s of extra charges per lane.
             aggregate_cpu_ns += 32_000_000_000
+            if (selected_math, review_cut) == ("MATH-07", "cumulative_serialization"):
+                # After the hosted PAPER publication readback refusal, the audit measured
+                # 16.15625s CPU and 23.3155781s wall. Both lanes share the signed limits.
+                execution = replace(execution, max_cpu_ns=24_000_000_000, max_wall_ns=36_000_000_000)
+                # Preserve 56s for measured work after the two full lane reservations.
+                aggregate_cpu_ns = 104_000_000_000
             if original_positive and selected_math == "MATH-03" and cold_native_writer is False:
                 # Two 18s reservations, 32.953125s before close, and a measured hosted close tail up to 4.859375s.
                 aggregate_cpu_ns = 84_000_000_000
