@@ -727,9 +727,10 @@ def test_input_lock_and_lane_contract_matrix(tmp_path: Path) -> None:
     _assert_lp03_cpu_boundary_witness(tmp_path / "wplain", None)
     _assert_lp03_authorization_data_contract(tmp_path)
     # The real expiry wait must not consume a sibling's signed owner lifetime.
-    expiry_root = tmp_path / "protocol_expiry"
-    expiry_root.mkdir()
-    _assert_lp03_authorization_data_contract(expiry_root, registration_expiry_only=True)
+    for cut in ("protocol_expiry", "protocol_final_return_expiry"):
+        expiry_root = tmp_path / cut
+        expiry_root.mkdir()
+        _assert_lp03_authorization_data_contract(expiry_root, registration_expiry_cut=cut)
     binding_expiry_root = tmp_path / "binding_expiry"
     binding_expiry_root.mkdir()
     _assert_lp03_authorization_data_contract(binding_expiry_root, binding_return_expiry_only=True)
@@ -1325,7 +1326,7 @@ def _note_lp03_review_expiry(error, math_id, case):
 
 def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="MATH-03", review_cut=None, published_kelly_source=None, edge_native_failure=False,
         measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False, cpu_boundary_witness=False,
-        registration_expiry_only=False, binding_return_expiry_only=False) -> None:
+        registration_expiry_cut=None, binding_return_expiry_only=False) -> None:
     """Data/authentication only; these placeholder file IDs authorize no store.
 
     Real admission/publication/receiver tests must bind actual original stores.
@@ -1715,7 +1716,7 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
         _assert_lp03_role_store_binding_contract(tmp_path, config, fixture_keys, envelope, message,
             selected_math=selected_math, review_cut=review_cut, published_kelly_source=published_kelly_source, edge_native_failure=edge_native_failure,
             measured_edge_source=measured_edge_source, measured_decay_fit=measured_decay_fit, cold_native_writer=cold_native_writer,
-            cpu_boundary_witness=cpu_boundary_witness, registration_expiry_only=registration_expiry_only,
+            cpu_boundary_witness=cpu_boundary_witness, registration_expiry_cut=registration_expiry_cut,
             binding_return_expiry_only=binding_return_expiry_only)
     except Exception as error:
         from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ContractValidationError
@@ -5901,11 +5902,9 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         group_ref, coverage_ref = "LP03-GROUP::synthetic-event", "LP03-COVERAGE::synthetic-event"
         from time import time_ns
         protocol_expiry = envelope.exclusive_expiry_wall_ns
-        if registration_cut == "protocol_expiry":
+        if registration_cut in ("protocol_expiry", "protocol_final_return_expiry"):
             assert selected_math == "MATH-03"
             protocol_expiry = time_ns() + 60_000_000_000
-        elif registration_cut == "protocol_final_return_expiry":
-            protocol_expiry = time_ns() + 5_000_000_000
         elif binding_return_expiry:
             # Match the isolated MATH-03 registration expiry fixture's finite window.
             protocol_expiry = time_ns() + 60_000_000_000
@@ -6609,10 +6608,11 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         and cold_native_writer is False
         and all(cut is None for cut in (expect_rejection, seal_cut, registration_cut, compilation_cut, attempt_cut, private26_cut)))
     preparation_cpu_ns = 10_000_000_000 if cashflow_capacity or causal_public or causal_rejection or timer_setup or original_sharpe or sharpe_sibling else 5_000_000_000
-    if exact_cut_request and (selected_math, review_cut, registration_cut, attempt_cut) == (
-        "MATH-15", None, "zero_budget", None
-    ):
-        # The original zero-budget registration denial requires a completed preparation seal.
+    if (exact_cut_request and selected_math in ("MATH-14", "MATH-15") and review_cut is attempt_cut is None
+            and registration_cut in ("zero_budget", "wrong_bounds", "serialization", "expectation_outside")):
+        # These numerical registration denials require a completed preparation seal.
+        # Hosted MATH-14 seals consumed up to 4.921875s. The MATH-15 denial siblings
+        # have identical preparation counts and comparable CPU in retained local runs.
         preparation_cpu_ns = 10_000_000_000
     if (cashflow and register and not cpu_boundary_witness and cold_native_writer is False
             and requested_case == (selected_math, review_cut, False, False)
@@ -7317,7 +7317,6 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import (
                 _EvidenceBoundStoreV1, _EvidenceRegistrationOperationV1,
             )
-            from time import time_ns
             observed_cut = []
             with pytest.MonkeyPatch.context() as patch:
                 if registration_cut == "protocol_expiry":
@@ -7381,17 +7380,66 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                     assert not connection.in_transaction and registration_rows(failed) == (0, 0)
                     checkpoint.update(refusal_wall_ns=guard["wall"], refusal_monotonic_ns=guard["mono"])
                 elif registration_cut == "protocol_final_return_expiry":
-                    original_objects = _EvidenceBoundStoreV1._require_original_objects_v1
-                    def expire_registration(retained, host, adapter):
-                        original_objects(retained, host, adapter)
-                        active = state.operation
-                        at_cut = type(active) is _EvidenceRegistrationOperationV1 and active.commit_state == "COMMITTED_AND_READBACK"
-                        if adapter is store and at_cut and not observed_cut:
-                            observed_cut.append(True)
-                            _lp03_wait_until_native_clock_v1(time_ns, active.protocol.exclusive_expiry_wall_ns + 1_000_000)
-                    patch.setattr(_EvidenceBoundStoreV1, "_require_original_objects_v1", expire_registration)
-                    with pytest.raises(ComputationControlPlaneError, match="LP03_PARAMETER_PROTOCOL_EXPIRED"):
+                    from sys import _getframe
+                    from traceback import walk_tb
+                    from src.qtt.agents.pr169_agent_orch1_resolvers import _EvidenceIssuerStateV1
+
+                    current = _EvidenceRegistrationOperationV1._check_current_v1
+                    checkpoint = {}
+
+                    def expire_registration_return(active):
+                        sample = current(active)
+                        caller = _getframe(1)
+                        if (active.issuer is not state or caller.f_code is not AgentOrchService.register_evidence_experiment_v1.__code__
+                                or "result" not in caller.f_locals):
+                            return sample
+                        assert not observed_cut and active is caller.f_locals["operation"]
+                        assert active is state.operation is state.registrations[grant.grant_ref]
+                        assert active.commit_state == "COMMITTED_AND_READBACK" and active.handle is None
+                        assert not store._connection.in_transaction
+                        assert active.protocol is active.resolved_policy_original[0] and active.protocol == parameter_protocol
+                        assert active.records[0].expiry_wall_ns == protocol_expiry
+                        commit, readback = active.commit_observation, active.readback_observation
+                        assert commit is not None and readback is not None and len(active.readback_refs) == 10
+                        wall, mono, _ = sample
+                        _, _, owner_message, signed_envelope = active.envelope_entry
+                        config = state.host.public_configuration
+                        keys = tuple(key for key in config.verification_keys
+                                     if key.key_id in (owner_message.key_id, config.signing_key_id))
+                        rights = tuple(policy for _, policies in active.policies for policy in policies)
+                        parent_wall = min(owner_message.exclusive_expiry_wall_ns, signed_envelope.exclusive_expiry_wall_ns,
+                                          *(key.exclusive_expiry_wall_ns for key in keys),
+                                          *(min(policy.exclusive_expiry_wall_ns, policy.exclusive_retention_wall_ns) for policy in rights))
+                        reserve = signed_envelope.aggregate_execution_limits.reserved_failure_wall_ns
+                        positive_mono = active.deadline.exclusive_deadline_monotonic_ns - reserve
+                        target = protocol_expiry + 1_000_000
+                        assert commit[0] <= readback[0] <= wall < protocol_expiry < target < parent_wall
+                        assert commit[1] <= readback[1] <= mono and target - wall < positive_mono - mono
+                        checkpoint.update(commit_wall_ns=commit[0], commit_monotonic_ns=commit[1],
+                                          readback_wall_ns=readback[0], readback_monotonic_ns=readback[1],
+                                          entry_wall_ns=wall, entry_monotonic_ns=mono, signed_expiry_wall_ns=protocol_expiry,
+                                          parent_wall_ns=parent_wall, positive_monotonic_ns=positive_mono,
+                                          reserved_failure_wall_ns=reserve)
+                        observed_cut.append(True)
+
+                        def registration_wall_ns():
+                            wall_now, mono_now, _ = state.clock.observe_v1()
+                            assert wall_now < parent_wall and max(0, target - wall_now) < positive_mono - mono_now
+                            return wall_now
+
+                        _lp03_wait_until_native_clock_v1(registration_wall_ns, target)
+                        return current(active)
+
+                    patch.setattr(_EvidenceRegistrationOperationV1, "_check_current_v1", expire_registration_return)
+                    with pytest.raises(ComputationControlPlaneError, match="LP03_PARAMETER_PROTOCOL_EXPIRED") as refusal:
                         issuer.register_evidence_experiment_v1(registration_request, issuer_context=issuer_context)
+                    guard, = (frame.f_locals for frame, _ in walk_tb(refusal.value.__traceback__)
+                              if frame.f_code is _EvidenceIssuerStateV1._registration_current_v1.__code__)
+                    failed = state.registrations[grant.grant_ref]
+                    assert guard["operation"] is failed and guard["original"][0] is failed.protocol
+                    assert protocol_expiry == failed.protocol.exclusive_expiry_wall_ns <= guard["wall"] < checkpoint["parent_wall_ns"]
+                    assert checkpoint["entry_monotonic_ns"] <= guard["mono"] < checkpoint["positive_monotonic_ns"]
+                    checkpoint.update(refusal_wall_ns=guard["wall"], refusal_monotonic_ns=guard["mono"])
                 else:
                     assert registration_cut == "postcommit_reader_failure"
                     original_reader = _EvidenceBoundStoreV1._open_independent_readback_v1
@@ -7414,7 +7462,7 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             assert store._connection.execute("SELECT COUNT(*) FROM receipt_records WHERE record_id IN (?,?)",
                 tuple(record.record_id for record in failed.records)).fetchone() == (2 if committed else 0,)
             before = dict(failed.consumed)
-            if registration_cut == "protocol_expiry":
+            if registration_cut in ("protocol_expiry", "protocol_final_return_expiry"):
                 with pytest.raises(ComputationControlPlaneError, match="LP03_REGISTRATION_ALREADY_RESERVED_OR_UNRESOLVED"):
                     issuer.register_evidence_experiment_v1(registration_request, issuer_context=issuer_context)
                 assert state.registrations[grant.grant_ref] is failed and failed.handle is None and failed.consumed == before
@@ -7425,6 +7473,14 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             if registration_cut == "protocol_expiry":
                 print("LP03_MATH03_REGISTRATION_EXPIRY=" + deterministic_json(dict(
                     **checkpoint, registration_state=failed.commit_state, receipt_rows=0, reservation_rows=0,
+                    handle_issued=False, reissue_changed_accounting=False)))
+            elif registration_cut == "protocol_final_return_expiry":
+                claims = tuple(ref for table, ref in failed.readback_refs if table == "idempotency_claims")
+                assert len(set(claims)) == 8
+                assert store._connection.execute("SELECT COUNT(*) FROM idempotency_claims WHERE claim_record_id "
+                    "IN (?,?,?,?,?,?,?,?)", claims).fetchone() == (8,)
+                print("LP03_MATH03_REGISTRATION_RETURN_EXPIRY=" + deterministic_json(dict(
+                    **checkpoint, registration_state=failed.commit_state, receipt_rows=2, reservation_rows=8,
                     handle_issued=False, reissue_changed_accounting=False)))
             return
         from sys import _getframe
@@ -15282,7 +15338,7 @@ def _assert_lp03_worker_data_protocol(attempt, envelope, inputs):
 
 def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_keys, envelope, owner_message, *, selected_math="MATH-03", review_cut=None, published_kelly_source=None, edge_native_failure=False,
         measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False, cpu_boundary_witness=False,
-        registration_expiry_only=False, binding_return_expiry_only=False) -> None:
+        registration_expiry_cut=None, binding_return_expiry_only=False) -> None:
     """Actual role-file/schema setup and denial, not grant/readback acceptance."""
     from functools import partial
     import os
@@ -15392,19 +15448,20 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
         if binding_return_expiry_only:
             from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import initialize_st12f_parameter_registry_v1
             assert selected_math == "MATH-03" and review_cut is None
-            assert not (registration_expiry_only or cpu_boundary_witness or edge_native_failure or cold_native_writer)
+            assert registration_expiry_cut is None and not (cpu_boundary_witness or edge_native_failure or cold_native_writer)
             actual_message = replace(owner_message, payload=json.loads(deterministic_json(actual_envelope)))
             seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message, hosts, bindings,
                 initialize_st12f_parameter_registry_v1(), adapters, register=True, compilation_cut="binding_return_expiry",
                 requested_fixture_cut=("compilation", "binding_return_expiry"))
             return
-        if registration_expiry_only:
+        if registration_expiry_cut is not None:
             from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import initialize_st12f_parameter_registry_v1
             assert selected_math == "MATH-03" and review_cut is None
+            assert registration_expiry_cut in ("protocol_expiry", "protocol_final_return_expiry")
             assert not (cpu_boundary_witness or edge_native_failure or cold_native_writer)
             actual_message = replace(owner_message, payload=json.loads(deterministic_json(actual_envelope)))
             seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message, hosts, bindings,
-                          initialize_st12f_parameter_registry_v1(), adapters, register=True, registration_cut="protocol_expiry")
+                          initialize_st12f_parameter_registry_v1(), adapters, register=True, registration_cut=registration_expiry_cut)
             return
         if cpu_boundary_witness:
             assert selected_math == "MATH-03" and review_cut in _LP03_MATH03_COMPLETION_CASES
@@ -15991,7 +16048,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
                     "capacity_persistent_bytes", "capacity_header", "capacity_roster", "capacity_manifest", "capacity_body"):
             seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
                 hosts, bindings, original_parameters, adapters, register=True, attempt_cut=cut)
-        for cut in ("postcommit_reader_failure", "protocol_final_return_expiry", "source_metadata_after_seal",
+        for cut in ("postcommit_reader_failure", "source_metadata_after_seal",
                     "policy_source_member_after_native"):
             seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
                 hosts, bindings, original_parameters, adapters, register=True, registration_cut=cut)
