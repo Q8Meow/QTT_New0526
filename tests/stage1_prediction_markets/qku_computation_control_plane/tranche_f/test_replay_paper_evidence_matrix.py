@@ -5121,6 +5121,10 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             if bootstrap and original_positive and cold_native_writer is False:
                 # The ordinary MATH-14 closeout includes both retained 18s lane reservations.
                 aggregate_cpu_ns = 88_000_000_000
+            if wilson and original_positive and cold_native_writer is False:
+                # Hosted SVC1 ACK readback charged 32.984375s with both 18s lanes retained.
+                # Allow 11s from that readback through durable closeout.
+                aggregate_cpu_ns = 80_000_000_000
             if original_positive and selected_math in ("MATH-06", "MATH-07") and cold_native_writer is False:
                 # Hosted MATH-06 used 52.265625s at AGENT_ORCH1 acceptance readback.
                 # Hosted MATH-07 used 53.09375s at SVC1 ACK readback. Keep 36s reserved through closeout.
@@ -6605,6 +6609,11 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         and cold_native_writer is False
         and all(cut is None for cut in (expect_rejection, seal_cut, registration_cut, compilation_cut, attempt_cut, private26_cut)))
     preparation_cpu_ns = 10_000_000_000 if cashflow_capacity or causal_public or causal_rejection or timer_setup or original_sharpe or sharpe_sibling else 5_000_000_000
+    if exact_cut_request and (selected_math, review_cut, registration_cut, attempt_cut) == (
+        "MATH-15", None, "zero_budget", None
+    ):
+        # The original zero-budget registration denial requires a completed preparation seal.
+        preparation_cpu_ns = 10_000_000_000
     if (cashflow and register and not cpu_boundary_witness and cold_native_writer is False
             and requested_case == (selected_math, review_cut, False, False)
             and all(cut is None for cut in (expect_rejection, seal_cut, compilation_cut, attempt_cut, private26_cut))
