@@ -6,6 +6,9 @@ from src.qtt.stage1_prediction_markets.qku_computation_control_plane.existing_ow
     ExistingOwnerProjectionCompilerV2,
     ExistingOwnerProjectionCoordinatorV2,
 )
+from src.qtt.stage1_prediction_markets.qku_computation_control_plane.validation import (
+    _lp04_resident_lock_imports_v2,
+)
 
 from tools.independent_validate_qku_computation_control_plane_operations import (
     main,
@@ -137,6 +140,64 @@ sqlite3.connect(':memory:')
                 for fragment in expected_fragments
             ), f"{label}: {failures!r}"
     assert main() == 0
+    _assert_lp04_resident_lock_topology()
+
+
+def _assert_lp04_resident_lock_topology() -> None:
+    positive = {
+        "model_risk.py": """
+class ContractualProbabilityValidityOwnerV2:
+    def __init__(self):
+        from threading import RLock
+        self._lock = RLock()
+class CalibratedProbabilityModelOwnerV1:
+    def __init__(self):
+        from threading import RLock
+        self._lock = RLock()
+""",
+        "evidence.py": """
+class ComputationEvidenceServiceV1:
+    def bind_probability_research_v2(cls, reviewer_id, review_context, verifier_host):
+        from threading import RLock
+        result = object.__new__(cls)
+        result._probability_review_binding = (result, reviewer_id, review_context, RLock(), {}, verifier_host)
+        return result
+""",
+        "input_resolver.py": """
+class CanonicalOwnerPacketRegistryV1:
+    def __init__(self):
+        from threading import Lock
+        self._terminal_probability_bind_lock_v2 = Lock()
+""",
+    }
+    for file_name, source in positive.items():
+        assert validate_runtime_topology_source(file_name=file_name, source=source) == ()
+        count = 2 if file_name == "model_risk.py" else 1
+        assert len(_lp04_resident_lock_imports_v2(file_name, ast.parse(source))) == count
+
+    source = positive["model_risk.py"]
+    variants = (
+        source.replace("from threading import RLock", "from threading import RLock as Another", 1),
+        source.replace("self._lock = RLock()", "self._lock = RLock()\n        other_lock = RLock()", 1),
+        source.replace("self._lock = RLock()", "self._lock = RLock()\n        return RLock", 1),
+        source.replace("self._lock = RLock()", "self._lock = RLock()\n        RLock = self._lock", 1),
+        source.replace("self._lock = RLock()", "self._lock = RLock()\n        self._lock = object()", 1),
+        source.replace("self._lock = RLock()", "self._lock = RLock(timeout=1)", 1),
+        source.replace("    def __init__(self):", "    def make_worker(self):", 1),
+    )
+    for mutated in variants:
+        failures = validate_runtime_topology_source(file_name="model_risk.py", source=mutated)
+        assert any("runtime import threading" in message for message in failures)
+        assert not _lp04_resident_lock_imports_v2("model_risk.py", ast.parse(mutated))
+    evidence_escape = positive["evidence.py"].replace("return result", "return RLock")
+    assert validate_runtime_topology_source(file_name="evidence.py", source=evidence_escape)
+    relocated = validate_runtime_topology_source(file_name="unrelated.py", source=source)
+    assert any("runtime import threading" in message for message in relocated)
+    worker = validate_runtime_topology_source(
+        file_name="probability_model.py",
+        source="from concurrent.futures import ThreadPoolExecutor\nThreadPoolExecutor()",
+    )
+    assert worker == ("runtime import concurrent.futures", "runtime call ThreadPoolExecutor")
 
 
 def test_st12g_adds_no_runtime_owner_or_effect_topology() -> None:

@@ -70,7 +70,9 @@ from .input_resolver import (
     _admit_public_packet_custody_v1,
 )
 from .source_policy import _public_response_fence_v1
+from .model_risk import require_selected_probability_capability_v2
 from .models import (
+    BinaryFairValueResultV2,
     BuildEvidenceBundleRequestV1,
     BuildEvidenceBundleResponseV1,
     CandidateProposalV1,
@@ -83,6 +85,7 @@ from .models import (
     ComputeComponentResponseV1,
     ComputeStackRequestV1,
     ComputeStackResponseV1,
+    ComputeTerminalProbabilityStackRequestV2,
     ComputabilityBlockerCodeV1,
     ComputabilityClassV1,
     ComputationExecutionContextV1,
@@ -107,6 +110,7 @@ from .models import (
     OperationBlockerCodeV1,
     OperationRequestEnvelopeV1,
     OperationStatusV1,
+    ProbabilityModelAbstentionV2,
     RequestMaterializationWorkOrderRequestV1,
     RequestMaterializationWorkOrderResponseV1,
     RegisterReplayPaperResultRequestV1,
@@ -126,6 +130,7 @@ from .models import (
     SnapshotViewV1,
     StackResolutionV1,
     StackResultV1,
+    TerminalProbabilityStackResultV2,
     ST12FEvidenceReferenceV1,
     ST12FEvidenceStateV1,
     SubmitCandidateProposalRequestV1,
@@ -230,6 +235,18 @@ def _finalize_public_operation_v1(operation):
                             and any(binding.startswith("FIVAB::"+component_id+"::")
                                     for binding in packet.authorized_binding_ids for component_id in selected)):
                         _admit_public_packet_custody_v1(registry=self.owner_registry, packet=packet, context=context)
+            if type(request) is ComputeTerminalProbabilityStackRequestV2:
+                if response.status is not OperationStatusV1.SUCCEEDED:
+                    return response
+                model = self.owner_registry.terminal_probability_owner_v2()
+                try:
+                    with model._lock, model._evidence_owner._probability_review_v2()[3]:
+                        model.require_current_public_result_v2(response.stack_result.probability_result, request)
+                        return _finalize_public_response_v1(
+                            response=response, dependencies=dependencies, context=context,
+                        )
+                except EXPECTED_PUBLIC_OPERATION_ERRORS as exc:
+                    return _terminal_probability_abstention(request, exc, model=model, gate="RESPONSE_RELEASE")
             return _finalize_public_response_v1(response=response, dependencies=dependencies, context=context)
         finally:
             _PUBLIC_RESPONSE_DEPENDENCIES_V1.reset(token)
@@ -449,6 +466,75 @@ def _blocked_stack(
             receipt_refs=(disposition.reason_code,),
         ),
         stack_result=result,
+    )
+
+
+def _terminal_probability_abstention(request, exc, *, model, gate):
+    disposition = PublicFallbackBoundaryV1.translate(exc)
+    probability_reason = getattr(exc, "probability_reason", None)
+    pit_reason = getattr(exc, "pit_reason_code", None)
+    reason = probability_reason or (pit_reason.value if pit_reason is not None else disposition.reason_code)
+    receipt = "ROLE-07-ABSTENTION-V2::" + request.request_id
+    result = ProbabilityModelAbstentionV2(
+        reason, gate, model.incumbent_artifact_id if model is not None else None,
+        None, "ABSTAIN", receipt, str(exc),
+    )
+    return ComputeStackResponseV1(
+        **_common_response(request, status=disposition.status, blocker_codes=(disposition.blocker_code,),
+                           receipt_refs=(receipt,)),
+        stack_result=TerminalProbabilityStackResultV2(
+            **_result_common(request, terminal_route="ABSTAIN", evidence_refs=(receipt,)),
+            stack_id=request.stack_id, probability_result=result,
+        ),
+    )
+
+
+def _compute_terminal_probability_stack(service, request):
+    from .input_resolver import resolve_public_terminal_feature_input_v1
+    from .probability_model import ProbabilityModelError
+
+    model = service.owner_registry.terminal_probability_owner_v2()
+    try:
+        require_selected_probability_capability_v2(
+            profile_id=request.context.scope.venue_scope_id, task_id=request.task,
+        )
+    except EXPECTED_PUBLIC_OPERATION_ERRORS as exc:
+        return _terminal_probability_abstention(request, exc, model=model, gate="TASK_CAPABILITY")
+    try:
+        source = resolve_public_terminal_feature_input_v1(
+            publication=request.publication, context=request.context, schedule_publication=request.schedule_publication,
+            lead_bucket=request.lead_bucket.value,
+        )
+    except EXPECTED_PUBLIC_OPERATION_ERRORS as exc:
+        return _terminal_probability_abstention(request, exc, model=model, gate="SOURCE_PIT_AND_TERMS")
+
+    try:
+        if model is None:
+            raise ProbabilityModelError("MODEL_ARTIFACT_UNAVAILABLE", "the qualified ROLE-07 research owner is unavailable")
+        result = model.resolve_terminal_probability_v2(request=request, source=source)
+    except EXPECTED_PUBLIC_OPERATION_ERRORS as exc:
+        reason = getattr(exc, "probability_reason", "")
+        gate = {
+            "REQUEST_INPUT_LOCK_MISMATCH": "REQUEST_INPUT_LOCK",
+            "REQUEST_UNCERTAINTY_UNAVAILABLE": "CALIBRATION_AND_UNCERTAINTY",
+            "PIT_FRESHNESS_EXPIRED": "SOURCE_PIT_AND_TERMS",
+            "TERMINAL_FEATURE_DOMAIN": "FEATURE_CONTRACT",
+            "PAYOUT_VALIDITY_UNAVAILABLE": "PAYOUT_VALIDITY",
+            "MODEL_OOD": "OOD",
+            "MODEL_OUT_OF_DISTRIBUTION": "OOD",
+            "UNCERTAINTY_BANK_UNAVAILABLE": "CALIBRATION_AND_UNCERTAINTY",
+            "MODEL_DRIFT_QUARANTINED": "DRIFT",
+        }.get(reason, "ARTIFACT_AND_USE_LIMIT")
+        return _terminal_probability_abstention(request, exc, model=model, gate=gate)
+
+    score = result.probability if type(result) is BinaryFairValueResultV2 else result
+    receipts = _public_receipt_references_v1(result)
+    return ComputeStackResponseV1(
+        **_common_response(request, status=OperationStatusV1.SUCCEEDED, receipt_refs=receipts),
+        stack_result=TerminalProbabilityStackResultV2(
+            **_result_common(request, terminal_route=score.result_state, evidence_refs=receipts),
+            stack_id=request.stack_id, probability_result=result,
+        ),
     )
 
 
@@ -1440,6 +1526,8 @@ class QKUComputationControlPlaneV1:
         self, request: ComputeStackRequestV1
     ) -> ComputeStackResponseV1:
         _admit_agent_request(self, request)
+        if type(request) is ComputeTerminalProbabilityStackRequestV2:
+            return _compute_terminal_probability_stack(self, request)
         try:
             context = request.context
             assert isinstance(context, ComputationExecutionContextV1)

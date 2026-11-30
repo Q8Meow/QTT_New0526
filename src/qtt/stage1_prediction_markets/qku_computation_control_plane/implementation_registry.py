@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from itertools import combinations, product
 import math
 from random import Random
@@ -17,6 +19,7 @@ from .context import (
     decimal_context_v1,
     exact_decimal,
     finite_float,
+    parse_utc,
 )
 from .errors import ContractValidationError, NumericDomainError, ReasonCode
 from .models import (
@@ -29,6 +32,150 @@ from .models import (
 
 DecimalInput = Decimal | str | int
 PROBABILITY_NORMALIZATION_ULP_MULTIPLIER = 8
+
+_PAIRED_CLUSTER_PLAN_SCHEMA_V36 = "PCG64_PAIRED_CLUSTER_PLAN_V36"
+_PAIRED_CLUSTER_PARTITION_CODES_V36 = MappingProxyType({
+    "FIT": 1, "CALIBRATION": 2, "METRIC_REFERENCE": 3, "METRIC_CURRENT": 4, "JOINT_ACTIONS": 5,
+})
+
+
+@dataclass(frozen=True, slots=True)
+class _PairedClusterPlanSpecV36:
+    plan_id: str
+    schema_version: str
+    input_lock_id: str
+    cohort_ref: str
+    partition: str
+    ordered_source_cluster_ids: tuple[str, ...]
+    ordered_row_ids_by_cluster: tuple[tuple[str, ...], ...]
+    method: str
+    block_length: int | None
+    replicate_count: int
+    master_seed: int
+    numpy_version: str
+    dependence_acceptance_ref: str
+    resource_policy_ref: str
+    fit_or_evaluation_cutoff: datetime
+
+    def __post_init__(self) -> None:
+        def identity(value: object) -> bool:
+            return type(value) is str and 0 < len(value) <= 256 and value.isascii() \
+                and all(32 < ord(char) < 127 for char in value)
+
+        if (
+            not all(identity(value) for value in (
+                self.plan_id, self.input_lock_id, self.cohort_ref, self.dependence_acceptance_ref,
+                self.resource_policy_ref,
+            ))
+            or self.schema_version != _PAIRED_CLUSTER_PLAN_SCHEMA_V36
+            or type(self.partition) is not str or self.partition not in _PAIRED_CLUSTER_PARTITION_CODES_V36
+            or type(self.replicate_count) is not int or self.replicate_count != 1000
+            or type(self.master_seed) is not int or not 0 <= self.master_seed < 2**64
+            or self.numpy_version != "2.5.2"
+        ):
+            _fail("paired cluster plan has no exact identity, seed or resource binding")
+        if (
+            type(self.ordered_source_cluster_ids) is not tuple
+            or type(self.ordered_row_ids_by_cluster) is not tuple
+            or not 1 <= len(self.ordered_source_cluster_ids) <= 4096
+            or len(self.ordered_source_cluster_ids) != len(self.ordered_row_ids_by_cluster)
+            or not all(identity(value) for value in self.ordered_source_cluster_ids)
+            or len(set(self.ordered_source_cluster_ids)) != len(self.ordered_source_cluster_ids)
+            or not all(type(group) is tuple and 0 < len(group) <= 4096
+                       for group in self.ordered_row_ids_by_cluster)
+            or sum(map(len, self.ordered_row_ids_by_cluster)) > 4096
+        ):
+            _fail("paired cluster plan has no exact original cluster lineage")
+        row_ids = tuple(row for group in self.ordered_row_ids_by_cluster for row in group)
+        if not all(identity(value) for value in row_ids) or len(row_ids) != len(set(row_ids)):
+            _fail("paired cluster plan has no unique original row lineage")
+        if not (
+            (self.method == "PAIRED_IID_CLUSTERS" and self.block_length is None)
+            or (self.method == "PAIRED_STATIONARY_CLUSTERS"
+                and type(self.block_length) is int and 1 <= self.block_length <= 4096)
+        ):
+            _fail("paired cluster plan has no accepted dependence method and length")
+        object.__setattr__(self, "fit_or_evaluation_cutoff", parse_utc(
+            self.fit_or_evaluation_cutoff, field_name="paired cluster cutoff"
+        ))
+
+
+@dataclass(frozen=True, slots=True)
+class _PairedClusterOccurrenceV36:
+    partition: str
+    replicate_index: int
+    draw_position: int
+    row_position: int
+    source_cluster_id: str
+    source_row_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PairedClusterPlanV36:
+    spec: _PairedClusterPlanSpecV36
+    indices: tuple[tuple[int, ...], ...]
+
+    def __post_init__(self) -> None:
+        if type(self.spec) is not _PairedClusterPlanSpecV36:
+            _fail("paired cluster plan needs a typed input binding")
+        n = len(self.spec.ordered_source_cluster_ids)
+        if (
+            type(self.indices) is not tuple or len(self.indices) != self.spec.replicate_count
+            or any(type(draw) is not tuple or len(draw) != n
+                   or any(type(index) is not int or not 0 <= index < n for index in draw)
+                   for draw in self.indices)
+        ):
+            _fail("paired cluster plan has an incomplete ordered index tape")
+
+    def occurrences(self, replicate: int) -> tuple[_PairedClusterOccurrenceV36, ...]:
+        if type(replicate) is not int or not 0 <= replicate < self.spec.replicate_count:
+            _fail("paired cluster replicate is outside its frozen denominator")
+        return tuple(
+            _PairedClusterOccurrenceV36(
+                self.spec.partition, replicate, draw_position, row_position,
+                self.spec.ordered_source_cluster_ids[index], row_id,
+            )
+            for draw_position, index in enumerate(self.indices[replicate])
+            for row_position, row_id in enumerate(self.spec.ordered_row_ids_by_cluster[index])
+        )
+
+
+def _build_paired_cluster_plan_v36(spec: _PairedClusterPlanSpecV36) -> _PairedClusterPlanV36:
+    """Offline paired occurrence tape; legacy MATH-14 retains its independent RNG contract."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    if type(spec) is not _PairedClusterPlanSpecV36:
+        _fail("paired cluster plan requires an admitted specification")
+    try:
+        available_version = version("numpy")
+    except PackageNotFoundError:
+        available_version = None
+    if available_version != spec.numpy_version:
+        _fail("paired cluster environment metadata mismatch", ReasonCode.EVIDENCE_RNG_ENVIRONMENT_MISMATCH)
+
+    import numpy as np
+
+    if np.__version__ != spec.numpy_version:
+        _fail("paired cluster loaded environment mismatch", ReasonCode.EVIDENCE_RNG_ENVIRONMENT_MISMATCH)
+    n = len(spec.ordered_source_cluster_ids)
+    partition_code = _PAIRED_CLUSTER_PARTITION_CODES_V36[spec.partition]
+    tape = []
+    for replicate in range(spec.replicate_count):
+        rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence((
+            spec.master_seed, partition_code, replicate,
+        ))))
+        starts = tuple(map(int, rng.integers(0, n, size=n, dtype=np.int64)))
+        if spec.block_length is None:
+            tape.append(starts)
+            continue
+        threshold = Fraction(1, spec.block_length)
+        uniforms = rng.random(n)
+        sampled = [starts[0]]
+        for start, uniform in zip(starts[1:], uniforms[1:], strict=True):
+            continued = Fraction.from_float(float(uniform)) > threshold
+            sampled.append((sampled[-1] + 1) % n if continued else start)
+        tape.append(tuple(sampled))
+    return _PairedClusterPlanV36(spec, tuple(tape))
 
 
 def _fail(message: str, reason: ReasonCode = ReasonCode.OUT_OF_DOMAIN) -> None:

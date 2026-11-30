@@ -1360,6 +1360,115 @@ def _validation_ipc_socket_call(relpath: str, tree: ast.Module) -> ast.Call | No
     )
 
 
+_LP04_PROBABILITY_MODEL_PATH = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/probability_model.py"
+_LP04_PROBABILITY_FIT_CALLERS = {
+    "_fit_classifier_parameters": ("fit_probability_classifier", "fit_probability_uncertainty_bank"),
+    "_fit_regression_parameters": ("fit_continuous_regression",),
+}
+_LP04_PROBABILITY_PARITY_CALLS = {
+    "_fit_classifier_parameters": ("sigmoid.predict(native_margins)", (
+        'from sklearn.pipeline import Pipeline',
+        'from sklearn.preprocessing import StandardScaler',
+        'from sklearn.linear_model import LogisticRegression',
+        'from sklearn.calibration import CalibratedClassifierCV',
+        'from sklearn.frozen import FrozenEstimator',
+        "pipeline = Pipeline([('scaler', StandardScaler(**dict(_SCALER_OPTIONS))), "
+        "('base', LogisticRegression(**dict(_LOGISTIC_OPTIONS)))])",
+        "calibrated = CalibratedClassifierCV(FrozenEstimator(pipeline), **dict(_CALIBRATION_OPTIONS))",
+        "calibration = calibrated.calibrated_classifiers_[0]",
+        "sigmoid = calibration.calibrators[0]",
+        "native_margins = pipeline.decision_function(X)",
+    )),
+    "_fit_regression_parameters": ("pipeline.predict(X)", (
+        'from sklearn.pipeline import Pipeline',
+        'from sklearn.preprocessing import StandardScaler',
+        'from sklearn.linear_model import HuberRegressor',
+        "pipeline = Pipeline([('scaler', StandardScaler(**dict(_SCALER_OPTIONS))), "
+        "('base', HuberRegressor(**dict(_HUBER_OPTIONS)))])",
+    )),
+}
+
+
+def _lp04_offline_parity_calls(path: str, tree: ast.Module) -> tuple[frozenset[ast.Call], tuple[str, ...]]:
+    """Bind the two library predictions to their pinned offline fit call paths."""
+    if path != _LP04_PROBABILITY_MODEL_PATH:
+        return frozenset(), ()
+
+    def refused():
+        return frozenset(), (f"LP04 offline parity call boundary differs in {path}",)
+
+    required_names = {
+        *(_LP04_PROBABILITY_FIT_CALLERS.keys()),
+        *(name for callers in _LP04_PROBABILITY_FIT_CALLERS.values() for name in callers),
+    }
+    functions = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in required_names
+    ]
+    if len(functions) != len(required_names) or {node.name for node in functions} != required_names:
+        return refused()
+    by_name = {node.name: node for node in functions}
+    approved: set[ast.Call] = set()
+    approved_fit_names: set[ast.Name] = set()
+    gate = "verify_probability_model_environment(samples.scope.environment_ref)"
+    for helper, callers in _LP04_PROBABILITY_FIT_CALLERS.items():
+        helper_nodes = tuple(ast.walk(by_name[helper]))
+        helpers_by_source = {}
+        for node in helper_nodes:
+            if isinstance(node, (ast.Assign, ast.ImportFrom)):
+                helpers_by_source.setdefault(ast.unparse(node), []).append(node)
+        prediction, provenance = _LP04_PROBABILITY_PARITY_CALLS[helper]
+        if any(len(helpers_by_source.get(statement, ())) != 1 for statement in provenance):
+            return refused()
+        source_nodes = tuple(helpers_by_source[statement][0] for statement in provenance)
+        provenance_targets = {
+            target for node in source_nodes if isinstance(node, ast.Assign)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        bound_names = {target.id for target in provenance_targets}
+        bound_names.update(alias.name for node in source_nodes if isinstance(node, ast.ImportFrom) for alias in node.names)
+        if any(
+            isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load)
+            and node.id in bound_names and node not in provenance_targets
+            or isinstance(node, (ast.Import, ast.ImportFrom)) and node not in source_nodes
+            and any((alias.asname or alias.name) in bound_names for alias in node.names)
+            for node in helper_nodes
+        ):
+            return refused()
+        matches = [
+            node for node in helper_nodes if isinstance(node, ast.Call) and ast.unparse(node) == prediction
+        ]
+        if len(matches) != 1 or any(node.lineno >= matches[0].lineno for node in source_nodes):
+            return refused()
+        approved.add(matches[0])
+        for caller in callers:
+            direct = by_name[caller].body
+            checks = [index for index, node in enumerate(direct)
+                      if isinstance(node, ast.Expr) and ast.unparse(node.value) == gate]
+            model_subtrees = [
+                (index, node) for index, node in enumerate(direct) if isinstance(node, ast.With)
+                and len(node.items) == 1 and node.items[0].optional_vars is None
+                and ast.unparse(node.items[0].context_expr) == "threadpool_limits(limits=1)"
+            ]
+            if len(checks) != 1 or len(model_subtrees) != 1 or checks[0] >= model_subtrees[0][0]:
+                return refused()
+            fit_calls = [
+                node for node in ast.walk(model_subtrees[0][1]) if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name) and node.func.id == helper
+            ]
+            if len(fit_calls) != 1:
+                return refused()
+            approved_fit_names.add(fit_calls[0].func)
+    fitted_symbols = set(_LP04_PROBABILITY_FIT_CALLERS)
+    approved_predict_attributes = {node.func for node in approved}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute) and node.attr == "predict" and node not in approved_predict_attributes
+            or isinstance(node, ast.Name) and node.id in fitted_symbols and node not in approved_fit_names
+        ):
+            return refused()
+    return frozenset(approved), ()
+
+
 def _scan_python_content(path: pathlib.Path, text: str, enabled_flags: list[str]) -> list[str]:
     try:
         tree = ast.parse(text, filename=str(path))
@@ -1372,6 +1481,11 @@ def _scan_python_content(path: pathlib.Path, text: str, enabled_flags: list[str]
     admitted = admitted | kalshi_admitted | public_admitted
     admission_failures = admission_failures + kalshi_failures + public_failures
     admission_failures += source_use_native_contract_v1(path.as_posix(), tree)
+    offline_parity, parity_failures = (
+        _lp04_offline_parity_calls(path.as_posix(), tree) if "forbid_neural_inference" in enabled_flags
+        else (frozenset(), ())
+    )
+    admission_failures += parity_failures
     validation_ipc = _validation_ipc_socket_call(path.as_posix(), tree)
     found_by_flag = {flag: set[str]() for flag in enabled_flags}
     source_retrieval_imports = {
@@ -1409,6 +1523,8 @@ def _scan_python_content(path: pathlib.Path, text: str, enabled_flags: list[str]
             labels = set(_call_labels(node))
             if node is validation_ipc:
                 labels.discard("socket client")
+            if node in offline_parity:
+                labels.discard("model predict call")
             flag_to_labels = {
                 "forbid_source_retrieval": {
                     "websocket client",

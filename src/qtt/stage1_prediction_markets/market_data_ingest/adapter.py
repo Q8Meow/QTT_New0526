@@ -13,6 +13,9 @@ from urllib.parse import quote, urlencode
 
 from src.qtt.stage1_prediction_markets.market_data_ingest import policy
 from src.qtt.stage1_prediction_markets.market_data_ingest.binding import (
+    KALSHI_SCHEDULE_FIELD_V1,
+    KALSHI_SCHEDULE_POINTER_V1,
+    KALSHI_SCHEDULE_UNIT_V1,
     SelectedPITPublicDataContractV2,
     PublicMetadataSnapshotV1,
 )
@@ -2893,6 +2896,10 @@ def _compile_public_catalog_metadata_v1(*, observation, metadata, source_binding
                 effective_from_ns=effective, lifecycle=dict(state=state,native_state=row["status"]+"/"+row["marketState"],
                     observation_ref=observation.observation_id,effective_at_ns=effective))
         replaced_fields = {item[2] for item in material} | set(changes)
+        if request.operation_id == "K_MARKET":
+            # A later authoritative missing or null field cannot inherit an
+            # earlier forecast time. Other catalog operations leave it alone.
+            replaced_fields.add(KALSHI_SCHEDULE_FIELD_V1)
         lineage = tuple(item for item in prior.field_lineage if item[2] not in replaced_fields
             or item[1].startswith("/contract_terms/") and item[2] in {
                 "price_origin_or_none", "quantity_origin_or_none", "quantity_increment_or_none"}) + material
@@ -3302,11 +3309,27 @@ def _translate_public_observation_v1(*, observation, metadata, source_binding, t
             required = {base + "/ticker", base + "/event_ticker", base + "/price_ranges",
                         *(base + f"/price_ranges/{index}/" + key for index in range(len(bands))
                           for key in ("start", "end", "step"))}
+            from ..qku_computation_control_plane.receipts import PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1
+
+            schedule_bindings = tuple(row for row in source_binding.field_bindings
+                                      if row[4] == KALSHI_SCHEDULE_POINTER_V1)
+            schedule = None
+            if (envelope.get(KALSHI_SCHEDULE_FIELD_V1) is not None and schedule_bindings
+                    and PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1 in source_binding.permitted_consumer_ids):
+                _native_require(len(schedule_bindings) == 1 and schedule_bindings[0][:3] ==
+                                (KALSHI_SCHEDULE_FIELD_V1, "STRING", KALSHI_SCHEDULE_UNIT_V1)
+                                and schedule_bindings[0][5] == "EXACT_RFC3339",
+                                "invalid expected expiration field binding")
+                schedule = field(KALSHI_SCHEDULE_POINTER_V1, "STRING", "EXACT_RFC3339")
+                _public_exact_clock_v1(schedule, unit="RFC3339")
+                required.add(KALSHI_SCHEDULE_POINTER_V1)
             material = tuple(row for row in lineage if row[0] == observation.observation_id and row[1] in required)
             _native_require(len(material) == len(required) and (project_catalog or all(row in selected.field_lineage for row in material)),
                             "Kalshi metadata lacks exact original band/identity lineage")
             normalized = {"market": dict(ticker=identity, event_ticker=event,
                 price_ranges=tuple(dict(start=low, end=high, step=step) for low, high, step in bands))}
+            if schedule is not None:
+                normalized["market"][KALSHI_SCHEDULE_FIELD_V1] = schedule
         elif op == "K_EVENT":
             series = field(base + "/series_ticker", "STRING")
             _native_require(all(row.event_id_or_none == identity and row.series_id_or_none == series for row in rows),

@@ -2485,7 +2485,15 @@ def test_s1_launch_graph_scope_is_exactly_owned_and_fail_closed() -> None:
 
     lp03 = "s1-lp03-evidence-platform-restart"
     assert lp03_restart_scope_failures() == ()
+    lp04 = "s1-lp04-probability-model-lifecycle"
+    kernel = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/probability_model.py"
+    assert registry.is_pr_scoped_changed_path_allowed(lp04, kernel)
+    for nearby in (kernel + ".copy", kernel.replace("probability_model", "mode_snapshot_policy")):
+        assert not registry.is_pr_scoped_changed_path_allowed(lp04, nearby)
+    assert not registry.is_pr_scoped_changed_path_allowed(lp04 + "-copy", kernel)
     report_path = pr152.c.REPORT_PATH.as_posix()
+    assert pr152._is_allowed_pr152_changed_path_for_branch(report_path, lp04, tracked_report_write_allowed=True)
+    assert not registry.is_pr_scoped_changed_path_allowed(lp04, report_path + ".copy")
     allowed = registry.explain_pr_scope_decision(lp03, report_path)
     denied = registry.explain_pr_scope_decision(lp03, report_path + ".copy")
     assert allowed["allowed"] and not denied["allowed"]

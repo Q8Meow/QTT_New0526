@@ -8,13 +8,16 @@ from decimal import Decimal
 from enum import Enum, StrEnum
 import re
 from types import MappingProxyType
-from typing import ClassVar, Mapping, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Mapping, TypeVar
 
 from .context import (
     ComputationContextKeyV1, _native_ident, _native_obj, _native_require, _native_text,
     _public_counter_v1, _public_refs_v1, parse_utc,
 )
 from .errors import ContractValidationError, ReasonCode
+
+if TYPE_CHECKING:
+    from ..orderbook_event_state_snapshot.handoff import PublicPublicationHandleV1
 
 
 def _required(value: str, field_name: str) -> None:
@@ -3315,6 +3318,81 @@ class ComputeStackRequestV1(OperationRequestEnvelopeV1):
             )
 
 
+TERMINAL_PROBABILITY_RESEARCH_STACK_ID = "ROLE-07::TERMINAL_PROBABILITY_RESEARCH_V2"
+
+
+class TerminalProbabilityTaskV2(StrEnum):
+    SETTLEMENT_YES = "PM-SETTLEMENT-YES-V2"
+    BINARY_FAIR_VALUE = "PM-BINARY-FAIR-VALUE-V2"
+    QAML_FILL = "PM-QAML-FILL-V2"
+    QAML_MARKOUT = "PM-QAML-MARKOUT-V2"
+    TLD_POSITIVE_CASH = "PM-TLD-POSITIVE-CASH-V2"
+    TLD_CASH = "PM-TLD-CASH-V2"
+    PORR_POSITIVE_CASH = "PM-PORR-POSITIVE-CASH-V2"
+    PORR_CASH = "PM-PORR-CASH-V2"
+
+
+class TerminalProbabilityEstimandV2(StrEnum):
+    YES_GIVEN_VALID = "YES_GIVEN_VALID"
+    CONDITIONAL_ON_VALID = "CONDITIONAL_ON_VALID"
+    UNCONDITIONAL = "UNCONDITIONAL"
+    TASK_TARGET = "TASK_TARGET"
+
+
+class TerminalProbabilityLeadV2(StrEnum):
+    LEAD_30D = "LEAD_30D"
+    LEAD_7D = "LEAD_7D"
+    LEAD_24H = "LEAD_24H"
+    LEAD_6H = "LEAD_6H"
+    LEAD_1H = "LEAD_1H"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ComputeTerminalProbabilityStackRequestV2(ComputeStackRequestV1):
+    """Research-only composition through the existing stack operation."""
+
+    stack_id: str = TERMINAL_PROBABILITY_RESEARCH_STACK_ID
+    component_ids: tuple[str, ...] = ()
+    input_values: None = None
+    task: TerminalProbabilityTaskV2
+    estimand: TerminalProbabilityEstimandV2
+    publication: PublicPublicationHandleV1 | None
+    lead_bucket: TerminalProbabilityLeadV2 = TerminalProbabilityLeadV2.LEAD_1H
+    schedule_publication: PublicPublicationHandleV1 | None = None
+    expected_input_lock_id: str | None = None
+
+    def __post_init__(self) -> None:
+        from ..orderbook_event_state_snapshot.handoff import PublicPublicationHandleV1
+
+        OperationRequestEnvelopeV1.__post_init__(self)
+        _validate_execution_context(self.context)
+        _typed_enum(self.task, TerminalProbabilityTaskV2, "task")
+        _typed_enum(self.estimand, TerminalProbabilityEstimandV2, "estimand")
+        _typed_enum(self.lead_bucket, TerminalProbabilityLeadV2, "lead_bucket")
+        if self.expected_input_lock_id is not None:
+            _canonical_text(self.expected_input_lock_id, "expected_input_lock_id")
+        if (
+            self.stack_id != TERMINAL_PROBABILITY_RESEARCH_STACK_ID
+            or self.component_ids != ()
+            or self.input_values is not None
+            or any(
+                item is not None and type(item) is not PublicPublicationHandleV1
+                for item in (self.publication, self.schedule_publication)
+            )
+            or self.estimand not in {
+                TerminalProbabilityTaskV2.SETTLEMENT_YES: (TerminalProbabilityEstimandV2.YES_GIVEN_VALID,),
+                TerminalProbabilityTaskV2.BINARY_FAIR_VALUE: (
+                    TerminalProbabilityEstimandV2.CONDITIONAL_ON_VALID,
+                    TerminalProbabilityEstimandV2.UNCONDITIONAL,
+                ),
+            }.get(self.task, (TerminalProbabilityEstimandV2.TASK_TARGET,))
+        ):
+            raise ContractValidationError(
+                ReasonCode.INVALID_CONTRACT,
+                "terminal research requires original publication handles and the selected task estimand",
+            )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CompareWithNoTradeRequestV1(OperationRequestEnvelopeV1):
     trade_plan_candidate_id: str
@@ -3646,6 +3724,92 @@ class StackResultV1(_TypedOperationResultV1):
     stack_id: str = ""
     component_outputs: tuple[FrozenFormulaOutputV1, ...] = ()
     conversion_receipt_refs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalProbabilityMarketBenchmarkV2:
+    bid_probability: Decimal
+    midpoint_probability: Decimal
+    ask_probability: Decimal
+    book_publication_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProbabilityScoreResultV2:
+    task_id: str
+    artifact_id: str
+    artifact_scope_id: str
+    request_input_lock_id: str
+    environment_ref: str
+    prediction_receipt_ref: str
+    calibration_receipt_ref: str
+    uncertainty_packet_ref: str
+    independent_review_ref: str
+    source_receipt_refs: tuple[str, ...]
+    raw_margin: float
+    calibrated_probability: float
+    epistemic_lower: float
+    epistemic_upper: float
+    aleatoric_variance: float
+    ood_p_value: float
+    valid_until_ns: int
+    market_benchmark: TerminalProbabilityMarketBenchmarkV2
+    use_limit_ref: str
+    result_state: str = field(default="SCORE_RESEARCH_ONLY", init=False)
+    evidence_level: str = field(default="E2_SYNTHETIC_SOFTWARE_CONFORMANCE", init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ProbabilityComparatorResultV2:
+    comparator_receipt_ref: str
+    fallback_scope: str
+    probability_yes_given_valid: Decimal
+    market_benchmark: TerminalProbabilityMarketBenchmarkV2
+    request_input_lock_id: str
+    valid_until_ns: int
+    use_limit_ref: str
+    result_state: str = field(default="SCORE_RESEARCH_ONLY", init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryFairValueResultV2:
+    estimand: TerminalProbabilityEstimandV2
+    expected_payout: Decimal
+    payout_unit: str
+    qualification_receipt_ref: str | None
+    probability: ProbabilityScoreResultV2 | ProbabilityComparatorResultV2
+    valid_until_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProbabilityModelAbstentionV2:
+    reason_code: str
+    failed_gate: str
+    attempted_artifact_id: str | None
+    fallback_scope: str | None
+    terminal_route: str
+    receipt_ref: str
+    failure_detail: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TerminalProbabilityStackResultV2(StackResultV1):
+    probability_result: (
+        ProbabilityScoreResultV2 | ProbabilityComparatorResultV2
+        | BinaryFairValueResultV2 | ProbabilityModelAbstentionV2
+    )
+
+    def __post_init__(self) -> None:
+        StackResultV1.__post_init__(self)
+        if (self.stack_id != TERMINAL_PROBABILITY_RESEARCH_STACK_ID
+                or self.component_outputs or self.conversion_receipt_refs
+                or type(self.probability_result) not in (
+                    ProbabilityScoreResultV2, ProbabilityComparatorResultV2,
+                    BinaryFairValueResultV2, ProbabilityModelAbstentionV2,
+                )):
+            raise ContractValidationError(
+                ReasonCode.INVALID_CONTRACT, "terminal forecast is a typed research-only stack result",
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -5137,6 +5301,8 @@ class EvidenceMessageKindV1(StrEnum):
     REVIEW_ADMISSION = "REVIEW_ADMISSION"
     RECEIVER_ADMISSION = "RECEIVER_ADMISSION"
     REVIEW_DECISION = "REVIEW_DECISION"
+    PROBABILITY_CALIBRATION_REVIEW = "PROBABILITY_CALIBRATION_REVIEW"
+    PROBABILITY_LIFECYCLE_REVIEW = "PROBABILITY_LIFECYCLE_REVIEW"
     RECEIVER_ACK = "RECEIVER_ACK"
     REVOCATION = "REVOCATION"
 
@@ -5148,6 +5314,8 @@ _EVIDENCE_MESSAGE_PURPOSE_V1 = MappingProxyType({
     EvidenceMessageKindV1.REVIEW_ADMISSION: EvidenceKeyPurposeV1.EVIDENCE_ISSUER,
     EvidenceMessageKindV1.RECEIVER_ADMISSION: EvidenceKeyPurposeV1.EVIDENCE_ISSUER,
     EvidenceMessageKindV1.REVIEW_DECISION: EvidenceKeyPurposeV1.INDEPENDENT_REVIEW,
+    EvidenceMessageKindV1.PROBABILITY_CALIBRATION_REVIEW: EvidenceKeyPurposeV1.INDEPENDENT_REVIEW,
+    EvidenceMessageKindV1.PROBABILITY_LIFECYCLE_REVIEW: EvidenceKeyPurposeV1.INDEPENDENT_REVIEW,
     EvidenceMessageKindV1.RECEIVER_ACK: EvidenceKeyPurposeV1.RECEIVER_ACCEPTANCE,
     EvidenceMessageKindV1.REVOCATION: EvidenceKeyPurposeV1.EVIDENCE_ISSUER,
 })
@@ -6406,6 +6574,76 @@ class EvidenceRevocationPayloadV1:
         return cls(**data)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProbabilityCalibrationQualificationPayloadV2:
+    artifact_id: str
+    bank_id: str
+    fit_input_lock_id: str
+    candidate_ref: str
+    candidate_modules: tuple[tuple[str, str], ...]
+    native_receipt_sha256: str
+    prepare_sha256: str
+    independent_results_sha256: str
+    scope_sha256: str
+    independent_review_ref: str
+    environment_ref: str
+    use_limit_ref: str
+    qualification_role: str
+    producer_owner: str
+
+    def __post_init__(self):
+        for name in ("artifact_id", "bank_id", "native_receipt_sha256", "prepare_sha256",
+                     "independent_results_sha256", "scope_sha256"):
+            value = getattr(self, name)
+            _native_require(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None,
+                            "LP04_QUALIFICATION_ARTIFACT_DIGEST")
+        for name in ("fit_input_lock_id", "candidate_ref", "independent_review_ref", "environment_ref", "use_limit_ref"):
+            _native_ident(getattr(self, name))
+        _native_require(
+            self.qualification_role == "MODEL_WINDOWS" and self.producer_owner == "ROLE-07"
+            and self.use_limit_ref == "US-01::LP04::SYNTHETIC_CONFORMANCE_ONLY",
+            "LP04_QUALIFICATION_ROLE_OR_USE_LIMIT",
+        )
+        _native_require(
+            type(self.candidate_modules) is tuple and 1 <= len(self.candidate_modules) <= 64
+            and all(type(row) is tuple and len(row) == 2 and type(row[0]) is str
+                    and re.fullmatch(r"(src|tests|tools)/[A-Za-z0-9_/-]+\.py", row[0]) is not None
+                    and type(row[1]) is str and re.fullmatch(r"[0-9a-f]{64}", row[1]) is not None
+                    for row in self.candidate_modules)
+            and tuple(sorted(dict(self.candidate_modules).items())) == self.candidate_modules,
+            "LP04_QUALIFICATION_CANDIDATE_MODULE_ROSTER",
+        )
+
+    @classmethod
+    def from_canonical_mapping(cls, value):
+        data = dict(_native_obj(value, tuple(field.name for field in dataclass_fields(cls))))
+        data["candidate_modules"] = _evidence_tuple_decode_v1(
+            data["candidate_modules"], _evidence_tuple_decode_v1,
+        )
+        return cls(**data)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProbabilityLifecycleQualificationPayloadV2:
+    action: str
+    claim_ref: str
+    record_sha256: str
+    root_evidence_ref: str
+
+    def __post_init__(self):
+        _native_require(
+            self.action in {"EXACT_COMPARATOR", "BROADER_COMPARATOR", "DRIFT_WINDOW", "RISK_REARM"}
+            and type(self.record_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", self.record_sha256) is not None
+            and self.claim_ref == f"ROLE-07::{self.action}::{self.record_sha256}",
+            "LP04_LIFECYCLE_REVIEW_CLAIM",
+        )
+        _native_ident(self.root_evidence_ref)
+
+    @classmethod
+    def from_canonical_mapping(cls, value):
+        return cls(**_native_obj(value, tuple(field.name for field in dataclass_fields(cls))))
+
+
 def _evidence_decode_authorization_payload_v1(message: EvidenceAuthorizationMessageV1):
     """Closed admission schema. Unimplemented kinds remain unavailable."""
     from .serialization import _evidence_canonical_object_v1, deterministic_json
@@ -6417,6 +6655,8 @@ def _evidence_decode_authorization_payload_v1(message: EvidenceAuthorizationMess
         EvidenceMessageKindV1.ATTEMPT_GRANT: EvidenceAttemptGrantPayloadV1,
         EvidenceMessageKindV1.REVIEW_ADMISSION: EvidenceReviewAdmissionPayloadV1,
         EvidenceMessageKindV1.REVIEW_DECISION: EvidenceReviewDecisionPayloadV1,
+        EvidenceMessageKindV1.PROBABILITY_CALIBRATION_REVIEW: ProbabilityCalibrationQualificationPayloadV2,
+        EvidenceMessageKindV1.PROBABILITY_LIFECYCLE_REVIEW: ProbabilityLifecycleQualificationPayloadV2,
         EvidenceMessageKindV1.RECEIVER_ADMISSION: EvidenceReceiverAdmissionPayloadV1,
         EvidenceMessageKindV1.RECEIVER_ACK: EvidenceReceiverAckPayloadV1,
         EvidenceMessageKindV1.REVOCATION: EvidenceRevocationPayloadV1,
@@ -6457,6 +6697,16 @@ def _evidence_decode_authorization_payload_v1(message: EvidenceAuthorizationMess
                         and message.generation == payload.new_generation
                         and message.valid_from_wall_ns <= payload.observed_at_ns < message.exclusive_expiry_wall_ns,
                         "LP03_REVOCATION_MESSAGE_BINDING")
+    elif type(payload) is ProbabilityCalibrationQualificationPayloadV2:
+        _native_require(
+            message.subject == payload.artifact_id and message.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE,
+            "LP04_QUALIFICATION_MESSAGE_BINDING",
+        )
+    elif type(payload) is ProbabilityLifecycleQualificationPayloadV2:
+        _native_require(
+            message.subject == payload.claim_ref and message.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE,
+            "LP04_LIFECYCLE_MESSAGE_BINDING",
+        )
     else:
         _native_require(message.subject == payload.record_body["record_id"]
                         and message.audience == payload.consumer_principal

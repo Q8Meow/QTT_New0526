@@ -2661,3 +2661,588 @@ class TestST12FModelRiskLLMAdditiveMatrix:
             assert exc.reason_code is _ST12FReasonCode.ST12F_LLM_ANNOTATION_INVALID
         else:
             raise AssertionError("nonreciprocal annotation graph was accepted")
+
+
+_LP04_SEED = 3606
+_LP04_POPULATION_VERSION = "LP04-SYNTHETIC-POPULATION-V1"
+_LP04_DEPENDENCE_REF = "LP04::SYNTHETIC_EXCHANGEABLE_EVENT_COMPONENTS::V1"
+
+
+@dataclass(frozen=True, slots=True)
+class _LP04NativeInputs:
+    terminal_samples: object
+    terminal_final: tuple
+    terminal_queries: tuple
+    continuous_samples: object
+    continuous_final: tuple
+    continuous_query: object
+    dependence: object
+
+
+def _lp04_fixture_scope(*, terminal=True):
+    from datetime import UTC, datetime
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import probability_model as pm
+
+    task = "PM-SETTLEMENT-YES-V2" if terminal else "PM-TLD-CASH-V2"
+    pack = "TVP-01" if terminal else "DSP-01"
+    names = pm.TVP_01_FEATURES if terminal else (
+        "touch_imbalance", "microprice_displacement_ticks", "spread_ticks",
+    )
+    units = pm.TVP_01_UNITS if terminal else ("DIMENSIONLESS", "TICKS", "TICKS")
+    return pm.ProbabilityArtifactScopeV2(
+        task_id=task,
+        profile_id="KALSHI_US_DCM_DIRECT",
+        sleeve_id="SLEEVE_TEMPORARY_LIQUIDITY_DISLOCATION",
+        scope_id=f"LP04::SYNTHETIC::{task}",
+        cell_manifest_id=f"LP04::CELL::{task}::{pack}::V1",
+        contract_family_id="LP04::KALSHI_BINARY_USD_SYNTHETIC::V1",
+        contract_terms_ref="LP04::SYNTHETIC_TERMS::V1",
+        market_scope_ref="LP04::SYNTHETIC_MARKET_SCOPE::V1",
+        feature_pack_id=pack,
+        ordered_feature_names=names,
+        feature_units=units,
+        label_contract_id="LP04::SYNTHETIC_FINAL_YES::V1" if terminal else "LP04::SYNTHETIC_MATURED_CASH::V1",
+        label_unit="PROBABILITY" if terminal else "USD_PER_CONTRACT",
+        horizon_or_lead_bucket="LEAD_1H" if terminal else "LP04::SYNTHETIC_CASH_DELAY::V1",
+        source_version_ref="LP04::SYNTHETIC_POPULATION_SOURCE::V1",
+        source_epoch_ref="LP04::SYNTHETIC_POPULATION_EPOCH::V1",
+        source_rights_ref="LP04::SYNTHETIC_POPULATION_RESEARCH::V1",
+        environment_ref="MODEL_WINDOWS::CPYTHON_3.14.7::LP04_WHEEL_LOCK_V1",
+        dependence_policy_ref=_LP04_DEPENDENCE_REF,
+        split_policy_ref="LP04::CHRONOLOGICAL_20_PERCENT_WITH_EMBARGO::V1",
+        estimator_policy_ref="LP04::LOGISTIC_LBFGS::V1" if terminal else "LP04::HUBER_1_35::V1",
+        calibration_policy_ref="LP04::FROZEN_HELD_OUT_SIGMOID::V1" if terminal else "LP04::HELD_OUT_RESIDUALS::V1",
+        uncertainty_policy_ref="LP04::PCG64_1000::V1" if terminal else "LP04::SPLIT_CONFORMAL_95::V1",
+        ood_policy_ref="LP04::CALIBRATION_MAX_ABSOLUTE_Z_TAIL::V1",
+        drift_policy_ref="LP04::G0_DRIFT_POLICY::V1",
+        model_risk_ref="LP04::SYNTHETIC_RISK_LIMIT::V1",
+        snapshot_ref="LP04::SYNTHETIC_POPULATION_INPUT_LOCK::V1",
+        use_limit_ref="US-01::LP04::SYNTHETIC_CONFORMANCE_ONLY",
+        independent_review_ref="LP04::INDEPENDENT_ORACLE_REQUIRED::V1",
+        rollback_ref="LP04::SYNTHETIC_NO_INCUMBENT::V1",
+        valid_until_utc=datetime(2027, 1, 1, tzinfo=UTC),
+        provenance="SYNTHETIC_CONFORMANCE_ONLY",
+    )
+
+
+def _lp04_population(terminal):
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+    from math import log1p
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import probability_model as pm
+
+    size = 640 if terminal else 360
+    surface = "TERMINAL" if terminal else "CONTINUOUS"
+    origin = datetime(2026, 1 if terminal else 3, 1, tzinfo=UTC)
+    rows = []
+    for index in range(size):
+        shortened_gap = 2 if terminal and index in (409, 512) else 0
+        available = origin + timedelta(hours=8 * index - shortened_gap)
+        bid_ticks = 22 + (37 * index % 45)
+        spread_ticks = 1 + (17 * index % 5)
+        bid_qty = 12 + (23 * index % 43)
+        ask_qty = 10 + (19 * index % 37)
+        minutes = 60 + (31 * index % 46)
+        imbalance = (bid_qty - ask_qty) / (bid_qty + ask_qty)
+        displacement = spread_ticks * (bid_qty - ask_qty) / (2 * (bid_qty + ask_qty))
+        if terminal:
+            features = (
+                (2 * bid_ticks + spread_ticks) / 200, log1p(minutes / 60), float(spread_ticks),
+                imbalance, displacement, log1p(bid_qty + ask_qty),
+            )
+            target = int((53 * index % 101) < 32 + (bid_ticks - 22) * 3 // 4 + (bid_qty - ask_qty) // 4)
+        else:
+            features = (imbalance, displacement, float(spread_ticks))
+            thousandths = 8 * (bid_qty - ask_qty) + 19 * spread_ticks + (47 * index % 31) - 15
+            target = Decimal(thousandths + (230 if index % 29 == 0 else 0)).scaleb(-3)
+        identity = f"{_LP04_POPULATION_VERSION}::{surface}::{index:04d}"
+        rows.append(pm.ProbabilityObservationV2(
+            identity + "::OBS", identity + "::EVENT", features, target, "FINAL", available,
+            available + timedelta(hours=2), available + timedelta(hours=2, minutes=15),
+            identity + "::FEATURE_COMMIT", identity + "::LABEL_COMMIT",
+            (Decimal(bid_ticks).scaleb(-2), Decimal(bid_ticks + spread_ticks).scaleb(-2)) if terminal else None,
+        ))
+    end = rows[-1].label_knowable_at_utc
+    for state in ("CENSORED", "INCONSISTENT", "PENDING", "REOPENED", "VOID"):
+        identity = f"{_LP04_POPULATION_VERSION}::{surface}::{state}"
+        rows.append(pm.ProbabilityObservationV2(
+            identity + "::OBS", identity + "::EVENT", (), None, state, end,
+            None, None, identity + "::FEATURE_COMMIT", identity + "::LIFECYCLE_COMMIT",
+        ))
+    return tuple(rows)
+
+
+def _lp04_native_inputs(scope=None):
+    from datetime import timedelta
+    from math import log1p
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import probability_model as pm
+
+    terminal_scope = _lp04_fixture_scope() if scope is None else scope
+    continuous_scope = _lp04_fixture_scope(terminal=False)
+    terminal_rows = _lp04_population(True)
+    continuous_rows = _lp04_population(False)
+
+    def split(scope, rows, final_begin, label):
+        return pm.split_probability_observations(
+            scope, rows, fit_input_lock_id=f"{_LP04_POPULATION_VERSION}::{label}::FIT_LOCK",
+            fit_cutoff=rows[final_begin].available_at_utc - timedelta(minutes=1),
+            evaluation_cutoff=rows[-1].available_at_utc + timedelta(minutes=1),
+            maximum_label_horizon=timedelta(hours=3), spillover=timedelta(hours=1),
+        )
+
+    terminal_samples, terminal_final = split(terminal_scope, terminal_rows, 512, "TERMINAL")
+    continuous_samples, continuous_final = split(continuous_scope, continuous_rows, 288, "CONTINUOUS")
+    terminal_queries = (
+        pm.ProbabilityQueryV2(
+            terminal_scope, "LP04::SYNTHETIC::QUERY_1::LOCK",
+            (0.46, log1p(1), 2.0, 0.5, 0.5, log1p(40)),
+        ),
+        pm.ProbabilityQueryV2(
+            terminal_scope, "LP04::SYNTHETIC::QUERY_2::LOCK",
+            (0.495, log1p(1.25), 3.0, 6 / 44, 18 / 88, log1p(44)),
+        ),
+    )
+    continuous_query = pm.ProbabilityQueryV2(
+        continuous_scope, "LP04::SYNTHETIC::CONTINUOUS_QUERY::LOCK", (0.125, 0.1875, 3.0),
+    )
+    return _LP04NativeInputs(
+        terminal_samples, terminal_final, terminal_queries, continuous_samples, continuous_final, continuous_query,
+        pm.DependenceMethodV2("PAIRED_IID_CLUSTERS", _LP04_DEPENDENCE_REF, "LP04::NATIVE_SINGLE_WORKER::V1", _LP04_SEED),
+    )
+
+
+class TestLP04ProbabilityNumericalMatrix:
+    def test_lp04_probability_pure_preflight_matrix(self) -> None:
+        _lp04_probability_pure_preflight()
+
+
+def _lp04_probability_pure_preflight() -> None:
+    from fractions import Fraction
+    from math import isfinite
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import probability_model as pm
+
+    imports_before = set(sys.modules)
+    inputs = _lp04_native_inputs()
+    terminal = inputs.terminal_samples
+    continuous = inputs.continuous_samples
+    assert (len(terminal.fit), len(terminal.calibration), len(inputs.terminal_final)) == (408, 102, 128)
+    assert (len(continuous.fit), len(continuous.calibration), len(inputs.continuous_final)) == (188, 100, 72)
+    assert terminal.purged_cluster_ids == tuple(
+        f"{_LP04_POPULATION_VERSION}::TERMINAL::{index:04d}::EVENT" for index in (408, 511)
+    )
+    assert dict(terminal.lifecycle_counts) == {
+        "CENSORED": 1, "FINAL": 640, "INCONSISTENT": 1, "PENDING": 1, "REOPENED": 1, "VOID": 1,
+    }
+    assert {row.row_id for item in terminal.fit for row in item.rows}.isdisjoint(
+        row.row_id for item in terminal.calibration for row in item.rows
+    )
+    assert {row.row_id for item in inputs.terminal_final for row in item.rows}.isdisjoint(
+        row.row_id for item in terminal.fit + terminal.calibration for row in item.rows
+    )
+    assert all(len({row.feature_values[j] for item in terminal.fit for row in item.rows}) > 1
+               for j in range(len(pm.TVP_01_FEATURES)))
+
+    with pytest.raises(pm.ProbabilityModelError, match="terminal feature pack"):
+        replace(terminal.scope, ordered_feature_names=tuple(reversed(pm.TVP_01_FEATURES)))
+    with pytest.raises(pm.ProbabilityModelError, match="unapproved model research scope"):
+        replace(terminal.scope, provenance="AUTHENTIC_ACTIVATED")
+    with pytest.raises(pm.ProbabilityModelError, match="binary64"):
+        replace(inputs.terminal_queries[0], feature_values=(float("nan"), *inputs.terminal_queries[0].feature_values[1:]))
+    assert pm.ood_tail_rank((1.0,) * 99, 1.0) == 1
+    assert pm.ood_tail_rank((1.0,) * 99, 2.0) == Fraction(1, 100)
+    assert pm.ood_tail_rank((1.0,) * 100, 2.0) < Fraction(1, 100)
+    assert all(isfinite(pm.calibration_diagnostic_logit(p)) for p in (0.0, 1.0))
+    assert pm.calibration_diagnostic_logit(0.0) < 0 < pm.calibration_diagnostic_logit(1.0)
+    if sys.version_info[:3] != (3, 14, 7) or sys.flags.isolated != 1:
+        with pytest.raises(pm.ProbabilityModelError) as not_ready:
+            pm.fit_probability_classifier(terminal, inputs.dependence)
+        assert not_ready.value.probability_reason == "ENVIRONMENT_NOT_READY"
+    assert not (set(sys.modules) - imports_before) & {"numpy", "scipy", "sklearn", "arch"}
+
+
+def _lp04_numeric_json(value):
+    from datetime import datetime
+    from decimal import Decimal
+
+    if type(value) is float:
+        return value.hex()
+    if type(value) is Decimal:
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat().replace("+00:00", "Z")
+    if isinstance(value, Mapping):
+        return {key: _lp04_numeric_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_lp04_numeric_json(item) for item in value]
+    if is_dataclass(value):
+        return {item.name: _lp04_numeric_json(getattr(value, item.name)) for item in fields(value)}
+    return value
+
+
+def run_lp04_native_acceptance(stage: str, *, run_root: Path, scope=None, queries=None) -> dict:
+    """Standalone numerical caller used by the independently supervised target model role."""
+    from datetime import timedelta
+    from hashlib import sha256
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import probability_model as pm
+
+    assert stage in ("precheck", "acceptance")
+    assert run_root.is_dir()
+    if stage == "acceptance":
+        assert type(scope) is pm.ProbabilityArtifactScopeV2 and queries is not None
+    inputs = _lp04_native_inputs(scope)
+    queries = inputs.terminal_queries if queries is None else queries
+    assert type(queries) is tuple and len(queries) == 2
+    assert all(type(query) is pm.ProbabilityQueryV2 and query.scope == inputs.terminal_samples.scope
+               for query in queries)
+    assert queries[0].input_lock_id != queries[1].input_lock_id
+    assert queries[0].feature_values != queries[1].feature_values
+    metadata = pm.verify_probability_model_environment(inputs.terminal_samples.scope.environment_ref)
+    from threadpoolctl import threadpool_info
+
+    def retain(name, raw):
+        with (run_root / name).open("xb") as target:
+            target.write(raw)
+        return {"artifact": name, "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+
+    def matching_refusal(call, reason):
+        try:
+            call()
+        except pm.ProbabilityModelError as exc:
+            assert exc.probability_reason == reason
+            return exc.probability_reason
+        raise AssertionError(f"expected native refusal {reason}")
+
+    probes = tuple(query.feature_values for query in queries)
+    artifact = pm.fit_probability_classifier(inputs.terminal_samples, inputs.dependence, parity_vectors=probes)
+    classification_bytes = pm.encode_probability_artifact(artifact)
+    classifier_receipt = retain("classification.json", classification_bytes)
+    assert artifact == pm.decode_probability_artifact(classification_bytes)
+    assert artifact.artifact_id == classifier_receipt["sha256"]
+    regression = pm.fit_continuous_regression(
+        inputs.continuous_samples, inputs.dependence, parity_vectors=(inputs.continuous_query.feature_values,),
+    )
+    regression_bytes = pm.encode_probability_artifact(regression)
+    regression_receipt = retain("regression.json", regression_bytes)
+    assert regression == pm.decode_probability_artifact(regression_bytes)
+    assert regression.artifact_id == regression_receipt["sha256"]
+    continuous_score = pm.score_continuous(regression, inputs.continuous_query)
+
+    evaluate_at = inputs.terminal_final[-1].ends_at + timedelta(minutes=1)
+    continuous_metrics = pm.heldout_continuous_metrics(
+        regression, inputs.continuous_final,
+        evaluation_cutoff=inputs.continuous_final[-1].ends_at + timedelta(minutes=1),
+    )
+    assert continuous_metrics["final_clusters"] == continuous_metrics["final_rows"] == 72
+    assert 0 <= continuous_metrics["covered_rows"] <= continuous_metrics["eligible_rows"] <= 72
+    jeffreys = pm.jeffreys_comparator_interval(artifact, queries[0])
+    wrong_scope_query = replace(queries[0], scope=replace(artifact.scope, contract_terms_ref="LP04::WRONG_TERMS"))
+    wrong_scope = matching_refusal(
+        lambda: pm.predict_probability_data_only(artifact, wrong_scope_query), "MODEL_SCOPE_UNAVAILABLE",
+    )
+    mutated = json.loads(classification_bytes)
+    mutated["parameters"]["calibration"]["response"] = "predict_proba"
+    bad_response = matching_refusal(
+        lambda: pm.decode_probability_artifact(pm._json_bytes(mutated)), "MODEL_DATA_INVALID",
+    )
+    bad_codec = matching_refusal(
+        lambda: pm.decode_probability_artifact(classification_bytes + b"\n"), "MODEL_DATA_INVALID",
+    )
+
+    bank = None
+    diagnostic = None
+    bank_receipt = None
+    invalid_replicate = None
+    fit_denials = None
+    stationary = None
+    if stage == "precheck":
+        metrics = pm.heldout_probability_metrics(artifact, inputs.terminal_final, evaluation_cutoff=evaluate_at)
+        scores = tuple(pm.predict_probability_data_only(artifact, query) for query in queries)
+        samples = inputs.terminal_samples
+        zero_variance = tuple(
+            replace(cluster, rows=tuple(
+                replace(row, feature_values=(0.5, *row.feature_values[1:])) for row in cluster.rows
+            ))
+            for cluster in samples.fit
+        )
+        single_class = tuple(
+            replace(cluster, rows=tuple(replace(row, target=0) for row in cluster.rows)) for cluster in samples.calibration
+        )
+        fit_denials = {
+            "zero_selected_variance": matching_refusal(
+                lambda: pm._fit_classifier_parameters(zero_variance, samples.calibration, probes),
+                "SELECTED_VARIANCE_UNAVAILABLE",
+            ),
+            "single_calibration_class": matching_refusal(
+                lambda: pm._fit_classifier_parameters(samples.fit, single_class, probes),
+                "CLASS_SUPPORT_UNAVAILABLE",
+            ),
+        }
+        stationary_method, estimates = pm.select_stationary_dependence(
+            tuple((((3 * i + i * i) % 19) / 11, float(i % 7), 1.0) for i in range(32)),
+            reference_ref="LP04::SYNTHETIC_STATIONARY_REFERENCE::V1",
+            reference_column_names=("REFERENCE_X", "REFERENCE_Y", "CONSTANT_DIAGNOSTIC"),
+            acceptance_ref="LP04::STATIONARY_METHOD_CONFORMANCE::V1",
+            resource_policy_ref=inputs.dependence.resource_policy_ref, master_seed=_LP04_SEED,
+            environment_ref=artifact.scope.environment_ref,
+        )
+        stationary_plan = pm._plan_for(
+            samples.fit[:8], lock_id=samples.fit_input_lock_id, cohort_ref=samples.split_digest,
+            cutoff=samples.fit_cutoff, partition="METRIC_REFERENCE", dependence=stationary_method,
+        )
+        assert len(stationary_plan.indices) == 1000
+        assert dict(estimates)["CONSTANT_DIAGNOSTIC"] is None
+        stationary = {
+            "method": stationary_method, "estimates": estimates,
+            "first_replicate": stationary_plan.occurrences(0),
+            "plan": pm._plan_record(stationary_plan),
+        }
+    else:
+        bank = pm.fit_probability_uncertainty_bank(artifact, inputs.terminal_samples, parity_vectors=probes)
+        bank_receipt = retain("uncertainty.json", pm.encode_probability_bank(bank))
+        assert bank.bank_id == bank_receipt["sha256"]
+        scores = tuple(pm.score_probability_offline(artifact, bank, query) for query in queries)
+        metrics, diagnostic = pm.heldout_probability_evidence(artifact, inputs.terminal_final, evaluation_cutoff=evaluate_at)
+        assert diagnostic["plan"]["spec"]["plan_id"] == metrics["paired"]["plan_id"]
+        failed = replace(bank.records[0], status="INVALID", values=None, reason="CLASS_SUPPORT_UNAVAILABLE")
+        invalid = replace(bank, records=(failed, *bank.records[1:]))
+        invalid_replicate = matching_refusal(
+            lambda: pm.score_probability_offline(artifact, invalid, queries[0]), "UNCERTAINTY_BANK_UNAVAILABLE",
+        )
+        assert len(invalid.records) == len(bank.records) == 1000
+        assert invalid.records[0].replicate == 0 and invalid.records[1:] == bank.records[1:]
+    assert metrics["final_clusters"] == metrics["final_rows"] == 128
+    assert (metrics["eligible_rows"] + metrics["ood_abstention_rows"] + metrics["pairing_unavailable_rows"]
+            == metrics["final_rows"])
+    assert set(metrics["comparators"]) == {"LEARNED", "JEFFREYS", "MARKET_MIDPOINT"}
+    for summary in metrics["comparators"].values():
+        assert len(summary["calibration"]["bins"]) == 10
+        assert sum(bin_row["count"] for bin_row in summary["calibration"]["bins"]) == metrics["eligible_rows"]
+    loaded = tuple(
+        {
+            "provider": item["internal_api"], "file": item["filepath"],
+            "threads": item["num_threads"], "threading_layer": item.get("threading_layer"),
+        }
+        for item in threadpool_info()
+    )
+    assert loaded and all(item["threads"] == 1 for item in loaded)
+    report = _lp04_numeric_json({
+        "stage": stage,
+        "population_version": _LP04_POPULATION_VERSION,
+        "result_state": "SCORE_RESEARCH_ONLY",
+        "native_environment": metadata,
+        "backends": loaded,
+        "classification_artifact": classifier_receipt,
+        "regression_artifact": regression_receipt,
+        "uncertainty_bank": bank_receipt,
+        "queries": [
+            {**_lp04_numeric_json(score), "feature_values": query.feature_values}
+            for query, score in zip(queries, scores, strict=True)
+        ],
+        "continuous": {**_lp04_numeric_json(continuous_score), "feature_values": inputs.continuous_query.feature_values},
+        "metrics": metrics,
+        "continuous_metrics": continuous_metrics,
+        "calibration_diagnostic": diagnostic,
+        "stationary_precheck": stationary,
+        "split_facts": {
+            "terminal_clusters": (len(inputs.terminal_samples.fit), len(inputs.terminal_samples.calibration),
+                                  len(inputs.terminal_final)),
+            "continuous_clusters": (len(inputs.continuous_samples.fit), len(inputs.continuous_samples.calibration),
+                                    len(inputs.continuous_final)),
+            "maximum_label_horizon_seconds": inputs.terminal_samples.maximum_label_horizon.total_seconds(),
+            "spillover_seconds": inputs.terminal_samples.spillover.total_seconds(),
+            "terminal_purged_cluster_ids": inputs.terminal_samples.purged_cluster_ids,
+            "evaluation_cutoff": evaluate_at,
+        },
+        "jeffreys_posterior": {"mean": jeffreys[0], "lower": jeffreys[1], "upper": jeffreys[2]},
+        "codec_noncanonical": bad_codec,
+        "wrong_calibration_response": bad_response,
+        "wrong_scope": wrong_scope,
+        "fit_denials": fit_denials,
+        "invalid_replicate": invalid_replicate,
+        "bootstrap_ranks": (25, 975) if bank is not None else None,
+    })
+    retain("numerics.json", pm._json_bytes(report))
+    return {
+        "artifact": artifact, "bank": bank, "queries": queries, "query_scores": scores,
+        "regression_artifact": regression, "continuous_query": inputs.continuous_query,
+        "continuous_score": continuous_score, "report": report,
+    }
+
+
+class TestLP04ProbabilityDriftMatrix:
+    def test_drift_family_and_latched_recovery(self, tmp_path):
+        _assert_lp04_drift_family_and_latched_recovery(tmp_path)
+
+
+def _assert_lp04_drift_family_and_latched_recovery(tmp_path):
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+    from fractions import Fraction
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.implementation_registry import (
+        _PairedClusterPlanSpecV36, _PairedClusterPlanV36,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.model_risk import (
+        CalibratedProbabilityModelOwnerV1, ProbabilityDriftMetricBankV2, ProbabilityDriftObservationV2,
+        ProbabilityDriftStateV2, advance_probability_drift_v2, assess_probability_drift_v2,
+        probability_drift_review_record_v2, terminal_probability_drift_targets_v2,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.probability_model import (
+        ProbabilityModelError, TVP_01_FEATURES,
+    )
+
+    names = terminal_probability_drift_targets_v2(TVP_01_FEATURES, calibration_diagnostics=True)
+    assert len(names) == 30
+    assert names[:3] == (
+        "market_yes_mid_probability::STANDARDIZED_MEAN",
+        "market_yes_mid_probability::STANDARDIZED_SECOND_MOMENT",
+        "market_yes_mid_probability::MISSING_RATE",
+    )
+    assert names[-5:] == (
+        "SOURCE_COMPOSITION", "RIGHTS_COMPOSITION", "FRESHNESS_COMPOSITION",
+        "LATENCY_COMPOSITION", "REVISION_COMPOSITION",
+    )
+    anchor = datetime(2026, 8, 30, tzinfo=UTC)
+
+    def plan(name, partition, day, count=200):
+        spec = _PairedClusterPlanSpecV36(
+            plan_id=name, schema_version="PCG64_PAIRED_CLUSTER_PLAN_V36", input_lock_id=f"LOCK::{name}",
+            cohort_ref=f"COHORT::{name}", partition=partition,
+            ordered_source_cluster_ids=tuple(f"{name}::CLUSTER::{index}" for index in range(count)),
+            ordered_row_ids_by_cluster=tuple((f"{name}::ROW::{index}",) for index in range(count)),
+            method="PAIRED_IID_CLUSTERS", block_length=None, replicate_count=1000, master_seed=8104,
+            numpy_version="2.5.2", dependence_acceptance_ref="SYN::IID_REVIEW", resource_policy_ref="SYN::BOUND",
+            fit_or_evaluation_cutoff=anchor + timedelta(days=day),
+        )
+        return _PairedClusterPlanV36(spec, (tuple(range(count)),) * 1000)
+
+    reference = plan("REF", "METRIC_REFERENCE", 0)
+    current = plan("CUR", "METRIC_CURRENT", 1)
+    width = len(names)
+    rest = (0.25,) * (width - 5)
+    reference_bank = ProbabilityDriftMetricBankV2(
+        reference.spec.plan_id, names, (0.25, 0.25, 0.25, 0.0, 0.0, *rest),
+        ((0.25, 0.25, 0.25, 0.5, 0.5, *rest),) * 500 + ((0.25, 0.25, 0.25, 1.5, 0.5, *rest),) * 500,
+    )
+    current_bank = ProbabilityDriftMetricBankV2(
+        current.spec.plan_id, names, (0.75, 0.75, 0.75, 1.0, 1.0, *rest),
+        ((0.75, 0.75, 0.75, 1.5, 2.5, *rest),) * 500 + ((0.75, 0.75, 0.75, 2.5, 2.5, *rest),) * 500,
+    )
+    inputs = dict(
+        artifact_id="SYN::LP04_ARTIFACT", feature_names=TVP_01_FEATURES, calibration_diagnostics=True,
+        reference_plan=reference, current_plan=current, reference_bank=reference_bank, current_bank=current_bank,
+    )
+    assessed = assess_probability_drift_v2(**inputs)
+    assert len(assessed.metrics) == width
+    assert tuple(metric.name for metric in assessed.metrics if metric.material_breach) == names[:3]
+    assert assessed.metrics[0].p_value == Fraction(1, 1001)
+    assert assessed.metrics[3].by_rejected and not assessed.metrics[3].material_breach
+    assert (assessed.metrics[3].reference_lower, assessed.metrics[3].reference_upper) == (0.5, 1.5)
+    assert assessed.metrics[4].p_value == 1 and assessed.metrics[4].tie_count == 1000
+    with pytest.raises(ProbabilityModelError) as missing_target:
+        assess_probability_drift_v2(**dict(inputs, current_bank=replace(current_bank, target_names=names[:-1])))
+    assert missing_target.value.probability_reason == "DRIFT_METRIC_UNAVAILABLE"
+    with pytest.raises(ProbabilityModelError) as too_few:
+        assess_probability_drift_v2(**dict(inputs, current_plan=plan("SHORT", "METRIC_CURRENT", 2, 199)))
+    assert too_few.value.probability_reason == "DEPENDENCE_METHOD_UNAVAILABLE"
+
+    first = ProbabilityDriftObservationV2("BREACH::1", assessed.cluster_ids, assessment=assessed)
+    warning = advance_probability_drift_v2(ProbabilityDriftStateV2(), first)
+    assert warning.breach_streak == 1 and not warning.quarantined
+    assert advance_probability_drift_v2(warning, first) is warning
+    for invalid in (replace(first, window_ref="OVERLAP"), replace(first, confirmed_hard_failure="RIGHTS", assessment=None)):
+        with pytest.raises(ProbabilityModelError) as conflict:
+            advance_probability_drift_v2(warning, invalid)
+        assert conflict.value.probability_reason == "DRIFT_EVIDENCE_CONFLICT"
+
+    def observation(name, *, green=False):
+        ids = tuple(f"{name}::{index}" for index in range(200))
+        metrics = tuple(
+            replace(metric, p_value=Fraction(1), tie_count=1000, strict_exceedance_count=0,
+                    by_rejected=False, material_breach=False)
+            for metric in assessed.metrics
+        ) if green else assessed.metrics
+        return ProbabilityDriftObservationV2(
+            name, ids, assessment=replace(assessed, cluster_ids=ids, current_plan_ref=f"PLAN::{name}", metrics=metrics),
+        )
+
+    unavailable = ProbabilityDriftObservationV2("UNAVAILABLE", (), unavailable_reason="MATURE_SUPPORT_UNAVAILABLE")
+    broken = advance_probability_drift_v2(warning, unavailable)
+    assert broken.breach_streak == 0 and broken.green_window_refs == ()
+    second = observation("BREACH::2")
+    assert not advance_probability_drift_v2(broken, second).quarantined
+    quarantine = advance_probability_drift_v2(warning, second)
+    assert quarantine.breach_streak == 2 and quarantine.quarantined
+    hard = ProbabilityDriftObservationV2("HARD::RIGHTS", (), confirmed_hard_failure="RIGHTS")
+    assert advance_probability_drift_v2(ProbabilityDriftStateV2(), hard).quarantined
+    one_green = advance_probability_drift_v2(quarantine, observation("GREEN::1", green=True))
+    assert one_green.quarantined and one_green.green_window_refs == ("GREEN::1",)
+    assert advance_probability_drift_v2(one_green, unavailable).green_window_refs == ()
+    second_green = observation("GREEN::2", green=True)
+    for bad_metrics in (
+        second_green.assessment.metrics[:1],
+        (replace(second_green.assessment.metrics[0], tie_count=999), *second_green.assessment.metrics[1:]),
+        (replace(second_green.assessment.metrics[0], by_rejected=True), *second_green.assessment.metrics[1:]),
+    ):
+        unsafe = replace(second_green, assessment=replace(second_green.assessment, metrics=bad_metrics))
+        with pytest.raises(ProbabilityModelError) as refusal:
+            advance_probability_drift_v2(one_green, unsafe)
+        assert refusal.value.probability_reason == "DRIFT_METRIC_UNAVAILABLE"
+        assert one_green.quarantined and one_green.green_window_refs == ("GREEN::1",)
+    recovery = advance_probability_drift_v2(one_green, second_green)
+    assert recovery.quarantined and recovery.green_window_refs == ("GREEN::1", "GREEN::2")
+    assert recovery.last_rearm_ref is None
+
+    history = tuple(replace(unavailable, window_ref=f"HISTORY::{index}") for index in range(10_000))
+    at_capacity = ProbabilityDriftStateV2(history=history)
+    assert advance_probability_drift_v2(at_capacity, history[-1]) is at_capacity
+    with pytest.raises(ProbabilityModelError) as capacity:
+        advance_probability_drift_v2(at_capacity, unavailable)
+    assert capacity.value.probability_reason == "DRIFT_RESOURCE_BOUND"
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.evidence import (
+        ComputationEvidenceServiceV1, sign_probability_lifecycle_review_v2,
+    )
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_b.test_service_operations import (
+        provision_lp04_review_hosts_v2,
+    )
+
+    verifier, reviewer, issued_ns, expires_ns = provision_lp04_review_hosts_v2(candidate_ref="SYN::LP04_DRIFT")
+    reviewer_key, owner_key = object(), object()
+    issuer = ComputationEvidenceServiceV1.bind_probability_research_v2(
+        reviewer_id=reviewer.public_configuration.service_principal,
+        review_context=reviewer_key, verifier_host=verifier,
+    )
+    scope = replace(_lp04_fixture_scope(), use_limit_ref="US-01::LP04::SYNTHETIC_CONFORMANCE_ONLY")
+    owner = CalibratedProbabilityModelOwnerV1(
+        scope=scope, evidence_owner=issuer, owner_context=owner_key, artifact_directory=tmp_path,
+    )
+    artifact_id = "f" * 64
+    owner._drift[artifact_id] = ProbabilityDriftStateV2()
+    root = "SYN::VERIFIED_HARD_PROOF"
+    signed = sign_probability_lifecycle_review_v2(
+        reviewer_host=reviewer, issuer_principal=verifier.public_configuration.service_principal,
+        action="DRIFT_WINDOW", record=probability_drift_review_record_v2(artifact_id, hard, anchor),
+        root_evidence_ref=root, valid_from_wall_ns=issued_ns, valid_until_wall_ns=expires_ns,
+    )
+    hard_receipt = issuer.issue_probability_drift_window_v2(
+        review_context=reviewer_key, artifact_id=artifact_id, observation=hard,
+        maturity_cutoff=anchor, root_evidence_ref=root, signed_review=signed,
+    )
+
+    def unavailable_storage(_artifact_id):
+        raise OSError("synthetic quarantine storage error")
+
+    with pytest.MonkeyPatch.context() as storage:
+        storage.setattr(owner, "_retain_quarantine", unavailable_storage)
+        with pytest.raises(OSError, match="quarantine storage error"):
+            owner.record_drift_window_v2(owner_context=owner_key, receipt=hard_receipt, evaluated_at=anchor)
+        assert owner._drift[artifact_id].quarantined
+    state = owner.record_drift_window_v2(owner_context=owner_key, receipt=hard_receipt, evaluated_at=anchor)
+    assert state.quarantined and state.history == (hard,)
+    assert owner._quarantine_path(artifact_id).is_file() and state.last_rearm_ref is None

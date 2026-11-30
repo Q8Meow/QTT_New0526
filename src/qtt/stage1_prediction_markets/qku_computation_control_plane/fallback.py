@@ -47,6 +47,20 @@ EXPECTED_PUBLIC_OPERATION_ERRORS = (
 )
 
 
+def eligible_terminal_research_comparators_v2(comparators):
+    """The ROLE-07 fallback never interprets a different-profile prior as eligible."""
+    for scope in ("EXACT_SCOPE", "BROADER_RESEARCH_SCOPE"):
+        comparator = comparators.get(scope)
+        if comparator is None or comparator.fit_profile_id != comparator.target_scope.profile_id:
+            continue
+        if scope == "EXACT_SCOPE" and comparator.fit_scope_id == comparator.target_scope.scope_id:
+            yield scope, comparator
+        elif (scope == "BROADER_RESEARCH_SCOPE"
+              and comparator.fit_scope_id != comparator.target_scope.scope_id
+              and comparator.broader_authority_ref):
+            yield scope, comparator
+
+
 @dataclass(frozen=True, slots=True)
 class FallbackDispositionV1:
     status: OperationStatusV1
@@ -120,6 +134,7 @@ _BLOCKER_BY_REASON_SUFFIX: Mapping[str, OperationBlockerCodeV1] = MappingProxyTy
         "FIXTURE_NOT_EVIDENCE": OperationBlockerCodeV1.EVIDENCE_REFERENCE_UNAVAILABLE,
         "BUNDLE_STALE": OperationBlockerCodeV1.EVIDENCE_REFERENCE_UNAVAILABLE,
         "EVIDENCE_IDENTITY_INVALID": OperationBlockerCodeV1.INVALID_REQUEST,
+        "MODEL_ARTIFACT_REQUIRED": OperationBlockerCodeV1.EVIDENCE_REFERENCE_UNAVAILABLE,
     }
 )
 
@@ -133,6 +148,7 @@ class PublicFallbackBoundaryV1:
         suffix = (
             reason.removeprefix("ST12A_")
             .removeprefix("ST12B_")
+            .removeprefix("ST12C_")
             .removeprefix("ST12F_")
         )
         blocker = _BLOCKER_BY_REASON_SUFFIX.get(

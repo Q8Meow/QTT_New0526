@@ -545,6 +545,9 @@ def _assert_kalshi_shared_native_admission(root):
     target.write_text(source, encoding='utf-8')
     assert runtime._scan_python_content(PurePosixPath(relative), source, ['forbid_source_retrieval']) == []
     assert readiness._scan_forbidden_python_usage(root) == []
+    target.with_name('probability_model.py').write_text(
+        '"""Inert probability module for the isolated topology fixture."""\n', encoding='utf-8',
+    )
     evidence_relative = 'src/qtt/stage1_prediction_markets/qku_computation_control_plane/evidence.py'
     evidence_source = (
         'from threading import Lock\n'
@@ -554,6 +557,13 @@ def _assert_kalshi_shared_native_admission(root):
         '    def publish(self):\n'
         '        with self._cache_publication_lock:\n'
         '            pass\n'
+        'class ComputationEvidenceServiceV1:\n'
+        '    @classmethod\n'
+        '    def bind_probability_research_v2(cls, reviewer_id, review_context, verifier_host):\n'
+        '        from threading import RLock\n'
+        '        result = object.__new__(cls)\n'
+        '        result._probability_review_binding = (result, reviewer_id, review_context, RLock(), {}, verifier_host)\n'
+        '        return result\n'
     )
 
     def operations_admits(candidate, owner_relative=relative, extra_source=None):

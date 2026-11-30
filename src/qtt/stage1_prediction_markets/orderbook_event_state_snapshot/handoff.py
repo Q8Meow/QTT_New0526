@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -582,6 +583,102 @@ _PUBLIC_PIT_BATCHES_V1 = {}
 _PUBLIC_PUBLICATION_SLOTS_V1 = {}
 _PUBLIC_PUBLICATION_APPENDS_V1 = {}
 _PUBLIC_PUBLICATION_HANDLES_V1 = {}
+_PUBLIC_TERMINAL_ROOT_ROSTERS_V1 = {}
+_PUBLIC_TERMINAL_PUBLICATION_LOCK_V1 = RLock()
+
+
+def _public_terminal_storage_key_v1(root):
+    return root.path, root.identity
+
+
+def _public_terminal_inventory_key_v1(entry, metadata):
+    return (
+        id(entry[1]._inputs["storage_root"]), metadata.profile_id,
+        metadata.market_id, metadata.event_id_or_none, metadata.series_id_or_none, metadata.instrument_id,
+    )
+
+
+def _public_terminal_root_entries_v1(root):
+    return tuple(row for row in _PUBLIC_PUBLICATION_HANDLES_V1.copy().values()
+                 if row[1]._inputs["storage_root"] is root)
+
+
+def _public_terminal_retained_roster_v1(*, adapter, root, issuance_ref):
+    """Check all durable issuance identities against the owner's live originals."""
+    expected = frozenset((issuance_ref, *(row[7].record_id for row in _public_terminal_root_entries_v1(root))))
+    prefix = '["PUBLIC_NATIVE_PUBLICATION_V1",'
+    adapter._bound_public_busy_wait_v1()
+    rows = adapter._connection.execute(
+        "SELECT record_id FROM receipt_records WHERE substr(record_id,1,?)=? AND substr(record_id,-3)=? LIMIT ?",
+        (len(prefix), prefix, ",2]", len(expected) + 1),
+    ).fetchall()
+    retained = frozenset(row[0] for row in rows)
+    return retained if retained == expected else None
+
+
+def _public_terminal_release_values_v1(entry, metadata):
+    """Read original terminal candidates from the owner's sealed batch."""
+    batch = _PUBLIC_PIT_BATCHES_V1[id(entry[2])]
+    plans = batch[10][0]
+    instrument = metadata.instrument_id
+    terms = (
+        entry[10], entry[11],
+        metadata.lifecycle["state"], metadata.resolution["state"], metadata.resolution.get("revision"),
+        tuple(row for row in metadata.field_lineage if row[1].startswith("/contract_terms/")),
+    )
+    book = None
+    if any(row.stream_disposition.get("instrument_id") == instrument
+           and row.stream_disposition.get("event_kind") in {"BOOK_SNAPSHOT", "BOOK_DELTA", "BOOK_REPLACEMENT", "LIFECYCLE"}
+           for row in batch[8]):
+        state, = tuple(row for row in entry[3].values() if row.instrument_id == instrument)
+        book = (
+            terms, state.state_vector, state.last_provider_sequence_end_or_none, state.levels,
+            metadata.price_orientation, metadata.payout_amount_or_none, metadata.price_bands,
+        )
+    schedule = None
+    if any(original.operation_id == "K_MARKET" and instrument in plans[original.observation_id][0].instrument_ids
+           for original in batch[7]):
+        # A complete later K_MARKET observation with a missing or null value
+        # belongs in the inventory and can supersede an earlier value.
+        native_time = next((row.scheduled_resolution_ns for row in entry[16] if row.instrument_id == instrument), None)
+        schedule = (terms, native_time)
+    return book, schedule
+
+
+def _public_terminal_cutoff_publications_v1(*, entry, metadata, anchor_ns):
+    """Select the latest original book and schedule releases for this exact owner scope."""
+    root = entry[1]._inputs["storage_root"]
+    key = _public_terminal_inventory_key_v1(entry, metadata)
+    with _PUBLIC_TERMINAL_PUBLICATION_LOCK_V1:
+        history = _public_terminal_root_entries_v1(root)
+        proof = _PUBLIC_TERMINAL_ROOT_ROSTERS_V1.get(_public_terminal_storage_key_v1(root))
+        if (proof is None or proof[0] is not root
+                or proof[1] != frozenset(row[7].record_id for row in history)):
+            raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                         "complete original terminal publication inventory is unavailable")
+        latest_wall = [-1, -1]
+        latest = [[], []]
+        for row in history:
+            if row[17] is None:
+                continue
+            available = max(row[8], row[17][0])
+            if available > anchor_ns:
+                continue
+            scope = next((item for item in row[4] if _public_terminal_inventory_key_v1(row, item) == key), None)
+            if scope is None:
+                continue
+            for index, value in enumerate(_public_terminal_release_values_v1(row, scope)):
+                if value is None or available < latest_wall[index]:
+                    continue
+                if available > latest_wall[index]:
+                    latest[index].clear()
+                    latest_wall[index] = available
+                latest[index].append((row[0], value))
+    for name, rows in zip(("book", "schedule"), latest):
+        if rows and any(value != rows[0][1] for _, value in rows):
+            raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                         f"conflicting latest terminal {name} releases at the decision cutoff")
+    return tuple(tuple(handle for handle, _ in rows) for rows in latest)
 
 
 class PublicPublicationHandleV1:
@@ -666,7 +763,8 @@ def _publish_public_pit_batch_locked_v1(*, batch, adapter, witness, source_epoch
     """Publish reconstructed data and retain actual publication/issuance observations."""
     from ..qku_computation_control_plane.context import _native_ident, _native_require
     from ..qku_computation_control_plane.receipts import (
-        PublicPublicationRecordV1, _public_identity_v1, _public_publication_parts_v1,
+        PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1, PublicPublicationRecordV1,
+        _public_identity_v1, _public_publication_parts_v1,
     )
     from ..qku_computation_control_plane.serialization import _native_strict_json
     from ..qku_computation_control_plane.source_policy import (
@@ -697,7 +795,9 @@ def _publish_public_pit_batch_locked_v1(*, batch, adapter, witness, source_epoch
         current_metadata = tuple(item for item in metadata if item.instrument_id == state.instrument_id)
         _native_require(prior_metadata == current_metadata, "catalog refresh requires a coherent subsequent market observation")
     source_refs = {ref for item in originals for ref in item.source_binding_refs}
-    from ..market_data_ingest.binding import _public_metadata_lineage_sources_v1
+    from ..market_data_ingest.binding import (
+        _public_metadata_lineage_sources_v1, _public_terminal_schedule_revisions_v1,
+    )
 
     term_sources = _public_metadata_lineage_sources_v1(metadata=metadata,inputs=session._inputs,originals=originals,
         native_only=facts["native_qualified"],known_as_of_ns=publication_wall,translations=_translations)
@@ -722,6 +822,11 @@ def _publish_public_pit_batch_locked_v1(*, batch, adapter, witness, source_epoch
     evidence = dict(completion)
     evidence["reconstructed_state_json"] = deterministic_json(immutable_view)
     evidence["continuity_witnesses_json"] = deterministic_json(tuple(custody[1].values()))
+    schedule_revisions = _public_terminal_schedule_revisions_v1(
+        metadata=metadata, originals=originals, translations=_translations, plans=custody[0],
+    )
+    if schedule_revisions:
+        evidence["prospective_schedule_revisions_json"] = deterministic_json(schedule_revisions)
     candidate_refs = tuple(row[0].record_id for row in rows)
     metadata_refs = tuple(item.metadata_id for item in metadata)
     continuity_refs = tuple(_public_identity_v1("PUBLIC_CONTINUITY_V1",
@@ -754,9 +859,21 @@ def _publish_public_pit_batch_locked_v1(*, batch, adapter, witness, source_epoch
                            *(item.known_at_ns for item in metadata), *(item.known_at_ns for item in sources))
         entry = (handle, session, batch, immutable_view, metadata, sources, publication, issuance_record,
                  available_ns, issued_mono, source_epoch_id, input_version, facts["native_qualified"], slot_key, fence,
-                 refresh_originals)
-        with _public_response_fence_v1(fence):
-            _PUBLIC_PUBLICATION_HANDLES_V1[id(handle)] = entry
+                 refresh_originals, schedule_revisions, None)
+        terminal_research = (
+            facts["native_qualified"] is False
+            and PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1 in session._scope.permitted_consumer_ids
+        )
+        with _PUBLIC_TERMINAL_PUBLICATION_LOCK_V1 if terminal_research else nullcontext():
+            if terminal_research:
+                root = session._inputs["storage_root"]
+                retained_roster = _public_terminal_retained_roster_v1(
+                    adapter=adapter, root=root, issuance_ref=issuance_id,
+                )
+            with _public_response_fence_v1(fence):
+                _PUBLIC_PUBLICATION_HANDLES_V1[id(handle)] = entry
+                if terminal_research:
+                    _PUBLIC_TERMINAL_ROOT_ROSTERS_V1[_public_terminal_storage_key_v1(root)] = (root, retained_roster)
             return handle
     except BaseException:
         session._fail_v1()
@@ -776,11 +893,24 @@ def _require_public_publication_custody_v1(*, publication, native_only=False):
 
 
 def _require_public_publication_handle_v1(*, publication, native_only=False):
+    from ..qku_computation_control_plane.receipts import PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1
     from ..qku_computation_control_plane.source_policy import _public_response_fence_v1
 
     entry = _require_public_publication_custody_v1(publication=publication, native_only=native_only)
-    with _public_response_fence_v1(entry[14]):
+    owner = entry[1]
+    if (entry[17] is None and entry[12] is False and owner._closed
+            and PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1 in owner._scope.permitted_consumer_ids):
+        with _PUBLIC_TERMINAL_PUBLICATION_LOCK_V1:
+            # Sample the post-cleanup release under the same lock used by
+            # cutoff selection. The durable issuance append has already passed.
+            with _public_response_fence_v1(entry[14]):
+                pass
+            entry = (*entry[:17], (owner._last_wall, owner._last_mono))
+            _PUBLIC_PUBLICATION_HANDLES_V1[id(publication)] = entry
         return entry
+    with _public_response_fence_v1(entry[14]):
+        pass
+    return entry
 
 
 def _public_committed_translations_v1(*, publication):

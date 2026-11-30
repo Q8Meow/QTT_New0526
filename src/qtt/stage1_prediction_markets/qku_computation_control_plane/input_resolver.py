@@ -29,6 +29,7 @@ from .context import (
     finite_float,
 )
 from .errors import (
+    ComputationControlPlaneError,
     ContractValidationError,
     FreshnessError,
     InputAuthorityError,
@@ -473,6 +474,8 @@ class CanonicalOwnerPacketRegistryV1:
     """Immutable local view of canonical owners; requests cannot add/select owners."""
 
     def __init__(self, packets: tuple[OwnerValuePacketV1, ...] = ()) -> None:
+        from threading import Lock
+
         if (
             not isinstance(packets, tuple)
             or any(not isinstance(packet, OwnerValuePacketV1) for packet in packets)
@@ -509,6 +512,7 @@ class CanonicalOwnerPacketRegistryV1:
         self._by_context_binding = MappingProxyType(
             {key: tuple(rows) for key, rows in by_context_binding.items()}
         )
+        self._terminal_probability_bind_lock_v2 = Lock()
 
     @staticmethod
     def _packet_binding_key(
@@ -542,6 +546,29 @@ class CanonicalOwnerPacketRegistryV1:
     def packets(self) -> tuple[OwnerValuePacketV1, ...]:
         _deny_legacy_evidence_packet_access_v1(self)
         return self._packets
+
+    def bind_terminal_probability_owner_v2(self, owner, *, owner_context):
+        """Bind the single explicit ROLE-07 owner during registry setup."""
+        from .model_risk import CalibratedProbabilityModelOwnerV1
+
+        _native_require(type(self) is CanonicalOwnerPacketRegistryV1
+                        and type(owner) is CalibratedProbabilityModelOwnerV1,
+                        "terminal model requires its exact canonical registry and ROLE-07 owner")
+        owner._require_owner(owner_context)
+        with self._terminal_probability_bind_lock_v2:
+            _native_require(getattr(self, "_terminal_probability_binding_v2", None) is None,
+                            "terminal model owner already bound")
+            self._terminal_probability_binding_v2 = (self, owner, owner_context)
+
+    def terminal_probability_owner_v2(self):
+        """Read the registered original owner without accepting one from a request."""
+        binding = getattr(self, "_terminal_probability_binding_v2", None)
+        if binding is None:
+            return None
+        registry, owner, owner_context = binding
+        _native_require(registry is self, "terminal model registry lacks original owner binding")
+        owner._require_owner(owner_context)
+        return owner
 
     def bind_evidence_conformance_source_v1(self, *, host_binding, original_rights):
         """Explicit synthetic-owner setup; no values enter through read requests."""
@@ -6565,6 +6592,239 @@ _PUBLIC_DERIVED_PACKET_CUSTODY_V1: dict[int, tuple] = {}
 _PUBLIC_RESPONSE_DEPENDENCIES_V1: ContextVar[dict | None] = ContextVar(
     "public_response_dependencies_v1", default=None,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PublicTerminalFeatureInputV1:
+    """Source-owner readback for the selected Kalshi terminal research cell."""
+
+    market_id: str
+    event_id: str
+    series_id: str
+    instrument_id: str
+    snapshot_id: str
+    source_epoch_id: str
+    input_version: str
+    source_rights_ref: str
+    source_version_ref: str
+    schedule_revision: str
+    schedule_observation_ref: str
+    schedule_publication_ref: str
+    book_publication_ref: str
+    terms_ref: str
+    terms_version: str
+    decision_anchor_ns: int
+    scheduled_resolution_ns: int
+    book_available_ns: int
+    schedule_available_ns: int
+    expires_at_ns: int
+    yes_bid: str
+    yes_ask: str
+    bid_contracts: str
+    ask_contracts: str
+    tick: str
+    payout: str
+    provenance: str
+    no_void_proof_ref: str | None
+    lead_bucket: str
+
+
+def _public_terminal_feature_entry_v1(publication, *, anchor_ns):
+    from ..orderbook_event_state_snapshot.handoff import _require_public_publication_custody_v1
+    from .receipts import PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1
+
+    try:
+        entry = _require_public_publication_custody_v1(publication=publication)
+    except ComputationControlPlaneError as error:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_RIGHTS_NOT_ADMITTED,
+                                     "terminal feature requires its original publication") from error
+    if entry[12] is not False:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "UNAVAILABLE_SOURCE_FIELD: verified historical schedule use")
+    if PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1 not in entry[1]._scope.permitted_consumer_ids:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_RIGHTS_NOT_ADMITTED,
+                                     "publication scope does not permit terminal research")
+    if entry[17] is None:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_DURABLE_COMMIT_INCOMPLETE,
+                                     "terminal feature has no successful public release")
+    available_ns = max(entry[8], entry[17][0])
+    if available_ns > anchor_ns:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "terminal feature availability occurs after the decision cutoff")
+    return entry, available_ns
+
+
+def resolve_public_terminal_feature_input_v1(*, publication, context, schedule_publication=None, lead_bucket="LEAD_1H"):
+    """Read the original, cutoff-safe book and prospective schedule from the source owner."""
+    import time
+    from contextlib import ExitStack
+    from ..market_data_ingest.binding import _public_terminal_terms_v1
+    from ..orderbook_event_state_snapshot.handoff import (
+        _public_selected_metadata_sources_v1, _public_terminal_cutoff_publications_v1,
+    )
+    from ..orderbook_event_state_snapshot.integrity import validate_pit_book_integrity_v2
+    from .context import _public_on_price_grid_v1
+    from .receipts import PUBLIC_TERMINAL_LEAD_NS_V1, PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1, _public_identity_v1
+    from .source_policy import (
+        _prepare_public_response_fence_v1, _public_response_expiry_ns_v1, _public_response_fence_v1,
+    )
+
+    if type(context) is not ComputationExecutionContextV1:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_SCOPE_NOT_SELECTED,
+                                     "terminal feature requires its exact computation context")
+    if type(lead_bucket) is not str or lead_bucket not in PUBLIC_TERMINAL_LEAD_NS_V1:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "terminal feature lead bucket is outside the frozen roster")
+    anchor_ns = _native_utc_nanoseconds(context.as_of.isoformat())
+    if anchor_ns > time.time_ns():
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_ANCHOR_REQUIRED,
+                                     "terminal feature decision cutoff is in the future")
+    book_entry, book_available = _public_terminal_feature_entry_v1(publication, anchor_ns=anchor_ns)
+    instrument = context.scope.instrument_or_contract_scope_id
+    profile = Stage1VenueProfileIdV1.KALSHI_US_DCM_DIRECT
+    book_rows = tuple(row for row in book_entry[4] if row.instrument_id == instrument)
+    states = tuple(row for row in book_entry[3].values()
+                   if row.instrument_id == instrument and row.state_id == context.scope.input_snapshot_id)
+    if (len(book_rows) != 1 or len(states) != 1
+            or context.scope.venue_scope_id != profile.value
+            or (book_entry[10], book_entry[11]) != (context.source_epoch_id, context.input_version)):
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_SCOPE_NOT_SELECTED,
+                                     "terminal book does not select the requested scope")
+    book_metadata = book_rows[0]
+    explicit_schedule = None if schedule_publication is None else _public_terminal_feature_entry_v1(
+        schedule_publication, anchor_ns=anchor_ns,
+    )
+    latest_books, latest_schedules = _public_terminal_cutoff_publications_v1(
+        entry=book_entry, metadata=book_metadata, anchor_ns=anchor_ns,
+    )
+    if not any(publication is item for item in latest_books):
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "selected terminal book is not the latest owner release at the decision cutoff")
+    if schedule_publication is None:
+        schedule_publication = (
+            latest_schedules[0] if latest_schedules and all(publication is not item for item in latest_schedules)
+            else publication
+        )
+    schedule_entry, schedule_available = explicit_schedule or _public_terminal_feature_entry_v1(
+        schedule_publication, anchor_ns=anchor_ns,
+    )
+    schedule_rows = tuple(row for row in schedule_entry[4] if row.instrument_id == instrument)
+    if (len(schedule_rows) != 1 or (schedule_entry[10], schedule_entry[11]) != (context.source_epoch_id, context.input_version)
+            or schedule_entry[1]._inputs["storage_root"] is not book_entry[1]._inputs["storage_root"]):
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_SCOPE_NOT_SELECTED,
+                                     "terminal schedule is outside the original book owner's scope")
+    if latest_schedules and not any(schedule_publication is item for item in latest_schedules):
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "selected terminal schedule is not the latest owner release at the decision cutoff")
+    schedule_metadata = schedule_rows[0]
+    scoped_metadata = (book_rows, schedule_rows)
+    state = states[0]
+    if (state.profile_id is not profile or state.market_id != context.scope.market_scope_id
+            or any(row.profile_id is not profile or row.market_id != state.market_id
+                   or row.event_id_or_none != context.scope.event_scope_id or row.series_id_or_none is None
+                   for (row,) in scoped_metadata)
+            or book_metadata.series_id_or_none != schedule_metadata.series_id_or_none):
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_SCOPE_NOT_SELECTED,
+                                     "terminal book and schedule have different contractual parents")
+    if (state.state_vector.lifecycle_state != "ADMISSIBLE"
+            or any(row.lifecycle["state"] != "OPEN" or row.resolution["state"] != "UNRESOLVED"
+                   for (row,) in scoped_metadata)):
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_LIFECYCLE_BLOCKED,
+                                     "terminal research requires an unresolved open contract")
+    if state.state_vector.continuity_state.value != "CONTIGUOUS":
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_PROVIDER_SEQUENCE_UNAVAILABLE,
+                                     "terminal research requires an originally committed contiguous book")
+    validate_pit_book_integrity_v2(state)
+    revisions = tuple(row for row in schedule_entry[16]
+                      if row.instrument_id == instrument and row.metadata_id == schedule_metadata.metadata_id)
+    if len(revisions) != 1:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "UNAVAILABLE_SOURCE_FIELD: prospective scheduled resolution")
+    revision = revisions[0]
+
+    use_proofs = []
+    for entry, rows in zip((book_entry, schedule_entry), scoped_metadata):
+        try:
+            accepted_sources = _public_selected_metadata_sources_v1(
+                publication=entry[0], metadata=rows, known_as_of_ns=anchor_ns,
+            )
+        except ComputationControlPlaneError as error:
+            raise PITDataContractErrorV1(PITReasonCodeV1.PIT_RIGHTS_NOT_ADMITTED,
+                                         "terminal contractual terms custody unavailable at cutoff") from error
+        use_proofs.append(_public_terminal_terms_v1(
+            metadata=rows[0], inputs=entry[1]._inputs, accepted_sources=accepted_sources, known_as_of_ns=anchor_ns,
+        ))
+    (_, book_terms_ref, book_terms, book_rule), (_, terms_ref, schedule_terms, schedule_rule) = use_proofs
+    if book_terms_ref != terms_ref or book_terms != schedule_terms or book_rule != schedule_rule:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_SCOPE_NOT_SELECTED,
+                                     "book and schedule terms are not the same accepted version")
+    if lead_bucket != book_rule["lead_bucket"]:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "requested lead bucket is unavailable under the original accepted schedule terms")
+    if revision.scheduled_resolution_ns - PUBLIC_TERMINAL_LEAD_NS_V1[lead_bucket] != anchor_ns:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_ANCHOR_REQUIRED,
+                                     "decision cutoff differs from the owning schedule's exact declared lead")
+    no_void_proof_ref = (
+        _public_identity_v1("PUBLIC_CONTRACTUAL_NO_VOID_V1", terms_ref, instrument, book_rule["terms_version"])
+        if book_terms.get("void_contractually_impossible_or_none") is True else None
+    )
+    if (any(PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1 not in source.permitted_consumer_ids
+            for entry in (book_entry, schedule_entry) for source in entry[5])
+            or not any(source.binding_id == revision.source_binding_ref for source in schedule_entry[5])
+            or not any((state.source_receipt_ref, state.rights_receipt_ref)
+                       in set(zip(source.source_receipt_refs, source.rights_receipt_refs))
+                       for source in book_entry[5])):
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_RIGHTS_NOT_ADMITTED,
+                                     "terminal source bindings do not permit the selected research use")
+    if (book_metadata.product_class != "BINARY" or book_metadata.price_orientation != "OUTCOME_SIDE"
+            or book_metadata.payout_basis_or_none != "USD_PER_CONTRACT"
+            or book_metadata.payout_amount_or_none is None or Fraction(book_metadata.payout_amount_or_none) != 1
+            or len(book_metadata.price_bands) != 1):
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "terminal feature requires the accepted binary unit payout and single grid")
+    yes = max((row for row in state.levels if row.canonical_side == "YES_BID" and row.quantity > 0),
+              key=lambda row: row.price, default=None)
+    no = max((row for row in state.levels if row.canonical_side == "NO_BID" and row.quantity > 0),
+             key=lambda row: row.price, default=None)
+    if yes is None or no is None or Fraction(yes.price) + Fraction(no.price) > 1:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+                                     "terminal feature requires a valid two-sided book")
+    ask = _native_retail_finite_decimal_text_v1(1 - Fraction(no.price))
+    _, tick = _public_on_price_grid_v1(ask, bands=book_metadata.price_bands, origin=None, increment=None)
+    maximum_age = context.maximum_age // timedelta(microseconds=1) * 1000
+    age_limit = min(maximum_age, book_rule["maximum_feature_age_ns"])
+    expiry = min(book_available + age_limit, schedule_available + age_limit,
+                 *(row.expires_at_ns for entry in (book_entry, schedule_entry) for row in (*entry[4], *entry[5])))
+    if max(anchor_ns, time.time_ns()) >= expiry:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_FRESHNESS_EXPIRED,
+                                     "terminal feature is beyond its accepted use interval")
+    entries = (book_entry,) if schedule_entry is book_entry else (book_entry, schedule_entry)
+    try:
+        with ExitStack() as stack:
+            dependencies = []
+            for entry in entries:
+                fence = _prepare_public_response_fence_v1(
+                    binding=entry[1]._binding, sources=entry[5], metadata=entry[4], not_after_ns=expiry,
+                )
+                stack.enter_context(_public_response_fence_v1(fence))
+                dependencies.append((entry, fence))
+            expiry = min(_public_response_expiry_ns_v1(fence) for _, fence in dependencies)
+            result = PublicTerminalFeatureInputV1(
+                state.market_id, book_metadata.event_id_or_none, book_metadata.series_id_or_none, instrument,
+                state.state_id, book_entry[10], book_entry[11], state.rights_receipt_ref, revision.native_contract_version,
+                revision.catalog_revision, revision.observation_ref, schedule_entry[7].record_id, book_entry[7].record_id,
+                terms_ref, book_rule["terms_version"], anchor_ns, revision.scheduled_resolution_ns, book_available,
+                schedule_available, expiry, yes.price_text, ask, yes.quantity_text, no.quantity_text, tick,
+                book_metadata.payout_amount_or_none, "SYNTHETIC_CONFORMANCE_ONLY", no_void_proof_ref, lead_bucket,
+            )
+    except ComputationControlPlaneError as error:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_RIGHTS_NOT_ADMITTED,
+                                     "terminal source permission changed or expired before release") from error
+    response_dependencies = _PUBLIC_RESPONSE_DEPENDENCIES_V1.get()
+    if response_dependencies is not None:
+        for entry, fence in dependencies:
+            response_dependencies[(id(entry[0]), id(fence))] = (entry, fence)
+    return result
 
 
 def _admit_public_packet_custody_v1(*, registry, packet, context, binding_id=None):

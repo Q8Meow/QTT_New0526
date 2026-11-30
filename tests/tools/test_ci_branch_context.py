@@ -526,6 +526,13 @@ def test_st12_owner_authorized_branches_are_exactly_validation_only(
         assert context.is_owner_authorized_validation_branch("refs/heads/" + lp03)
         assert not context.is_pr_or_later_branch(lp03, 152)
         assert not context.is_pr_or_later_branch("refs/heads/" + lp03, 1)
+        lp04 = "s1-lp04-probability-model-lifecycle"
+        assert_selected_branch(
+            lp04, (lp04.upper(), lp04 + "-copy", lp04 + "/", "s1-lp04-probability-model"),
+            generic_pr_authority=False,
+        )
+        assert context.is_owner_authorized_validation_branch("refs/heads/" + lp04)
+        assert not context.is_pr_or_later_branch("refs/heads/" + lp04, 1)
         scheduled = "s1-kalshi-scheduled-fee-scenario"
         assert context.S1_KALSHI_SCHEDULED_FEE_SCENARIO_BRANCH == scheduled
         assert_selected_branch(scheduled, (

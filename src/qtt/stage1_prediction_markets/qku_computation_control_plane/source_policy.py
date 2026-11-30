@@ -1448,6 +1448,13 @@ def _check_public_response_fence_v1(fence):
     return wall, after
 
 
+def _public_response_expiry_ns_v1(fence):
+    row = _PUBLIC_RESPONSE_FENCES_V1.get(id(fence))
+    _native_require(type(fence) is _PublicResponseFenceV1 and row is not None and row[0] is fence,
+                    "response expiry has no original fence")
+    return row[5]
+
+
 @contextmanager
 def _public_response_fence_v1(fence):
     row = _PUBLIC_RESPONSE_FENCES_V1.get(id(fence))

@@ -691,6 +691,7 @@ from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
+from hashlib import sha256
 import math
 from threading import Lock
 from types import MappingProxyType
@@ -7967,10 +7968,372 @@ class IndependentEvidenceReviewV1:
         return persisted
 
 
+def _probability_receipt_digest_v2(prefix, payload):
+    return prefix + "::" + sha256(deterministic_json(payload).encode("utf-8")).hexdigest()
+
+
+def sign_probability_calibration_review_v2(
+    *, reviewer_host, issuer_principal, qualification, valid_from_wall_ns, valid_until_wall_ns,
+):
+    """Sign the independently verified native result using the enrolled review role."""
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .models import EvidenceKeyPurposeV1, EvidenceMessageKindV1, ProbabilityCalibrationQualificationPayloadV2
+
+    if (type(reviewer_host) is not EvidenceHostBindingV1
+            or reviewer_host.signing_purpose is not EvidenceKeyPurposeV1.INDEPENDENT_REVIEW
+            or type(qualification) is not ProbabilityCalibrationQualificationPayloadV2):
+        raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "independently enrolled review signing host required")
+    return reviewer_host._sign_message_v1(
+        kind=EvidenceMessageKindV1.PROBABILITY_CALIBRATION_REVIEW,
+        subject=qualification.artifact_id, audience=issuer_principal,
+        generation=reviewer_host.public_configuration.generation, valid_from_wall_ns=valid_from_wall_ns,
+        exclusive_expiry_wall_ns=valid_until_wall_ns, payload=safe_json_loads(deterministic_json(qualification)),
+    )
+
+
+def _probability_lifecycle_qualification_v2(action, record, root_evidence_ref):
+    from .models import ProbabilityLifecycleQualificationPayloadV2
+
+    identity = _probability_receipt_digest_v2("ROLE-07::" + action, record)
+    return ProbabilityLifecycleQualificationPayloadV2(
+        action=action, claim_ref=identity, record_sha256=identity.rsplit("::", 1)[-1],
+        root_evidence_ref=root_evidence_ref,
+    )
+
+
+def sign_probability_lifecycle_review_v2(
+    *, reviewer_host, issuer_principal, action, record, root_evidence_ref,
+    valid_from_wall_ns, valid_until_wall_ns,
+):
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .models import EvidenceKeyPurposeV1, EvidenceMessageKindV1
+
+    if (type(reviewer_host) is not EvidenceHostBindingV1
+            or reviewer_host.signing_purpose is not EvidenceKeyPurposeV1.INDEPENDENT_REVIEW):
+        raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "independently enrolled lifecycle review signer required")
+    qualification = _probability_lifecycle_qualification_v2(action, record, root_evidence_ref)
+    return reviewer_host._sign_message_v1(
+        kind=EvidenceMessageKindV1.PROBABILITY_LIFECYCLE_REVIEW,
+        subject=qualification.claim_ref, audience=issuer_principal,
+        generation=reviewer_host.public_configuration.generation, valid_from_wall_ns=valid_from_wall_ns,
+        exclusive_expiry_wall_ns=valid_until_wall_ns, payload=safe_json_loads(deterministic_json(qualification)),
+    )
+
+
+def _require_probability_candidate_modules_v2(candidate_modules):
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[4]
+    base = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/"
+    required = {
+        base + name for name in (
+            "probability_model.py", "implementation_registry.py", "evidence.py", "fallback.py",
+            "input_resolver.py", "model_risk.py", "models.py", "receipts.py", "service.py", "source_policy.py",
+        )
+    }
+    required.update({
+        "src/qtt/stage1_prediction_markets/market_data_ingest/adapter.py",
+        "src/qtt/stage1_prediction_markets/market_data_ingest/binding.py",
+        "src/qtt/stage1_prediction_markets/orderbook_event_state_snapshot/handoff.py",
+    })
+    if not required.issubset(dict(candidate_modules)):
+        raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "qualification lacks exact producer, source and consumer modules")
+    for relative_path, expected in candidate_modules:
+        path = (root / relative_path).resolve()
+        if not path.is_relative_to(root) or not path.is_file() or sha256(path.read_bytes()).hexdigest() != expected:
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "qualified candidate module bytes differ")
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationValidationReceiptV1:
+    receipt_id: str
+    artifact_id: str
+    fit_input_lock_id: str
+    bank_id: str
+    scope: object
+    reviewer_id: str
+    independent_review_ref: str
+    proof_ref: str
+    valid_from: datetime
+    valid_until: datetime
+    qualification: object
+    calibration_state: str = "CALIBRATED_FOR_DECLARED_CONTEXT"
+
+
+@dataclass(frozen=True, slots=True)
+class ProbabilityComparatorReceiptV2:
+    receipt_id: str
+    target_scope: object
+    fit_scope_id: str
+    fit_profile_id: str
+    positive_clusters: int
+    fit_clusters: int
+    proof_ref: str
+    broader_authority_ref: str | None
+    valid_from: datetime
+    valid_until: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ProbabilityRiskRearmReceiptV2:
+    receipt_id: str
+    artifact_id: str
+    recovery_window_refs: tuple[str, str]
+    root_cause_closure_ref: str
+    risk_review_ref: str
+    valid_until: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ProbabilityDriftWindowReceiptV2:
+    receipt_id: str
+    artifact_id: str
+    observation: object
+    maturity_cutoff: datetime
+    root_evidence_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class _IssuedProbabilityEvidenceV2:
+    receipt: object
+    signed_review: object
+    qualification: object
+    withdrawn: bool = False
+
+
 class ComputationEvidenceServiceV1:
     """One evidence owner over injected compiler, review, and ST12-C owners."""
 
     supports_typed_reference_query = True
+
+    @classmethod
+    def bind_probability_research_v2(cls, *, reviewer_id, review_context, verifier_host=None):
+        """Bind the independent review holder for the synthetic ROLE-07 lane."""
+        from threading import RLock
+        from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+        from .models import EvidenceKeyPurposeV1, EvidenceOriginV1
+
+        if cls is not ComputationEvidenceServiceV1 or type(review_context) is not object:
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "original review context missing")
+        reviewer_id = _text(reviewer_id, "reviewer_id")
+        if reviewer_id in {"ROLE-07", "CalibratedProbabilityModelOwnerV1"}:
+            raise ContractValidationError(ReasonCode.ST12F_SELF_REVIEW_FORBIDDEN, "ROLE-07 cannot issue its calibration review")
+        if verifier_host is not None:
+            if (type(verifier_host) is not EvidenceHostBindingV1
+                    or verifier_host.signing_purpose is not EvidenceKeyPurposeV1.EVIDENCE_ISSUER
+                    or verifier_host.public_configuration.origin is not EvidenceOriginV1.SOFTWARE_CONFORMANCE
+                    or not any(key.principal == reviewer_id and key.purpose is EvidenceKeyPurposeV1.INDEPENDENT_REVIEW
+                               for key in verifier_host.public_configuration.verification_keys)):
+                raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "original enrolled verifier and independent key required")
+            verifier_host._assert_local_binding_v1()
+        result = object.__new__(cls)
+        result._probability_review_binding = (result, reviewer_id, review_context, RLock(), {}, verifier_host)
+        return result
+
+    def _probability_review_v2(self, review_context=None):
+        binding = getattr(self, "_probability_review_binding", ())
+        if (type(self) is not ComputationEvidenceServiceV1 or len(binding) != 6
+                or binding[0] is not self
+                or (review_context is not None and binding[2] is not review_context)):
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "original probability review owner missing")
+        return binding
+
+    def _record_probability_evidence_v2(self, receipt, review_context, signed_review, qualification):
+        if review_context is None:
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "probability review issuance needs the original holder")
+        _, _, _, lock, records, _ = self._probability_review_v2(review_context)
+        issued = _IssuedProbabilityEvidenceV2(receipt, signed_review, qualification)
+        with lock:
+            prior = records.get(receipt.receipt_id)
+            if prior is not None:
+                if prior != issued:
+                    raise ContractValidationError(ReasonCode.ST12F_EVIDENCE_IDENTITY_INVALID, "conflicting probability review receipt")
+                return prior.receipt
+            if len(records) >= 10_000:
+                raise ContractValidationError(ReasonCode.ST12F_EVIDENCE_INCOMPLETE, "probability review receipt capacity")
+            records[receipt.receipt_id] = issued
+        return receipt
+
+    def issue_probability_calibration_v2(
+        self, *, review_context, artifact, bank, signed_review, valid_from, valid_until,
+    ):
+        from .models import EvidenceMessageKindV1, EvidenceSignedMessageV1, ProbabilityCalibrationQualificationPayloadV2
+        from .probability_model import ClassificationArtifactV2, ProbabilityUncertaintyBankV2, _check_bank_binding
+
+        _, reviewer_id, _, _, _, verifier = self._probability_review_v2(review_context)
+        if (type(artifact) is not ClassificationArtifactV2 or type(bank) is not ProbabilityUncertaintyBankV2
+                or bank.artifact_id != artifact.artifact_id
+                or bank.fit_input_lock_id != artifact.fit_input_lock_id
+                or any(row.status != "VALID" for row in bank.records)
+                or artifact.scope.provenance != "SYNTHETIC_CONFORMANCE_ONLY"):
+            raise ContractValidationError(ReasonCode.ST12F_EVIDENCE_INCOMPLETE, "probability calibration review has mismatched artifact lineage")
+        _check_bank_binding(artifact, bank)
+        if verifier is None or type(signed_review) is not EvidenceSignedMessageV1:
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "calibration requires the original signed numerical oracle receipt")
+        configuration = verifier.public_configuration
+        _message, qualification = verifier._verify_message_v1(
+            signed_review, expected_kind=EvidenceMessageKindV1.PROBABILITY_CALIBRATION_REVIEW,
+            expected_issuer=reviewer_id, expected_subject=artifact.artifact_id,
+            expected_audience=configuration.service_principal, expected_generation=configuration.generation,
+        )
+        if (type(qualification) is not ProbabilityCalibrationQualificationPayloadV2
+                or qualification.artifact_id != artifact.artifact_id or qualification.bank_id != bank.bank_id
+                or qualification.fit_input_lock_id != artifact.fit_input_lock_id
+                or qualification.candidate_ref != configuration.package_identity_ref
+                or qualification.independent_review_ref != artifact.scope.independent_review_ref
+                or qualification.environment_ref != artifact.scope.environment_ref
+                or qualification.use_limit_ref != artifact.scope.use_limit_ref
+                or qualification.scope_sha256 != sha256(deterministic_json(artifact.scope).encode("utf-8")).hexdigest()):
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "signed qualification does not cover the artifact, bank, original scope and environment")
+        _require_probability_candidate_modules_v2(qualification.candidate_modules)
+        valid_from = parse_utc(valid_from, field_name="valid_from")
+        valid_until = parse_utc(valid_until, field_name="valid_until")
+        if (valid_from != artifact.fit_cutoff or valid_until != artifact.scope.valid_until_utc
+                or not valid_from < valid_until):
+            raise ContractValidationError(
+                ReasonCode.ST12F_EVIDENCE_INCOMPLETE, "calibration calendar must exactly match the signed artifact scope",
+            )
+        proof_ref = _probability_receipt_digest_v2("ROLE-07-ORIGINAL-SIGNED-QUALIFICATION-V2", signed_review)
+        review_ref = _text(artifact.scope.independent_review_ref, "independent_review_ref")
+        identity = _probability_receipt_digest_v2("ROLE-07-CALIBRATION-V2", (
+            artifact.artifact_id, artifact.fit_input_lock_id, bank.bank_id,
+            reviewer_id, review_ref, proof_ref, valid_from, valid_until,
+        ))
+        receipt = CalibrationValidationReceiptV1(
+            identity, artifact.artifact_id, artifact.fit_input_lock_id, bank.bank_id,
+            artifact.scope, reviewer_id, review_ref, proof_ref, valid_from, valid_until, qualification,
+        )
+        return self._record_probability_evidence_v2(receipt, review_context, signed_review, qualification)
+
+    def issue_probability_comparator_v2(
+        self, *, review_context, target_scope, fit_scope_id, fit_profile_id,
+        positive_clusters, fit_clusters, proof_ref, valid_from, valid_until,
+        broader_authority_ref=None, signed_review=None,
+    ):
+        from .probability_model import ProbabilityArtifactScopeV2
+
+        if (type(target_scope) is not ProbabilityArtifactScopeV2
+                or target_scope.provenance != "SYNTHETIC_CONFORMANCE_ONLY"
+                or fit_profile_id != target_scope.profile_id
+                or type(fit_clusters) is not int or type(positive_clusters) is not int
+                or not 0 < positive_clusters < fit_clusters or fit_clusters < 97
+                or ((fit_scope_id != target_scope.scope_id) != (broader_authority_ref is not None))):
+            raise ContractValidationError(ReasonCode.INPUT_SCOPE_MISMATCH, "prior lacks exact or explicitly approved same-profile research scope")
+        valid_from = parse_utc(valid_from, field_name="valid_from")
+        valid_until = parse_utc(valid_until, field_name="valid_until")
+        if not valid_from < valid_until <= target_scope.valid_until_utc:
+            raise ContractValidationError(ReasonCode.ST12F_EVIDENCE_INCOMPLETE, "prior validity falls outside target scope")
+        proof_ref = _text(proof_ref, "proof_ref")
+        fit_scope_id = _text(fit_scope_id, "fit_scope_id")
+        if broader_authority_ref is not None:
+            broader_authority_ref = _text(broader_authority_ref, "broader_authority_ref")
+        record = (
+            target_scope, fit_scope_id, fit_profile_id, positive_clusters, fit_clusters,
+            proof_ref, broader_authority_ref, valid_from, valid_until,
+        )
+        action = "EXACT_COMPARATOR" if broader_authority_ref is None else "BROADER_COMPARATOR"
+        identity, qualification = self._verify_probability_lifecycle_v2(
+            action=action, record=record, root_evidence_ref=proof_ref,
+            signed_review=signed_review, review_context=review_context,
+        )
+        return self._record_probability_evidence_v2(ProbabilityComparatorReceiptV2(
+            identity, target_scope, fit_scope_id, fit_profile_id, positive_clusters,
+            fit_clusters, proof_ref, broader_authority_ref, valid_from, valid_until,
+        ), review_context, signed_review, qualification)
+
+    def issue_probability_rearm_v2(
+        self, *, review_context, artifact_id, recovery_window_refs, root_cause_closure_ref,
+        risk_review_ref, valid_until, signed_review=None,
+    ):
+        refs = _refs(recovery_window_refs, "recovery_window_refs")
+        if len(refs) != 2:
+            raise ContractValidationError(ReasonCode.ST12F_EVIDENCE_INCOMPLETE, "probability rearm requires two green window receipts")
+        closure = _text(root_cause_closure_ref, "root_cause_closure_ref")
+        reviewer = _text(risk_review_ref, "risk_review_ref")
+        artifact_id = _text(artifact_id, "artifact_id")
+        valid_until = parse_utc(valid_until, field_name="valid_until")
+        identity, qualification = self._verify_probability_lifecycle_v2(
+            action="RISK_REARM", record=(artifact_id, refs, closure, reviewer, valid_until),
+            root_evidence_ref=reviewer, signed_review=signed_review, review_context=review_context,
+        )
+        return self._record_probability_evidence_v2(ProbabilityRiskRearmReceiptV2(
+            identity, artifact_id, refs, closure, reviewer, valid_until,
+        ), review_context, signed_review, qualification)
+
+    def issue_probability_drift_window_v2(
+        self, *, review_context, artifact_id, observation, maturity_cutoff, root_evidence_ref,
+        signed_review=None,
+    ):
+        from .model_risk import ProbabilityDriftObservationV2, probability_drift_review_record_v2
+
+        if type(observation) is not ProbabilityDriftObservationV2:
+            raise ContractValidationError(ReasonCode.ST12F_EVIDENCE_INCOMPLETE, "probability drift requires a typed original window")
+        maturity_cutoff = parse_utc(maturity_cutoff, field_name="maturity_cutoff")
+        if observation.assessment is not None:
+            if (observation.assessment.artifact_id != artifact_id or observation.assessment.current_cutoff != maturity_cutoff):
+                raise ContractValidationError(ReasonCode.ST12F_EVIDENCE_INCOMPLETE, "drift window artifact or maturity cutoff differs")
+        record = probability_drift_review_record_v2(artifact_id, observation, maturity_cutoff)
+        identity, qualification = self._verify_probability_lifecycle_v2(
+            action="DRIFT_WINDOW", record=record, root_evidence_ref=root_evidence_ref,
+            signed_review=signed_review, review_context=review_context,
+        )
+        return self._record_probability_evidence_v2(ProbabilityDriftWindowReceiptV2(
+            identity, artifact_id, observation, maturity_cutoff, root_evidence_ref,
+        ), review_context, signed_review, qualification)
+
+    def _verify_probability_lifecycle_v2(self, *, action, record, root_evidence_ref, signed_review, review_context):
+        from .models import EvidenceMessageKindV1, EvidenceSignedMessageV1
+
+        _, reviewer_id, _, _, _, verifier = self._probability_review_v2(review_context)
+        if verifier is None or type(signed_review) is not EvidenceSignedMessageV1:
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "original signed lifecycle evidence is required")
+        expected = _probability_lifecycle_qualification_v2(action, record, root_evidence_ref)
+        configuration = verifier.public_configuration
+        _message, qualified = verifier._verify_message_v1(
+            signed_review, expected_kind=EvidenceMessageKindV1.PROBABILITY_LIFECYCLE_REVIEW,
+            expected_issuer=reviewer_id, expected_subject=expected.claim_ref,
+            expected_audience=configuration.service_principal, expected_generation=configuration.generation,
+        )
+        if qualified != expected:
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "signed lifecycle authority differs")
+        return _probability_receipt_digest_v2("ROLE-07-ORIGINAL-SIGNED-LIFECYCLE-V2", signed_review), qualified
+
+    @staticmethod
+    def _original_probability_issuance_v2(records, receipt):
+        issued = records.get(getattr(receipt, "receipt_id", None))
+        if (type(issued) is not _IssuedProbabilityEvidenceV2 or issued.receipt is not receipt or issued.withdrawn):
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "original probability evidence custody changed")
+        return issued
+
+    def require_probability_evidence_v2(self, receipt):
+        from .models import EvidenceMessageKindV1
+
+        _, reviewer_id, _, lock, records, verifier = self._probability_review_v2()
+        with lock:
+            issued = self._original_probability_issuance_v2(records, receipt)
+            if type(receipt) is CalibrationValidationReceiptV1:
+                kind = EvidenceMessageKindV1.PROBABILITY_CALIBRATION_REVIEW
+                subject = receipt.artifact_id
+            else:
+                kind = EvidenceMessageKindV1.PROBABILITY_LIFECYCLE_REVIEW
+                subject = issued.qualification.claim_ref
+            configuration = verifier.public_configuration
+            _message, qualification = verifier._verify_message_v1(
+                issued.signed_review, expected_kind=kind, expected_issuer=reviewer_id,
+                expected_subject=subject, expected_audience=configuration.service_principal,
+                expected_generation=configuration.generation,
+            )
+            if qualification != issued.qualification:
+                raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "original signed qualification changed")
+            return receipt
+
+    def withdraw_probability_evidence_v2(self, receipt, *, review_context):
+        if review_context is None:
+            raise ContractValidationError(ReasonCode.ST12F_INDEPENDENT_REVIEW_REQUIRED, "probability evidence withdrawal needs original reviewer authority")
+        _, _, _, lock, records, _ = self._probability_review_v2(review_context)
+        with lock:
+            issued = self._original_probability_issuance_v2(records, receipt)
+            records[receipt.receipt_id] = replace(issued, withdrawn=True)
 
     @classmethod
     def bind_measured_evidence_v1(cls, *, host_binding, issuer, issuer_context, cohort_resolver):

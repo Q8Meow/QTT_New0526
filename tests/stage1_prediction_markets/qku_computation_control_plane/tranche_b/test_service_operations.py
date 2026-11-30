@@ -2546,3 +2546,473 @@ def _assert_lp02_book_services(handle,*,expected_book):
         else:
             assert abs(Fraction(value['relative_spread_ratio'])-Fraction(*ratio))<Fraction(1,10**24)
             assert abs(Fraction(value['relative_spread_bps'])-Fraction(ratio[0]*10000,ratio[1]))<Fraction(1,10**20)
+
+
+def _lp04_scope_for_source(scope, source):
+    return replace(
+        scope,
+        sleeve_id="SLEEVE_TEMPORARY_LIQUIDITY_DISLOCATION",
+        contract_terms_ref=source.terms_ref,
+        market_scope_ref=source.market_id,
+        source_version_ref=source.source_version_ref,
+        source_epoch_ref=source.source_epoch_id,
+        source_rights_ref=source.source_rights_ref,
+        use_limit_ref="US-01::LP04::SYNTHETIC_CONFORMANCE_ONLY",
+    )
+
+
+def prepare_lp04_public_acceptance_v2(scope):
+    """Collect real source-owner query locks before the separate native campaign."""
+    from dataclasses import asdict
+    from tests.source_evidence.test_s1_pit_data_phase_a_01 import _exercise_lp04_kalshi_terminal_schedule
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        resolve_public_terminal_feature_input_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.model_risk import (
+        prepare_terminal_probability_query_v2,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
+
+    scopes = []
+    records = []
+
+    def collect(publication, context):
+        source = resolve_public_terminal_feature_input_v1(publication=publication, context=context)
+        exact_scope = _lp04_scope_for_source(scope, source)
+        query = prepare_terminal_probability_query_v2(scope=exact_scope, publication=publication, context=context)
+        scopes.append(exact_scope)
+        records.append({
+            "input_lock_id": query.input_lock_id,
+            "feature_values_hex": tuple(value.hex() for value in query.feature_values),
+            "source": asdict(source),
+        })
+
+    _exercise_lp04_kalshi_terminal_schedule(collect, no_void=True)
+    _exercise_lp04_kalshi_terminal_schedule(collect, secondary=True, no_void=True)
+    assert scopes[0] == scopes[1]
+    assert records[0]["input_lock_id"] != records[1]["input_lock_id"]
+    assert records[0]["feature_values_hex"] != records[1]["feature_values_hex"]
+    return json.loads(deterministic_json({"scope": scopes[0], "queries": records}))
+
+
+def _lp04_request(publication, context, *, request_case, task=None, estimand=None, expected_input_lock_id=None):
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.models import (
+        ComputeTerminalProbabilityStackRequestV2, TerminalProbabilityEstimandV2, TerminalProbabilityTaskV2,
+    )
+
+    return ComputeTerminalProbabilityStackRequestV2(
+        **dict(_common("compute_stack", context=context), requested_at=context.as_of,
+               request_id="REQUEST::LP04::" + request_case, idempotency_key="IDEMPOTENCY::LP04::" + request_case),
+        task=task or TerminalProbabilityTaskV2.SETTLEMENT_YES,
+        estimand=estimand or TerminalProbabilityEstimandV2.YES_GIVEN_VALID,
+        publication=publication,
+        expected_input_lock_id=expected_input_lock_id,
+    )
+
+
+def _lp04_service(model=None, *, owner_context=None):
+    registry = CanonicalOwnerPacketRegistryV1()
+    if model is not None:
+        registry.bind_terminal_probability_owner_v2(model, owner_context=owner_context)
+    return QKUComputationControlPlaneV1(
+        owner_registry=registry, agent_capability_resolver=_EXPLICIT_NO_EFFECT_TEST_ADMISSION,
+    )
+
+
+def _lp04_abstains(response, reason, gate):
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.models import ProbabilityModelAbstentionV2
+
+    assert response.status is not OperationStatusV1.SUCCEEDED, response
+    assert response.stack_result.component_outputs == ()
+    result = response.stack_result.probability_result
+    assert type(result) is ProbabilityModelAbstentionV2
+    assert (result.reason_code, result.failed_gate, result.terminal_route) == (reason, gate, "ABSTAIN")
+    return result
+
+
+def provision_lp04_review_hosts_v2(*, candidate_ref):
+    """Test-only local enrollment. Only the supervisor owns the review signer."""
+    import platform
+    import time
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from src.qtt.agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import models as m
+
+    issuer_principal = "SYN::LP04_ORIGINAL_EVIDENCE_ISSUER"
+    reviewer_principal = "SYN::LP04_INDEPENDENT_MODEL_ORACLE"
+    deployment = "SYN::LP04_MODEL_WINDOWS_CONFORMANCE"
+    origin = m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+    now = time.time_ns()
+    expiry = now + 1_800_000_000_000
+    issuer_key = Ed25519PrivateKey.generate()
+    review_key = Ed25519PrivateKey.generate()
+    public = tuple(
+        m.EvidenceVerificationKeyV1(
+            key_id=f"SYN::LP04::{role}", purpose=purpose, principal=principal,
+            origin=origin, deployment_id=deployment, public_key_hex=key.public_key().public_bytes_raw().hex(),
+            valid_from_wall_ns=now, exclusive_expiry_wall_ns=expiry,
+            validity_record_ref=f"SYN::LP04_VERIFICATION_KEY::{role}",
+            revocation_record_ref_or_absence=m.EvidenceAbsenceV1("NO_REVOCATION_OBSERVED"),
+        )
+        for role, purpose, principal, key in (
+            ("ISSUER", m.EvidenceKeyPurposeV1.EVIDENCE_ISSUER, issuer_principal, issuer_key),
+            ("REVIEWER", m.EvidenceKeyPurposeV1.INDEPENDENT_REVIEW, reviewer_principal, review_key),
+        )
+    )
+    stores = tuple(
+        m.EvidenceStoreBindingV1(
+            store_id=f"SYN::LP04::{role.value}", role=role, origin=origin, deployment_id=deployment,
+            experiment_scope=("SYN::LP04_SOFTWARE_ONLY",), resolved_root_identity=(0, 0),
+            database_file_identity=(0, index), expected_schema_version="1.0",
+            allowed_writer_principal=issuer_principal, allowed_reader_purposes=("SYN::LP04_REVIEW",),
+            retention_policy_ref="SYN::LP04_RESEARCH_RETENTION", capacity_budget_ref="SYN::LP04_RESEARCH_BOUND",
+            qualification_ref="SYN::LP04_CONFIGURATION_ONLY",
+        )
+        for index, role in enumerate(m.EvidenceStoreRoleV1, 1)
+    )
+    issuer_config = m.EvidenceHostPublicConfigurationV1(
+        schema_version="1.0", deployment_id=deployment, host_identity="SYN::LP04_ISSUER_HOST",
+        service_owner="AGENT_ORCH1", service_principal=issuer_principal, signing_key_id=public[0].key_id,
+        origin=origin, generation=0, verification_keys=public, package_identity_ref=candidate_ref,
+        environment_identity=m.EvidenceEnvironmentIdentityV1(
+            implementation=platform.python_implementation(), complete_version=platform.python_version(),
+            build=" ".join(platform.python_build()), architecture=platform.machine(), package_versions=(),
+        ),
+        store_bindings=stores, protected_configuration_ref="SYN::LP04_ENROLLED_REVIEW_CONFIGURATION",
+        native_qualification_ref_or_absence=m.EvidenceAbsenceV1("SOFTWARE_CONFORMANCE_ONLY"),
+    )
+    reviewer_config = replace(
+        issuer_config, service_owner="INDEPENDENT_EVIDENCE_REVIEW", service_principal=reviewer_principal,
+        signing_key_id=public[1].key_id, host_identity="SYN::LP04_REVIEW_HOST",
+    )
+    return (
+        EvidenceHostBindingV1.for_software_conformance_v1(issuer_config, role_signing_key=issuer_key),
+        EvidenceHostBindingV1.for_software_conformance_v1(reviewer_config, role_signing_key=review_key),
+        now,
+        expiry,
+    )
+
+
+def consume_lp04_public_acceptance_v2(
+    *, prepared, artifact, bank, artifact_directory, independent_predictions, verifier_host,
+    signed_review, observe_scored=None,
+):
+    """Read back a native-produced artifact and consume distinct original source locks."""
+    from dataclasses import asdict, replace
+    import time
+
+    from tests.source_evidence.test_s1_pit_data_phase_a_01 import _exercise_lp04_kalshi_terminal_schedule
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.evidence import ComputationEvidenceServiceV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        resolve_public_terminal_feature_input_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.model_risk import (
+        CalibratedProbabilityModelOwnerV1, ContractualProbabilityValidityOwnerV2,
+        prepare_terminal_probability_query_v2,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.models import (
+        BinaryFairValueResultV2, ProbabilityScoreResultV2,
+        TerminalProbabilityEstimandV2, TerminalProbabilityTaskV2,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.probability_model import ProbabilityModelError
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
+
+    assert prepared["scope"] == json.loads(deterministic_json(artifact.scope))
+    assert len(prepared["queries"]) == len(independent_predictions) == 2
+    reviewer_key, owner_key, terms_key = object(), object(), object()
+    evidence = ComputationEvidenceServiceV1.bind_probability_research_v2(
+        reviewer_id="SYN::LP04_INDEPENDENT_MODEL_ORACLE", review_context=reviewer_key,
+        verifier_host=verifier_host,
+    )
+    terms = ContractualProbabilityValidityOwnerV2(terms_owner_context=terms_key)
+    model_options = dict(
+        scope=artifact.scope, evidence_owner=evidence, owner_context=owner_key,
+        artifact_directory=artifact_directory, payout_validity_owner=terms,
+    )
+    writer = CalibratedProbabilityModelOwnerV1(**model_options)
+    anchor = datetime.fromisoformat("2026-08-30T12:00:01+00:00")
+    valid_from = artifact.fit_cutoff
+    with pytest.raises(ComputationControlPlaneError):
+        evidence.issue_probability_calibration_v2(
+            review_context=reviewer_key, artifact=artifact, bank=bank, signed_review="unauthenticated-caller-labels",
+            valid_from=valid_from, valid_until=artifact.scope.valid_until_utc,
+        )
+    wrong_signature = ("00" if signed_review.signature_hex[:2] != "00" else "01") + signed_review.signature_hex[2:]
+    with pytest.raises(ComputationControlPlaneError):
+        evidence.issue_probability_calibration_v2(
+            review_context=reviewer_key, artifact=artifact, bank=bank,
+            signed_review=replace(signed_review, signature_hex=wrong_signature),
+            valid_from=valid_from, valid_until=artifact.scope.valid_until_utc,
+        )
+    alternate_verifier, _, _, _ = provision_lp04_review_hosts_v2(
+        candidate_ref=verifier_host.public_configuration.package_identity_ref,
+    )
+    alternative = ComputationEvidenceServiceV1.bind_probability_research_v2(
+        reviewer_id="SYN::LP04_INDEPENDENT_MODEL_ORACLE", review_context=reviewer_key,
+        verifier_host=alternate_verifier,
+    )
+    with pytest.raises(ComputationControlPlaneError):
+        alternative.issue_probability_calibration_v2(
+            review_context=reviewer_key, artifact=artifact, bank=bank, signed_review=signed_review,
+            valid_from=valid_from, valid_until=artifact.scope.valid_until_utc,
+        )
+    with pytest.raises(ContractValidationError, match="exactly match the signed artifact scope"):
+        evidence.issue_probability_calibration_v2(
+            review_context=reviewer_key, artifact=artifact, bank=bank, signed_review=signed_review,
+            valid_from=valid_from - timedelta(seconds=1), valid_until=artifact.scope.valid_until_utc,
+        )
+    calibration = evidence.issue_probability_calibration_v2(
+        review_context=reviewer_key, artifact=artifact, bank=bank, signed_review=signed_review,
+        valid_from=valid_from, valid_until=artifact.scope.valid_until_utc,
+    )
+    installed = writer.install_research_artifact_v2(
+        owner_context=owner_key, artifact=artifact, bank=bank, calibration_receipt=calibration,
+    )
+    model = CalibratedProbabilityModelOwnerV1(**model_options)
+    with pytest.raises(ProbabilityModelError, match="unknown research artifact"):
+        model.readback_artifact_v2(artifact.artifact_id)
+    restored = model.rehydrate_research_artifact_v2(owner_context=owner_key, calibration_receipt=calibration, bank=bank)
+    assert restored == installed and model.incumbent_artifact_id is None
+    model.select_research_artifact_v2(
+        owner_context=owner_key, artifact_id=artifact.artifact_id, expected_incumbent=None, evaluated_at=anchor,
+    )
+    service = _lp04_service(model, owner_context=owner_key)
+    observations = []
+    for index, (prepared_row, reference) in enumerate(zip(prepared["queries"], independent_predictions, strict=True)):
+        def consume(publication, context):
+            source = resolve_public_terminal_feature_input_v1(publication=publication, context=context)
+            assert (source.source_rights_ref, source.terms_ref) == (
+                prepared_row["source"]["source_rights_ref"], prepared_row["source"]["terms_ref"],
+            )
+            query = prepare_terminal_probability_query_v2(scope=artifact.scope, publication=publication, context=context)
+            assert reference["input_lock_id"] == prepared_row["input_lock_id"]
+            assert query.input_lock_id != prepared_row["input_lock_id"]
+            assert [value.hex() for value in query.feature_values] == prepared_row["feature_values_hex"]
+            request = _lp04_request(publication, context, request_case=f"renewed-{index}")
+            _lp04_abstains(service.compute_stack(request), "REQUEST_UNCERTAINTY_UNAVAILABLE", "CALIBRATION_AND_UNCERTAINTY")
+            issued = model.issue_prediction_v2(owner_context=owner_key, publication=publication, context=context)
+            assert issued.query == query and issued.projection.input_lock_id == query.input_lock_id
+            response = service.compute_stack(request)
+            assert response.status is OperationStatusV1.SUCCEEDED, response
+            result = response.stack_result.probability_result
+            assert type(result) is ProbabilityScoreResultV2 and result.result_state == "SCORE_RESEARCH_ONLY"
+            assert result.artifact_id == artifact.artifact_id and result.calibration_receipt_ref == calibration.receipt_id
+            assert result.use_limit_ref == artifact.scope.use_limit_ref
+            assert result.request_input_lock_id == query.input_lock_id and result.prediction_receipt_ref == issued.receipt_id
+            for name in ("raw_margin", "calibrated_probability", "epistemic_lower", "epistemic_upper"):
+                expected = Fraction(float.fromhex(reference[name]))
+                observed = Fraction(getattr(result, name))
+                assert abs(observed - expected) <= Fraction(1, 10**15) + Fraction(1, 10**12) * abs(expected), name
+            assert result.market_benchmark.midpoint_probability == (Decimal("0.46"), Decimal("0.44"))[index]
+            if observe_scored is not None:
+                observe_scored(service, request, result)
+            blocked_lock = replace(request, expected_input_lock_id=prepared_row["input_lock_id"])
+            _lp04_abstains(service.compute_stack(blocked_lock), "REQUEST_INPUT_LOCK_MISMATCH", "REQUEST_INPUT_LOCK")
+            observations.append({
+                "prepared_lock_id": prepared_row["input_lock_id"], "renewed_lock_id": query.input_lock_id,
+                "source": asdict(source), "result": asdict(result),
+            })
+            if index == 1:
+                path = Path(artifact_directory) / (artifact.artifact_id + ".json")
+                try:
+                    path.write_bytes(installed.artifact_bytes + b" ")
+                    integrity = _lp04_abstains(service.compute_stack(request), "MODEL_ARTIFACT_INTEGRITY", "RESPONSE_RELEASE")
+                    assert model.incumbent_artifact_id == artifact.artifact_id
+                    observations[-1]["integrity_abstention"] = asdict(integrity)
+                finally:
+                    path.write_bytes(installed.artifact_bytes)
+                assert model.readback_artifact_v2(artifact.artifact_id) == installed
+                _lp04_abstains(service.compute_stack(request), "MODEL_DRIFT_QUARANTINED", "DRIFT")
+                cold_risk = CalibratedProbabilityModelOwnerV1(**model_options)
+                assert cold_risk.rehydrate_research_artifact_v2(
+                    owner_context=owner_key, calibration_receipt=calibration, bank=bank,
+                ) == installed
+                with pytest.raises(ProbabilityModelError) as quarantined:
+                    cold_risk.select_research_artifact_v2(
+                        owner_context=owner_key, artifact_id=artifact.artifact_id,
+                        expected_incumbent=None, evaluated_at=context.as_of,
+                    )
+                assert quarantined.value.probability_reason == "MODEL_DRIFT_QUARANTINED"
+                assert cold_risk.incumbent_artifact_id is None
+                return
+            task, conditional, unconditional = (
+                TerminalProbabilityTaskV2.BINARY_FAIR_VALUE, TerminalProbabilityEstimandV2.CONDITIONAL_ON_VALID,
+                TerminalProbabilityEstimandV2.UNCONDITIONAL,
+            )
+            request = _lp04_request(publication, context, request_case="conditional", task=task, estimand=conditional)
+            conditional_result = service.compute_stack(request).stack_result.probability_result
+            assert type(conditional_result) is BinaryFairValueResultV2
+            assert conditional_result.estimand is conditional and conditional_result.qualification_receipt_ref is None
+            with localcontext() as arithmetic:
+                arithmetic.prec = 34
+                expected = +Decimal.from_float(result.calibrated_probability)
+            assert conditional_result.expected_payout == expected
+            unconditional_request = replace(request, estimand=unconditional)
+            _lp04_abstains(service.compute_stack(unconditional_request), "PAYOUT_VALIDITY_UNAVAILABLE", "PAYOUT_VALIDITY")
+            qualification = terms.issue_v2(
+                terms_owner_context=terms_key, scope=artifact.scope, publication=publication, context=context,
+                proof_ref=source.no_void_proof_ref, valid_until_ns=source.expires_at_ns, void_impossible=True,
+            )
+            unconditional_result = service.compute_stack(unconditional_request).stack_result.probability_result
+            assert type(unconditional_result) is BinaryFairValueResultV2
+            assert unconditional_result.estimand is unconditional
+            assert unconditional_result.expected_payout == expected
+            assert unconditional_result.qualification_receipt_ref == qualification.receipt_id
+            release = model.require_current_public_result_v2
+            review_expiry = json.loads(signed_review.canonical_message)["exclusive_expiry_wall_ns"]
+
+            def release_at_review_expiry(result, original_request):
+                # All source and score checks already passed at the historical market clock.
+                assert resolve_public_terminal_feature_input_v1(publication=publication, context=context) == source
+                with pytest.MonkeyPatch.context() as review_clock:
+                    review_clock.setattr(verifier_host, "_EvidenceHostBindingV1__wall_ns", lambda: review_expiry)
+                    return release(result, original_request)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(model, "require_current_public_result_v2", release_at_review_expiry)
+                expired_review = _lp04_abstains(
+                    service.compute_stack(request), "CALIBRATION_UNAVAILABLE", "RESPONSE_RELEASE",
+                )
+            assert model.incumbent_artifact_id == artifact.artifact_id
+            with pytest.MonkeyPatch.context() as clock:
+                clock.setattr(time, "time_ns", lambda: source.expires_at_ns)
+                _lp04_abstains(service.compute_stack(request), "PIT_FRESHNESS_EXPIRED", "SOURCE_PIT_AND_TERMS")
+            assert model.incumbent_artifact_id == artifact.artifact_id
+            assert model.readback_artifact_v2(artifact.artifact_id) == installed
+            observations[-1]["conditional_fair_value"] = asdict(conditional_result)
+            observations[-1]["unconditional_fair_value"] = asdict(unconditional_result)
+            observations[-1]["expired_review_abstention"] = asdict(expired_review)
+
+        _exercise_lp04_kalshi_terminal_schedule(consume, secondary=bool(index), no_void=True)
+
+    assert observations[0]["renewed_lock_id"] != observations[1]["renewed_lock_id"]
+    assert model.readback_artifact_v2(artifact.artifact_id) == installed
+    return json.loads(deterministic_json({
+        "artifact_id": installed.artifact_id,
+        "bank_id": installed.bank_id,
+        "calibration_receipt_ref": installed.calibration_receipt_ref,
+        "use_limit_ref": installed.use_limit_ref,
+        "fit_input_lock_id": installed.fit_input_lock_id,
+        "incumbent_artifact_id": model.incumbent_artifact_id,
+        "observations": observations,
+    }))
+
+
+def test_lp04_public_terminal_capability_and_fallback_gates(tmp_path):
+    from tests.source_evidence.test_s1_pit_data_phase_a_01 import _exercise_lp04_kalshi_terminal_schedule
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_f.test_model_risk_llm_matrix import (
+        _lp04_fixture_scope,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.evidence import (
+        ComputationEvidenceServiceV1, sign_probability_lifecycle_review_v2,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        resolve_public_terminal_feature_input_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.model_risk import CalibratedProbabilityModelOwnerV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.models import (
+        ProbabilityComparatorResultV2, TerminalProbabilityEstimandV2, TerminalProbabilityLeadV2, TerminalProbabilityTaskV2,
+    )
+
+    verifier, reviewer, valid_from_ns, valid_until_ns = provision_lp04_review_hosts_v2(
+        candidate_ref="SYN::LP04_GROUPED_FALLBACK_COMPOSITION",
+    )
+
+    def exercise(publication, context):
+        source = resolve_public_terminal_feature_input_v1(publication=publication, context=context)
+        scope = _lp04_scope_for_source(_lp04_fixture_scope(), source)
+        request = _lp04_request(publication, context, request_case="no-model-role")
+        _lp04_abstains(_lp04_service().compute_stack(request), "MODEL_ARTIFACT_UNAVAILABLE", "ARTIFACT_AND_USE_LIMIT")
+        for task, reason in (
+            (TerminalProbabilityTaskV2.QAML_FILL, "PRIVATE_ORDER_FILL_CUSTODY"),
+            (TerminalProbabilityTaskV2.TLD_CASH, "MATURED_DELAY_EXPERIMENT_AND_ACCOUNTING"),
+            (TerminalProbabilityTaskV2.PORR_CASH, "OFFICIAL_RELEASE_AND_MATURED_ACCOUNTING"),
+        ):
+            conditional = _lp04_request(
+                None, context, request_case=task.value, task=task, estimand=TerminalProbabilityEstimandV2.TASK_TARGET,
+            )
+            _lp04_abstains(_lp04_service().compute_stack(conditional), "UNAVAILABLE_CAPABILITY::" + reason, "TASK_CAPABILITY")
+
+        retail_context = replace(context, scope=replace(context.scope, venue_scope_id="POLYMARKET_US_RETAIL_DIRECT"))
+        _lp04_abstains(
+            _lp04_service().compute_stack(replace(request, context=retail_context)),
+            "UNAVAILABLE_CAPABILITY::PROFILE_SCHEDULE_AND_TERMS_BINDING", "TASK_CAPABILITY",
+        )
+        owner_key, reviewer_key = object(), object()
+        evidence = ComputationEvidenceServiceV1.bind_probability_research_v2(
+            reviewer_id=reviewer.public_configuration.service_principal, review_context=reviewer_key,
+            verifier_host=verifier,
+        )
+        model = CalibratedProbabilityModelOwnerV1(
+            scope=scope, evidence_owner=evidence, owner_context=owner_key, artifact_directory=tmp_path,
+        )
+        service = _lp04_service(model, owner_context=owner_key)
+        with pytest.raises(ComputationControlPlaneError):
+            service.owner_registry.bind_terminal_probability_owner_v2(model, owner_context=object())
+        with pytest.raises(ComputationControlPlaneError):
+            service.owner_registry.bind_terminal_probability_owner_v2(model, owner_context=owner_key)
+        support_rows = tuple((f"SYN::FIT_CLUSTER::{index}", index < 60) for index in range(99))
+        comparator_inputs = dict(
+            review_context=reviewer_key, target_scope=scope, fit_profile_id=scope.profile_id,
+            positive_clusters=sum(label for _, label in support_rows), fit_clusters=len(support_rows),
+            proof_ref="SYN::JEFFREYS_DATA_ONLY_SUPPORT",
+            valid_from=context.as_of, valid_until=scope.valid_until_utc,
+        )
+        with pytest.raises(ContractValidationError):
+            evidence.issue_probability_comparator_v2(**comparator_inputs, fit_scope_id="SYN::BROADER_SCOPE")
+        with pytest.raises(ContractValidationError):
+            evidence.issue_probability_comparator_v2(**dict(comparator_inputs, fit_profile_id="GEMINI_TITAN_DIRECT"),
+                                                      fit_scope_id=scope.scope_id)
+        with pytest.raises(ContractValidationError):
+            evidence.issue_probability_comparator_v2(
+                **comparator_inputs, fit_scope_id="SYN::BROADER_SCOPE", broader_authority_ref="SYN::BROADER_RESEARCH_AUTH",
+            )
+
+        def reviewed_comparator(fit_scope_id, broader_authority_ref):
+            action = "EXACT_COMPARATOR" if broader_authority_ref is None else "BROADER_COMPARATOR"
+            record = (
+                scope, fit_scope_id, scope.profile_id, comparator_inputs["positive_clusters"],
+                comparator_inputs["fit_clusters"], comparator_inputs["proof_ref"], broader_authority_ref,
+                context.as_of, scope.valid_until_utc,
+            )
+            return sign_probability_lifecycle_review_v2(
+                reviewer_host=reviewer, issuer_principal=verifier.public_configuration.service_principal,
+                action=action, record=record, root_evidence_ref=comparator_inputs["proof_ref"],
+                valid_from_wall_ns=valid_from_ns, valid_until_wall_ns=valid_until_ns,
+            )
+
+        broader = evidence.issue_probability_comparator_v2(
+            **comparator_inputs, fit_scope_id="SYN::BROADER_SCOPE", broader_authority_ref="SYN::BROADER_RESEARCH_AUTH",
+            signed_review=reviewed_comparator("SYN::BROADER_SCOPE", "SYN::BROADER_RESEARCH_AUTH"),
+        )
+        model.install_comparator_v2(owner_context=owner_key, receipt=broader)
+        broad = service.compute_stack(request).stack_result.probability_result
+        assert type(broad) is ProbabilityComparatorResultV2 and broad.fallback_scope == "BROADER_RESEARCH_SCOPE"
+        assert broad.probability_yes_given_valid == Decimal("0.605")
+        exact = evidence.issue_probability_comparator_v2(
+            **comparator_inputs, fit_scope_id=scope.scope_id, signed_review=reviewed_comparator(scope.scope_id, None),
+        )
+        model.install_comparator_v2(owner_context=owner_key, receipt=exact)
+        preferred = service.compute_stack(request).stack_result.probability_result
+        assert type(preferred) is ProbabilityComparatorResultV2 and preferred.comparator_receipt_ref == exact.receipt_id
+        release = model.require_current_public_result_v2
+
+        def expired_comparator(result, original_request):
+            with pytest.MonkeyPatch.context() as review_clock:
+                review_clock.setattr(verifier, "_EvidenceHostBindingV1__wall_ns", lambda: valid_until_ns)
+                return release(result, original_request)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(model, "require_current_public_result_v2", expired_comparator)
+            _lp04_abstains(service.compute_stack(request), "COMPARATOR_AUTHORITY_UNAVAILABLE", "RESPONSE_RELEASE")
+        no_history = service.compute_stack(replace(request, publication=None))
+        _lp04_abstains(no_history, "PIT_RIGHTS_NOT_ADMITTED", "SOURCE_PIT_AND_TERMS")
+        unavailable_lead = service.compute_stack(replace(request, lead_bucket=TerminalProbabilityLeadV2.LEAD_6H))
+        lead_result = _lp04_abstains(unavailable_lead, "PIT_CAPABILITY_UNAVAILABLE", "SOURCE_PIT_AND_TERMS")
+        assert "lead" in lead_result.failure_detail.lower()
+        _lp04_abstains(service.compute_stack(replace(request, expected_input_lock_id="WRONG_LOCK")),
+                       "REQUEST_INPUT_LOCK_MISMATCH", "REQUEST_INPUT_LOCK")
+        assert model.incumbent_artifact_id is None
+
+    _exercise_lp04_kalshi_terminal_schedule(exercise)
