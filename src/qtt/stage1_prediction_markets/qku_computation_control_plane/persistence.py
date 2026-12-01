@@ -69,7 +69,11 @@ class _EvidenceBoundStoreV1:
     def __init__(self, *, host_binding, binding, owned_role_root) -> None:
         from pathlib import Path
         from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
-        from .models import EvidenceKeyPurposeV1, EvidenceStoreBindingV1, EvidenceStoreRoleV1
+        from .models import (
+            EvidenceKeyPurposeV1, EvidenceOriginV1, EvidenceStoreBindingV1, EvidenceStoreRoleV1,
+            _ExecutionEpisodeConformanceStoreRoleV1, _LP05_EXECUTION_EPISODE_AUDIENCE_V1,
+            _LP05_EXECUTION_EPISODE_ISSUER_V1, _LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        )
 
         _native_require(type(host_binding) is EvidenceHostBindingV1 and type(binding) is EvidenceStoreBindingV1,
                         "LP03_STORE_HOST_BINDING_REQUIRED")
@@ -88,7 +92,18 @@ class _EvidenceBoundStoreV1:
             EvidenceStoreRoleV1.AGENT_ACK: ("AGENT_ORCH1", EvidenceKeyPurposeV1.RECEIVER_ACCEPTANCE),
             EvidenceStoreRoleV1.SVC_ACK: ("SVC1", EvidenceKeyPurposeV1.RECEIVER_ACCEPTANCE),
         }
-        if role in (EvidenceStoreRoleV1.REPLAY, EvidenceStoreRoleV1.PAPER):
+        if role is _ExecutionEpisodeConformanceStoreRoleV1.EXECUTION_EPISODE_CONFORMANCE:
+            _native_require(
+                config.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE
+                and config.service_owner == "QKU_COMPUTATION_CONTROL_PLANE"
+                and config.service_principal == _LP05_EXECUTION_EPISODE_ISSUER_V1
+                and host_binding.signing_purpose is EvidenceKeyPurposeV1.EXECUTION_EPISODE_CONFORMANCE
+                and config.store_bindings == (binding,)
+                and binding.experiment_scope == (_LP05_EXECUTION_EPISODE_SUBJECT_V1,)
+                and binding.allowed_reader_purposes == (_LP05_EXECUTION_EPISODE_AUDIENCE_V1,),
+                "LP05_EXACT_SOFTWARE_CONFORMANCE_STORE",
+            )
+        elif role in (EvidenceStoreRoleV1.REPLAY, EvidenceStoreRoleV1.PAPER):
             _native_require(config.service_owner in ("QKU_COMPUTATION_CONTROL_PLANE", "SVC1")
                             and host_binding.signing_purpose is EvidenceKeyPurposeV1.EVIDENCE_PRODUCER,
                             "LP03_LANE_STORE_WRITER_ROLE")

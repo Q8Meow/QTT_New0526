@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, fields, replace
+from dataclasses import FrozenInstanceError, asdict, fields, replace
 from datetime import timedelta
 from decimal import Decimal
 import json
@@ -869,9 +869,617 @@ def test_parameter_math_oracle_and_source_semantics_close_under_existing_owners(
     assert ReasonCode.DEPENDENCY_CLOSURE_FAILED.value in pin_mismatch.receipt_refs
 
 
+
+
+def _check_lp05_paired_execution_owner_v1(host, store, signed, *, execute, metrics) -> None:
+    """Independently compute two synthetic lanes before fixture-only OP14 admission."""
+    from datetime import UTC, datetime
+    from hashlib import sha256
+    from time import monotonic_ns
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        _verify_lp05_execution_episode_message_v1,
+    )
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_f import (
+        test_replay_paper_evidence_matrix as fixture,
+    )
+
+    def source_snapshot():
+        with host._lp05_execution_episode_fence_v1():
+            message, payload = _verify_lp05_execution_episode_message_v1(host, signed)
+            transaction, tape = store._read_lp05_execution_episode_tape_v1(host, signed)
+        assert sha256(tape).hexdigest() == payload.tape_sha256
+        return message, payload, transaction, tape
+
+    original = source_snapshot()
+    message, payload, transaction, _ = original
+    cutoff = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=payload.capture_cutoff_wall_ns // 1000)
+    decision = datetime.now(UTC)
+    original_policy = {"basis": "SIGNED_LOCAL_TEST_TAPE", "tape_sha256": payload.tape_sha256}
+    snapshot = replace(
+        fixture._runtime_snapshot(),
+        decision_time=decision, point_in_time_cutoff=cutoff, created_at=decision,
+        market_scope=(payload.instrument_id,), venue_scope=(payload.profile_id,), instrument_scope=(payload.instrument_id,),
+        source_epochs={payload.tape_record_id: payload.tape_sha256},
+        fee_assumptions=original_policy, spread_assumptions=original_policy, slippage_assumptions=original_policy,
+        latency_and_staleness_assumptions=original_policy, capacity_and_crowding_assumptions=original_policy,
+        fill_and_queue_assumptions={
+            **original_policy,
+            "source_store_id": payload.store_id,
+            "source_transaction": transaction,
+            "source_message_nonce": message.nonce,
+            "use": payload.use,
+        },
+    )
+    policy_context = fixture.ComputationContextKeyV1(
+        context_id="LP05::PAIRED_LOCAL_TEST", as_of=decision, observed_at=decision,
+        source_epoch_id=payload.tape_sha256, input_version="LP05::PAIRED_LOCAL_TEST::V1",
+        maximum_age=timedelta(seconds=30),
+    )
+    persistence = fixture.InMemoryPersistenceAdapterV1()
+    compiler = fixture.ReplayPaperCohortCompilerV1(snapshot, persistence)
+    compilation = compiler.compile(replace(
+        fixture._compile_request(identity="LP05-PAIRED-FIXTURE", context=policy_context),
+        requested_at=decision,
+    ))
+    service = fixture.ComputationEvidenceServiceV1(compiler, persistence)
+    harness = fixture._RuntimeHarnessV1(snapshot, persistence, compiler, service, compilation, policy_context)
+    facade = fixture._facade(harness, service)
+    lock = compilation.input_lock
+
+    def original_op13_records():
+        now = datetime.now(UTC)
+        return persistence.reconstruct_as_of(effective_cutoff=now, recorded_cutoff=now, aggregate_scope=())
+
+    compilation_rows = original_op13_records()
+    assert compilation_rows
+    runs = []
+    for lane in ("REPLAY", "PAPER"):
+        started = datetime.now(UTC)
+        assert compiler.resolve_input_lock(lock.input_lock_id, decision_cutoff=started) == lock
+        # Use the existing expected-partial-fill slot for fixture transport.
+        # The execution assessment itself never becomes a MATH-38 artifact.
+        expected_contract = f"ST12F-{lane}-CONTRACT::MATH-38"
+        slot = compiler.resolve_expected_slot(
+            compilation.compilation_id, lane, expected_contract, decision_cutoff=started,
+        )
+        assert slot.lane == lane and slot.input_lock_id == lock.input_lock_id
+        assert source_snapshot() == original
+        start_ns = monotonic_ns()
+        output = execute()
+        elapsed_ns = monotonic_ns() - start_ns
+        assert elapsed_ns > 0
+        completed = datetime.now(UTC)
+        context, fill, tca, capacity = metrics(output)
+        assert (context.payload, context.transaction_ref, context.message_nonce, context.no_effect_flags) == (
+            payload, transaction, message.nonce, NO_EFFECTS_V1,
+        )
+        packet = replace(
+            fixture._runtime_packet(harness, lane, fixture=True, component="MATH-38"),
+            result_id=f"RESULT::LP05-FIXTURE::{lane}", run_reference=f"RUN::LP05-FIXTURE::{lane}",
+            producer_identity=f"LP05::LOCAL_TEST::{lane}",
+            economic_metrics={"use": "LOCAL_TEST"}, fill_metrics=fill, tca_metrics=tca,
+            capacity_metrics=capacity, latency_metrics={"local_compute_ns": elapsed_ns},
+            limitations=("SOFTWARE_CONFORMANCE_ONLY", "NO_REPLAY_PAPER_CAMPAIGN_EVIDENCE"),
+            started_at=started, completed_at=completed, available_at=completed, closed_at=completed,
+        )
+        assert packet.expected_result_contract_id == expected_contract
+        request = replace(
+            fixture._register_request(harness, lane, f"LP05-FIXTURE::{lane}"),
+            requested_at=completed, result_packet=fixture._typed_lane_packet_record(packet),
+        )
+        response = facade.register_replay_paper_result(request)
+        assert response.status is OperationStatusV1.SUCCEEDED and response.receipt_refs == ()
+        assert response.registration.terminal_route == f"{lane}_RESULT_REGISTERED_NO_EXECUTION"
+        assert response.registration.no_authority_flag and response.registration.evidence_refs == ()
+        runs.append((output, context, slot, packet, request))
+
+    (replay_output, replay_context, replay_slot, replay, _), (
+        paper_output, paper_context, paper_slot, paper, paper_request,
+    ) = runs
+    assert replay_output is not paper_output and replay_context is not paper_context
+    assert replay_slot != paper_slot and replay.input_lock_id == paper.input_lock_id == lock.input_lock_id
+    assert replay.run_reference != paper.run_reference and replay.producer_identity != paper.producer_identity
+    assert (replay.fill_metrics, replay.tca_metrics, replay.capacity_metrics) == (
+        paper.fill_metrics, paper.tca_metrics, paper.capacity_metrics,
+    )
+    wrong_cutoff = replace(paper, point_in_time_cutoff=cutoff - timedelta(microseconds=1))
+    wrong_source = replace(paper, source_epochs={payload.tape_record_id: "MUTATED::TAPE"})
+    wrong_lock = replace(paper, input_lock_id="ST12F-LOCK::OTHER-LP05-FIXTURE")
+    for packet, reason in (
+        (replay, ReasonCode.ST12F_LANE_SUBSTITUTION_FORBIDDEN),
+        (wrong_cutoff, ReasonCode.ST12F_INPUT_LOCK_MISMATCH),
+        (wrong_source, ReasonCode.ST12F_INPUT_LOCK_MISMATCH),
+        (wrong_lock, ReasonCode.ST12F_INPUT_LOCK_MISMATCH),
+    ):
+        with pytest.raises(ContractValidationError) as error:
+            facade.register_replay_paper_result(replace(paper_request, result_packet=fixture._typed_lane_packet_record(packet)))
+        assert error.value.reason_code is reason
+    assert source_snapshot() == original
+    assert facade.register_replay_paper_result(paper_request).receipt_refs == ()
+    assert original_op13_records() == compilation_rows
+
+
+def _check_lp05_integrated_paired_execution_v1(host, store, signed) -> None:
+    from fractions import Fraction
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.execution_science import ExecutionSciencePackV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        _resolve_lp05_execution_science_pack_v1,
+    )
+
+    def metrics(outcome):
+        pack = outcome.pack
+        assert type(pack) is ExecutionSciencePackV1 and pack.no_effect_flags is NO_EFFECTS_V1
+        assert pack.context is outcome.context
+        fit = pack.fill_and_queue.local_quantity_state_fit
+        expected_quantity = fit.horizons[-1].expected_quantity
+        assert fit.no_order_authority and expected_quantity == Fraction(25, 3)
+
+        tca = pack.tca_and_markout
+        quantities = tuple(fill.quantity_quanta for fill in tca.by_fill)
+        fees = tuple(Fraction(fill.decomposition.fees) for fill in tca.by_fill)
+        assert quantities == (4, 1) and fees == (Fraction(2, 100), Fraction(1, 100))
+        assert tca.signed_net_cash == Fraction(-208, 100)
+        assert tca.adverse_shortfall_cash == Fraction(-7, 100)
+
+        capacity = pack.capacity_frontier
+        assert tuple(quantity for quantity, _ in capacity.enumeration.gate_reasons) == (0, 5, 10)
+        assert capacity.enumeration.largest_feasible_quanta == 5
+        assert capacity.executable_quantity_quanta == 0 and not capacity.statistical_confidence_qualified
+        return (
+            pack.context.source,
+            {"original_fill_quantities": quantities, "expected_quantity": str(expected_quantity)},
+            {"original_fees": tuple(map(str, fees)), "signed_net_cash": str(tca.signed_net_cash),
+             "adverse_shortfall_cash": str(tca.adverse_shortfall_cash)},
+            {"largest_conditional_fixture_quanta": capacity.enumeration.largest_feasible_quanta,
+             "executable_quanta": capacity.executable_quantity_quanta},
+        )
+
+    def execute():
+        return _resolve_lp05_execution_science_pack_v1(host_binding=host, store=store, signed_message=signed)
+
+    _check_lp05_paired_execution_owner_v1(host, store, signed, execute=execute, metrics=metrics)
+
+
+def _assert_lp05_original_quantity_lifecycle_v1(tape_bytes, output) -> None:
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        _project_lp05_original_execution_episode_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.models import EvidenceOriginV1
+
+    payload = output.assessment.context.payload
+    observations = output.acknowledged_order_observations
+    tape = json.loads(tape_bytes)
+    assert output.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE and output.origin.value == tape["origin"]
+    assert tuple(asdict(observation) for observation in observations) == tuple(
+        dict(source, events=tuple(source["events"])) for source in tape["episodes"]
+    )
+    with pytest.raises(FrozenInstanceError):
+        observations[0].events[0].event_id = "UNPROVEN::EVENT"
+    with pytest.raises(ContractValidationError, match="LP05_LOCAL_OBSERVATION_ROSTER_MISMATCH"):
+        replace(output, acknowledged_order_observations=observations[:-1])
+    with pytest.raises(TypeError):
+        replace(output, origin=EvidenceOriginV1.OBSERVED_PAPER)
+    first_episode = observations[0]
+    first_event = first_episode.events[0]
+    for changes in (
+        {"event_id": first_event.event_id[:-1] + "9"},
+        {"available_wall_ns": first_event.available_wall_ns + 1},
+        {"live_quanta": first_event.live_quanta + 1},
+        {"sequence": first_event.sequence + 1},
+    ):
+        altered = replace(first_episode, events=(replace(first_event, **changes), *first_episode.events[1:]))
+        with pytest.raises(ContractValidationError, match="LP05_LOCAL_OBSERVATION_SOURCE_MISMATCH"):
+            replace(output, acknowledged_order_observations=(altered, *observations[1:]))
+    with pytest.raises(ContractValidationError, match="LP05_LOCAL_OBSERVATION_EPISODE_TYPE"):
+        replace(first_episode, events=list(first_episode.events))
+    with pytest.raises(ContractValidationError, match="LP05_LOCAL_OBSERVATION_EVENT_TYPE"):
+        replace(first_event, event_id="X" * 257)
+
+    samples = tuple(observation._fit_episode_v1() for observation in observations)
+    assert tuple((sample.observed_until_ns, tuple(
+        (event.time_ns, event.cumulative_filled_quanta, event.terminal) for event in sample.events
+    )) for sample in samples) == (
+        (2_000_000_000, ((1_000_000_000, 5, False), (2_000_000_000, 5, True))),
+        (1_000_000_000, ()),
+        (2_000_000_000, ((2_000_000_000, 10, True),)),
+    )
+
+    # Exercise the quantity checks directly without treating altered bytes as an original.
+    for episode_index, row_index, changes, failure in (
+        (0, 0, {"live_quanta": 5}, "ACK"),
+        (0, 1, {"live_quanta": 6}, "QUANTITY_CONSERVATION"),
+        (0, 2, {"live_quanta": 5, "terminal_unfilled_quanta": 0}, "TERMINAL_CANCEL"),
+        (1, 1, {"live_quanta": 0, "terminal_unfilled_quanta": 10}, "CENSOR"),
+        (0, 2, {"kind": "CANCEL_ACK"}, "UNSUPPORTED_EVENT"),
+        (2, 1, {"available_wall_ns": payload.capture_cutoff_wall_ns + 1}, "SEQUENCE_OR_CLOCK"),
+    ):
+        altered = json.loads(tape_bytes)["episodes"][episode_index]
+        altered["events"][row_index].update(changes)
+        with pytest.raises(ContractValidationError, match=f"LP05_ORIGINAL_EPISODE_{failure}$"):
+            _project_lp05_original_execution_episode_v1(
+                altered, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns,
+                requested_quanta=payload.support_quanta[-1],
+            )
+
+
+
+def _check_lp05_fixed_lifecycle_owner(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+    from decimal import Decimal
+    from fractions import Fraction
+    from hashlib import sha256
+    from importlib.util import find_spec
+    import os
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import input_resolver
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.serialization import (
+        _evidence_canonical_object_v1, deterministic_json,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import SQLiteReferenceAdapterV1
+
+    if os.name != "nt" or find_spec("cryptography") is None:
+        return  # The existing owner group exercises unavailable native containment.
+    host, store, signed = SQLiteReferenceAdapterV1._open_lp05_execution_episode_owner_v1(
+        tmp_path, validity_ns=30_000_000_000, lifecycle=True,
+    )
+    owner = dict(host_binding=host, store=store, signed_message=signed)
+    resolve = input_resolver._resolve_lp05_execution_lifecycle_v1
+    resolve_pack = input_resolver._resolve_lp05_execution_science_pack_v1
+    try:
+        with pytest.raises(ComputationControlPlaneError) as unpublished:
+            resolve(**owner)
+        assert unpublished.value.reason_code is ReasonCode.EVIDENCE_PUBLICATION_UNPROVEN
+        input_resolver._publish_lp05_execution_episode_conformance_v1(**owner)
+        with pytest.raises(ComputationControlPlaneError, match="LP05_REFERENCE_TAPE_ORIGINAL_BYTES"):
+            input_resolver._resolve_lp05_execution_episode_conformance_v1(**owner)
+
+        result = resolve(**owner)
+        _check_lp05_integrated_paired_execution_v1(host, store, signed)
+        assert result.context.no_effect_flags is NO_EFFECTS_V1 and result.fit.no_order_authority
+        assert result.context.payload.use == "LOCAL_TEST"
+        primary_ref = result.operands.source_case_order_ref
+        primary = tuple(frame for frame in result.frames if frame.order_ref == primary_ref)
+        prior = {frame.kind: frame for frame in result.frames if frame.order_ref == result.operands.shock["withdrawn_order_ref"]}
+        decision, arrival, reserve, ack, first_fill, replace_request, cancel_request, cancel, late, reconciled, due, delay, settled = primary
+        withdrawn, confirmed, restored = (prior[kind] for kind in ("WITHDRAW_REQUEST", "CANCEL_ACK", "RECONCILE"))
+        assert withdrawn.cash.reserved_minor == confirmed.cash.reserved_minor == 45
+        assert confirmed.custody_or_none.provider_request_ref == withdrawn.event_id
+        assert confirmed.order_or_none.live_quanta == 0 and confirmed.order_or_none.terminal_unfilled_quanta == 1
+        assert confirmed.available_wall_ns < restored.effective_wall_ns and restored.cash.available_minor == 1000
+        assert restored.cash.reserved_minor == 0 and restored.available_wall_ns + 500_000_000 < decision.effective_wall_ns
+        assert decision.effective_wall_ns < arrival.effective_wall_ns < ack.effective_wall_ns
+        assert decision.book_or_none.ask_levels[0] == (43, 10)
+        assert arrival.book_or_none.ask_levels[0] == (44, 10)
+        assert arrival.book_or_none.available_wall_ns <= arrival.effective_wall_ns < arrival.book_or_none.valid_until_wall_ns
+        assert reserve.cash.available_minor == 570 and reserve.cash.reserved_minor == 430
+        assert ack.order_or_none.live_quanta == 10 and len(reserve.posting_refs) == 2
+        assert first_fill.order_or_none.cumulative_filled_quanta == 4 and first_fill.order_or_none.live_quanta == 6
+        assert replace_request.order_or_none.pending_replace_ref == replace_request.event_id
+        assert cancel_request.order_or_none.pending_cancel_ref == cancel_request.event_id
+        assert cancel.cash == cancel_request.cash and not cancel.postings
+        assert cancel.order_or_none.terminal_unfilled_quanta == 6 and cancel.order_or_none.live_quanta == 0
+        assert late.effective_wall_ns < cancel.effective_wall_ns < cancel.available_wall_ns < late.available_wall_ns
+        assert late.order_or_none.terminal_unfilled_quanta == 5 and late.order_or_none.live_quanta == 0
+        assert late.order_or_none.fill_refs == (first_fill.fill_or_none.fill_ref, late.fill_or_none.fill_ref)
+        assert late.cash.available_minor == 570 and late.cash.reserved_minor == 222
+        assert reconciled.cash.available_minor == 792 and reconciled.cash.reserved_minor == 0
+        assert reconciled.order_or_none.pending_replace_ref is None and reconciled.order_or_none.revision == 1
+        assert due.cash.available_minor == 792 and due.cash.pending_minor == 500
+        assert due.cash == delay.cash and not delay.postings
+        assert settled.cash.pending_minor == 0 and settled.cash.available_minor == 1292
+        assert settled.custody_or_none.authority_class == "DETERMINISTIC_FIXTURE_ONLY"
+
+        secondary = {frame.kind: frame for frame in result.frames if frame.order_ref == result.frames[-1].order_ref}
+        amended = secondary["REPLACE_ACK"]
+        assert amended.kind == "REPLACE_ACK" and amended.order_or_none.revision == 2
+        assert amended.order_or_none.requested_quanta == 3 and amended.order_or_none.live_quanta == 1
+        assert amended.order_or_none.fill_refs == secondary["FILL"].order_or_none.fill_refs
+        voided = result.frames[-1]
+        assert voided.order_or_none.custody_state == "VOIDED" and voided.order_or_none.terminal_unfilled_quanta == 1
+        assert (voided.cash.available_minor, voided.cash.reserved_minor, voided.cash.pending_minor,
+                voided.cash.position_cost_minor, voided.cash.fee_paid_minor) == (1291, 0, 0, 0, 4)
+        for frame in (first_fill, late, secondary["FILL"]):
+            fee = frame.fill_or_none
+            charges = tuple(post for post in frame.postings if post.source_event_ref == fee.fee_charge_ref)
+            assert len(charges) == 2 and all(post.amount_text == f"0.{fee.fee_minor:02d}" for post in charges)
+
+        pack = resolve_pack(**owner).pack
+        frontier = pack.capacity_frontier
+        assert frontier.executable_quantity_quanta == 0 and frontier.enumeration.largest_feasible_quanta == 5
+        assert frontier.shock.state.value == "REARM_NO_EFFECT" and frontier.shock.reconciliation_ref == restored.event_id
+        actions = {row.action.value: row for row in frontier.action_vectors}
+        maker, skew, taker, split = (actions[key] for key in ("MAKE", "MAKE_WITH_SKEW", "TAKE", "SPLIT"))
+        assert maker.depth_fill_quanta == skew.depth_fill_quanta == 0
+        assert maker.economics.maker_fee_per_matched_quantum == Fraction(2, 100)
+        assert maker.economics.maker_rebate_per_matched_quantum == Fraction(1, 100)
+        assert skew.economics.maker_limit == Decimal("0.40") and skew.economics.maker_queue_interval == (0, 8)
+        assert (taker.depth_fill_quanta, split.maker_requested_quanta, split.depth_fill_quanta) == (10, 5, 5)
+        assert taker.economics.conditional_net_cash == Fraction(-471, 100)
+        assert split.economics.conditional_net_cash == Fraction(-236, 100)
+        assert split.economics.maintenance_cash == Fraction(1, 100) and split.economics.rate_operations == 2
+        assert split.economics.competitive_decay.adverse_ticks_per_second == -5
+        assert len(split.economics.competitive_decay.market_refs) == 2 and len(split.economics.competitive_decay.own_order_refs) == 1
+        assert actions["WITHDRAW"].economics is None and actions["CANCEL_REPLACE"].economics is None
+        impact = pack.tca_and_markout.impact
+        assert len(impact.surface.quantity_quanta) == 2 and len(impact.observation_clocks) == 8
+        assert impact.raw_quantiles_cash[1] == (Decimal("0.90"), Decimal("0.04"))
+        assert impact.shape_envelope_cash[1] == (Decimal("0.90"), Decimal("0.06"))
+        assert not impact.statistical_confidence_qualified
+
+        with pytest.raises(ComputationControlPlaneError, match="LP05_LIFECYCLE_EXACT_ORIGINAL_PROJECTION"):
+            replace(result, frames=(*result.frames[:-1], replace(voided, cash=replace(voided.cash, available_minor=1292))))
+        with host._lp05_execution_episode_fence_v1():
+            _, tape_bytes = store._read_lp05_execution_episode_tape_v1(host, signed)
+        payload = result.context.payload
+        for target, field, value in (
+            (cancel, "sequence", cancel.sequence - 1), (cancel, "sequence", cancel.sequence + 1),
+            (reconciled, "reconciliation", ["AMBIGUOUS", []]),
+            (None, "rate_expiry_ns", arrival.effective_wall_ns),
+        ):
+            data = _evidence_canonical_object_v1(tape_bytes)
+            if target is None:
+                data["operands"]["action_policy"][field] = value
+            else:
+                data["events"][target.sequence - 1][field] = value
+            changed = deterministic_json(data).encode()
+            substituted_digest = replace(payload, tape_byte_count=len(changed), tape_sha256=sha256(changed).hexdigest())
+            with pytest.raises(ComputationControlPlaneError, match="LP05_LIFECYCLE_ORIGINAL_TAPE_REQUIRED"):
+                input_resolver._read_lp05_original_lifecycle_tape_v1(changed, substituted_digest)
+
+        read = SQLiteReferenceAdapterV1._read_lp05_execution_episode_committed_v1
+        reads = []
+
+        def changed_second_read(*args):
+            original = read(*args)
+            reads.append(original)
+            return original if len(reads) == 1 else original.replace(b"SUPERSEDED_BY_CANCEL", b"SUPERSEDED_BY_ABSENT", 1)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLiteReferenceAdapterV1, "_read_lp05_execution_episode_committed_v1", changed_second_read)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_ORIGINAL_TAPE_CHANGED_BEFORE_RETURN"):
+                resolve_pack(**owner)
+        assert len(reads) == 2 and reads[0] == reads[1] == tape_bytes
+
+        host._revoke_lp05_execution_episode_conformance_v1()
+        with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+            resolve_pack(**owner)
+    finally:
+        store.close()
+
+
+def _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from fractions import Fraction
+    from importlib.util import find_spec
+    import os
+    import sqlite3
+    from time import sleep, time_ns
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import execution_science
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import PersistenceContractError
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        _publish_lp05_execution_episode_conformance_v1, _resolve_lp05_execution_episode_conformance_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import (
+        SQLiteReferenceAdapterV1,
+    )
+
+    open_owner = SQLiteReferenceAdapterV1._open_lp05_execution_episode_owner_v1
+    if os.name != "nt":
+        with pytest.raises(ComputationControlPlaneError, match="LP05_NATIVE_STORE_CONTAINMENT_UNAVAILABLE"):
+            open_owner(tmp_path, validity_ns=30_000_000_000)
+        return
+
+    if find_spec("cryptography") is None:
+        with pytest.raises(ComputationControlPlaneError) as unavailable:
+            open_owner(tmp_path, validity_ns=30_000_000_000)
+        assert unavailable.value.reason_code is ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE
+        return
+
+    def resolve(host, store, signed):
+        return _resolve_lp05_execution_episode_conformance_v1(host_binding=host, store=store, signed_message=signed)
+
+    def publish(host, store, signed):
+        _publish_lp05_execution_episode_conformance_v1(host_binding=host, store=store, signed_message=signed)
+
+    host, store, signed = open_owner(tmp_path, validity_ns=30_000_000_000)
+    try:
+        with pytest.raises(ComputationControlPlaneError, match="LP05_NEW_ORIGINAL_DISPOSABLE_STORE_REQUIRED"):
+            SQLiteReferenceAdapterV1.open_evidence_store_v1(
+                host_binding=host, store_binding=host.public_configuration.store_bindings[0],
+                owned_role_root=Path(store.database_path).parent, busy_timeout_ms=0, max_transaction_attempts=1,
+            )
+        with pytest.raises(ComputationControlPlaneError) as unpublished:
+            resolve(host, store, signed)
+        assert unpublished.value.reason_code is ReasonCode.EVIDENCE_PUBLICATION_UNPROVEN
+
+        def interrupted_readback(*args):
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "synthetic readback interruption")
+
+        with monkeypatch.context() as patch_read:
+            patch_read.setattr(SQLiteReferenceAdapterV1, "_read_lp05_execution_episode_committed_v1", interrupted_readback)
+            with pytest.raises(ComputationControlPlaneError, match="synthetic readback interruption"):
+                publish(host, store, signed)
+        with pytest.raises(ComputationControlPlaneError) as pending_readback:
+            resolve(host, store, signed)
+        assert pending_readback.value.reason_code is ReasonCode.EVIDENCE_PUBLICATION_UNPROVEN
+        publish(host, store, signed)
+        publish(host, store, signed)
+        assert store._connection.execute("SELECT count(*) FROM receipt_records").fetchone() == (1,)
+        output = resolve(host, store, signed)
+        assert output.use == "LOCAL_TEST" and output.fit.no_order_authority
+        assert output.store_id == host.public_configuration.store_bindings[0].store_id
+        assert output.transaction_ref.startswith(output.tape_record_id + "::")
+        assert output.fit.horizons[0].quantity_pmf == (
+            (0, Fraction(2, 3)), (5, Fraction(1, 3)), (10, Fraction(0)),
+        )
+        assert output.fit.horizons[-1].quantity_pmf == (
+            (0, Fraction(0)), (5, Fraction(1, 3)), (10, Fraction(2, 3)),
+        )
+        assessment = output.assessment
+        context = assessment.context
+        assert (context.payload.use, context.payload.profile_id, context.payload.instrument_id) == (
+            "LOCAL_TEST", "KALSHI_US_DCM_DIRECT", "LP05::SYNTHETIC_KALSHI_INSTRUMENT",
+        )
+        assert context.payload.tape_sha256 == output.tape_sha256
+        assert context.source_rights_ref == "LP05::LOCAL_TEST::FIXED_SYNTHETIC_TEMPLATE"
+        assert context.parameter_ref == "LP05::LOCAL_TEST::FROZEN_EXECUTION_CELL"
+        assert context.no_effect_flags is NO_EFFECTS_V1
+        with host._lp05_execution_episode_fence_v1():
+            _, tape_bytes = store._read_lp05_execution_episode_tape_v1(host, signed)
+        _assert_lp05_original_quantity_lifecycle_v1(tape_bytes, output)
+        assert all(child.context is context for child in (
+            assessment.fill_and_queue, assessment.tca_and_markout, assessment.capacity_frontier,
+            assessment.abstention,
+        ))
+        assert assessment.fill_and_queue.local_fit is output.fit
+        assert assessment.fill_and_queue.unavailable_inputs == ("NATIVE_QUEUE_HISTORY", "ACCEPTED_MARKET_FILL_MODEL")
+        assert assessment.tca_and_markout.unavailable_inputs == (
+            "ORIGINAL_EXECUTION_PRICES", "ORIGINAL_EXECUTABLE_BENCHMARKS", "EFFECTIVE_FEES_AND_REBATES",
+            "ACCEPTED_IMPACT_SURFACE",
+        )
+        assert assessment.capacity_frontier.largest_feasible_quanta is None
+        assert assessment.capacity_frontier.executable_quantity_quanta == 0
+        assert assessment.capacity_frontier.unavailable_inputs == (
+            "ADMITTED_CAPACITY_GRID_AND_LIMITS", "ACCEPTED_FILL_COST_AND_FLOW_BOUNDS",
+        )
+        assert assessment.abstention.terminal_route == "ABSTAIN_SOURCE_INVALID"
+        assert assessment.abstention.blockers == (
+            "ABSTAIN_SOURCE_INVALID", "ABSTAIN_VENUE_SEMANTICS", "ABSTAIN_PIT_SEQUENCE", "ABSTAIN_FEATURE_INVALID",
+            "ABSTAIN_MODEL_INVALID", "ABSTAIN_INSUFFICIENT_EVIDENCE", "ABSTAIN_UNCERTAINTY", "ABSTAIN_RESOURCE",
+        )
+        checks = dict(assessment.abstention.market_use_checks)
+        assert checks["ABSTAIN_CALIBRATION_DRIFT"] == checks["NO_TRADE_ZERO_CAPACITY"] == "UNEVALUATED"
+        with pytest.raises(TypeError):
+            replace(output, use="MODEL_FIT")
+        with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_FIXED_CELL"):
+            replace(context.payload, profile_id="GEMINI_TITAN_DIRECT")
+        with pytest.raises(ComputationControlPlaneError, match="LP05 conformance context"):
+            replace(context, transaction_ref="LP05::DIFFERENT_TRANSACTION")
+        with pytest.raises(ComputationControlPlaneError, match="LP05 fit does not match"):
+            replace(assessment.fill_and_queue, local_fit=replace(output.fit, support_quanta=(0, 10)))
+        with pytest.raises(ComputationControlPlaneError, match="complete ordered precedence table"):
+            replace(assessment.abstention, market_use_checks=assessment.abstention.market_use_checks[::-1])
+
+        other_host, other_store, other_message = open_owner(tmp_path, validity_ns=30_000_000_000)
+        try:
+            with pytest.raises(ComputationControlPlaneError):
+                resolve(host, store, other_message)
+            with pytest.raises(ComputationControlPlaneError):
+                resolve(host, other_store, signed)
+            publish(other_host, other_store, other_message)
+            other_output = resolve(other_host, other_store, other_message)
+            with pytest.raises(ComputationControlPlaneError, match="same original context"):
+                replace(assessment, capacity_frontier=other_output.assessment.capacity_frontier)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_LOCAL_ASSESSMENT_SOURCE_MISMATCH"):
+                replace(output, assessment=other_output.assessment)
+        finally:
+            other_store.close()
+
+        real_fit = execution_science.fit_execution_fill_quantities_v1
+
+        def revoked_during_fit(**kwargs):
+            result = real_fit(**kwargs)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(host._revoke_lp05_execution_episode_conformance_v1).result(timeout=3)
+            return result
+
+        with monkeypatch.context() as patch_fit:
+            patch_fit.setattr(execution_science, "fit_execution_fill_quantities_v1", revoked_during_fit)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+                resolve(host, store, signed)
+        with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+            resolve(host, store, signed)
+    finally:
+        store.close()
+
+    for changed in (False, True):
+        copied_host, copied_store, copied_message = open_owner(tmp_path, validity_ns=30_000_000_000)
+        try:
+            with copied_host._lp05_execution_episode_fence_v1():
+                _, row, _ = copied_store._lp05_execution_episode_store_row_v1(copied_host, copied_message)
+                if changed:
+                    body = row[-1].replace("SYNTHETIC::FULL", "SYNTHETIC::FAKE", 1)
+                    assert body != row[-1] and len(body) == len(row[-1])
+                    row = (*row[:-1], body)
+                # Simulate externally preloaded bytes in this disposable store.
+                copied_store._connection.execute("BEGIN IMMEDIATE")
+                copied_store._connection.execute("INSERT INTO receipt_records VALUES(?,?,?,?,?)", row)
+                with pytest.raises(ComputationControlPlaneError, match="LP05_COMMITTED_READ_REQUIRES_IDLE_STORE"):
+                    resolve(copied_host, copied_store, copied_message)
+                copied_store._connection.execute("COMMIT")
+            with pytest.raises(ComputationControlPlaneError, match="LP05_ORIGINAL_SYNTHETIC_PUBLICATION_REQUIRED"):
+                resolve(copied_host, copied_store, copied_message)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_UNIQUE_SYNTHETIC_TAPE"):
+                publish(copied_host, copied_store, copied_message)
+        finally:
+            copied_store.close()
+
+    mutated_host, mutated_store, mutated_message = open_owner(tmp_path, validity_ns=30_000_000_000)
+    try:
+        publish(mutated_host, mutated_store, mutated_message)
+        original = resolve(mutated_host, mutated_store, mutated_message)
+
+        connection = mutated_store._connection
+        stored, = connection.execute(
+            "SELECT payload_json FROM receipt_records WHERE record_id=?", (original.tape_record_id,),
+        ).fetchone()
+        altered = stored.replace("SYNTHETIC::FULL", "SYNTHETIC::FAKE", 1)
+        assert altered != stored and len(altered.encode()) == len(stored.encode())
+        with pytest.raises(sqlite3.IntegrityError, match="append-only table"):
+            connection.execute("UPDATE receipt_records SET payload_json=? WHERE record_id=?",
+                               (altered, original.tape_record_id))
+
+        # Keep native guards in force. Inject equal-length changed bytes at the
+        # authenticated reader boundary after its genuine native read completes.
+        real_read = SQLiteReferenceAdapterV1._read_lp05_execution_episode_committed_v1
+        reads = []
+
+        def altered_readback(*args):
+            tape = real_read(*args)
+            reads.append(tape)
+            return tape if len(reads) == 1 else tape.replace(b"SYNTHETIC::FULL", b"SYNTHETIC::FAKE", 1)
+
+        with monkeypatch.context() as patch_read:
+            patch_read.setattr(SQLiteReferenceAdapterV1, "_read_lp05_execution_episode_committed_v1", altered_readback)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_ORIGINAL_TAPE_CHANGED_BEFORE_RETURN"):
+                resolve(mutated_host, mutated_store, mutated_message)
+        assert len(reads) == 2 and reads[0] == reads[1]
+        assert time_ns() < original.exclusive_expiry_wall_ns
+    finally:
+        mutated_store.close()
+
+
+    short_host, short_store, short_signed = open_owner(tmp_path, validity_ns=3_000_000_000)
+    try:
+        publish(short_host, short_store, short_signed)
+        expiry = short_host.public_configuration.verification_keys[0].exclusive_expiry_wall_ns
+        began = []
+
+        def expired_during_fit(**kwargs):
+            began.append(time_ns())
+            result = real_fit(**kwargs)
+            sleep(max(0, expiry - time_ns()) / 10**9 + 0.002)
+            return result
+
+        with monkeypatch.context() as patch_fit:
+            patch_fit.setattr(execution_science, "fit_execution_fill_quantities_v1", expired_during_fit)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+                resolve(short_host, short_store, short_signed)
+        assert len(began) == 1 and began[0] < expiry <= time_ns()
+        with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+            resolve(short_host, short_store, short_signed)
+    finally:
+        short_store.close()
+
+
 def test_receipt_spine_and_svc_projection_are_one_way_no_effect_views(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch)
+    _check_lp05_fixed_lifecycle_owner(tmp_path, monkeypatch)
     inputs = _inputs()
     result = evaluate_mode_snapshot_candidate(inputs)
     receipts = materialize_mode_snapshot_control_receipts(

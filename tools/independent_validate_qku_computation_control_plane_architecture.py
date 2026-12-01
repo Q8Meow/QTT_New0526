@@ -62,6 +62,7 @@ PRODUCTION_NAMES = (
     "unit_conversion.py",
     "accounting.py",
     "economic_math.py",
+    "execution_science.py",
     "idempotency.py",
     "lifecycle.py",
     "latency_policy.py",

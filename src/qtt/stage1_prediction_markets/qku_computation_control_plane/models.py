@@ -5066,6 +5066,10 @@ class EvidenceStoreRoleV1(StrEnum):
     SVC_ACK = "SVC_ACK"
 
 
+class _ExecutionEpisodeConformanceStoreRoleV1(StrEnum):
+    EXECUTION_EPISODE_CONFORMANCE = "EXECUTION_EPISODE_CONFORMANCE"
+
+
 @dataclass(frozen=True, slots=True)
 class EvidenceAbsenceV1:
     """LP03's explicit absence value; legacy absence encodings stay unchanged.
@@ -5229,7 +5233,7 @@ class EvidenceStoreBindingV1:
     """Fixed data-only store configuration; possession does not admit access."""
 
     store_id: str
-    role: EvidenceStoreRoleV1
+    role: EvidenceStoreRoleV1 | _ExecutionEpisodeConformanceStoreRoleV1
     origin: EvidenceOriginV1
     deployment_id: str
     experiment_scope: tuple[str, ...]
@@ -5246,8 +5250,12 @@ class EvidenceStoreBindingV1:
         for name in ("store_id", "deployment_id", "allowed_writer_principal",
                      "retention_policy_ref", "capacity_budget_ref", "qualification_ref"):
             _native_ident(getattr(self, name))
-        _native_require(type(self.role) is EvidenceStoreRoleV1 and type(self.origin) is EvidenceOriginV1,
+        _native_require(type(self.role) in (EvidenceStoreRoleV1, _ExecutionEpisodeConformanceStoreRoleV1)
+                        and type(self.origin) is EvidenceOriginV1,
                         "LP03_STORE_ROLE_OR_ORIGIN")
+        if type(self.role) is _ExecutionEpisodeConformanceStoreRoleV1:
+            _native_require(self.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE,
+                            "LP05_CONFORMANCE_STORE_ORIGIN")
         _public_refs_v1(self.experiment_scope)
         _public_refs_v1(self.allowed_reader_purposes)
         _native_ident(self.expected_schema_version)
@@ -5260,7 +5268,11 @@ class EvidenceStoreBindingV1:
     def from_canonical_mapping(cls, value: object) -> "EvidenceStoreBindingV1":
         data = dict(_native_obj(value, tuple(member.name for member in dataclass_fields(cls))))
         try:
-            data["role"] = EvidenceStoreRoleV1(data["role"])
+            role = data["role"]
+            role_type = (_ExecutionEpisodeConformanceStoreRoleV1
+                         if role == _ExecutionEpisodeConformanceStoreRoleV1.EXECUTION_EPISODE_CONFORMANCE.value
+                         else EvidenceStoreRoleV1)
+            data["role"] = role_type(role)
             data["origin"] = EvidenceOriginV1(data["origin"])
         except (ValueError, TypeError) as exc:
             raise ContractValidationError(ReasonCode.INVALID_CONTRACT, "LP03_STORE_ROLE_OR_ORIGIN") from exc
@@ -5292,6 +5304,7 @@ class EvidenceKeyPurposeV1(StrEnum):
     EVIDENCE_PRODUCER = "EVIDENCE_PRODUCER"
     INDEPENDENT_REVIEW = "INDEPENDENT_REVIEW"
     RECEIVER_ACCEPTANCE = "RECEIVER_ACCEPTANCE"
+    EXECUTION_EPISODE_CONFORMANCE = "EXECUTION_EPISODE_CONFORMANCE"
 
 
 class EvidenceMessageKindV1(StrEnum):
@@ -5305,6 +5318,7 @@ class EvidenceMessageKindV1(StrEnum):
     PROBABILITY_LIFECYCLE_REVIEW = "PROBABILITY_LIFECYCLE_REVIEW"
     RECEIVER_ACK = "RECEIVER_ACK"
     REVOCATION = "REVOCATION"
+    EXECUTION_EPISODE_CONFORMANCE = "EXECUTION_EPISODE_CONFORMANCE"
 
 
 _EVIDENCE_MESSAGE_PURPOSE_V1 = MappingProxyType({
@@ -5318,7 +5332,90 @@ _EVIDENCE_MESSAGE_PURPOSE_V1 = MappingProxyType({
     EvidenceMessageKindV1.PROBABILITY_LIFECYCLE_REVIEW: EvidenceKeyPurposeV1.INDEPENDENT_REVIEW,
     EvidenceMessageKindV1.RECEIVER_ACK: EvidenceKeyPurposeV1.RECEIVER_ACCEPTANCE,
     EvidenceMessageKindV1.REVOCATION: EvidenceKeyPurposeV1.EVIDENCE_ISSUER,
+    EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE: EvidenceKeyPurposeV1.EXECUTION_EPISODE_CONFORMANCE,
 })
+
+
+_LP05_EXECUTION_EPISODE_SUBJECT_V1 = "LP05::SYNTHETIC_EXECUTION_EPISODE_TAPE::V1"
+_LP05_EXECUTION_EPISODE_AUDIENCE_V1 = "CP/input_resolver.py::_resolve_lp05_execution_episode_conformance_v1"
+_LP05_EXECUTION_EPISODE_ISSUER_V1 = "LP05::LOCAL_TEST::ISSUER"
+_LP05_EXECUTION_EPISODE_DEPLOYMENT_PREFIX_V1 = "LP05::LOCAL_TEST::"
+_LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1 = 300_000_000_000
+
+
+def _evidence_signature_domain_v1(kind: EvidenceMessageKindV1) -> bytes:
+    if kind is EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE:
+        return b"QTT-LP05-EXECUTION-EPISODE-CONFORMANCE-V1\0"
+    return b"QTT-LP03-EVIDENCE-AUTH-V1\0"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ExecutionEpisodeConformancePayloadV1:
+    """The one local execution-tape binding. It grants no operational use."""
+
+    store_id: str
+    tape_record_id: str
+    tape_sha256: str
+    tape_byte_count: int
+    episode_ids: tuple[str, ...]
+    event_count: int
+    capture_cutoff_wall_ns: int
+    support_quantum_text: str
+    support_quanta: tuple[int, ...]
+    horizons_ns: tuple[int, ...]
+    maximum_work: int
+    schema_version: str = "1.0"
+    use: str = "LOCAL_TEST"
+    profile_id: str = "KALSHI_US_DCM_DIRECT"
+    sleeve_id: str = "SLEEVE_QUEUE_AWARE_MAKER_LIQUIDITY"
+    instrument_id: str = "LP05::SYNTHETIC_KALSHI_INSTRUMENT"
+    side: str = "YES_BID"
+    order_type: str = "LIMIT"
+    time_in_force: str = "GTC"
+    post_only: bool = True
+    clock_domain: str = "UTC_NS"
+
+    def __post_init__(self) -> None:
+        from fractions import Fraction
+        from .context import _native_retail_decimal_string_v1, _native_retail_finite_decimal_text_v1
+
+        _native_ident(self.store_id)
+        _native_require(all(type(value) is str for value in (
+                            self.tape_record_id, self.schema_version, self.use, self.profile_id, self.sleeve_id,
+                            self.instrument_id, self.side, self.order_type, self.time_in_force, self.clock_domain,
+                        )) and self.tape_record_id == _LP05_EXECUTION_EPISODE_SUBJECT_V1
+                        and self.schema_version == "1.0" and self.use == "LOCAL_TEST"
+                        and self.profile_id == "KALSHI_US_DCM_DIRECT"
+                        and self.sleeve_id == "SLEEVE_QUEUE_AWARE_MAKER_LIQUIDITY"
+                        and self.instrument_id == "LP05::SYNTHETIC_KALSHI_INSTRUMENT"
+                        and (self.side, self.order_type, self.time_in_force) == ("YES_BID", "LIMIT", "GTC")
+                        and self.post_only is True and self.clock_domain == "UTC_NS",
+                        "LP05_CONFORMANCE_FIXED_CELL")
+        _native_require(type(self.tape_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", self.tape_sha256) is not None,
+                        "LP05_CONFORMANCE_TAPE_SHA256")
+        _public_refs_v1(self.episode_ids)
+        _native_require(0 < len(self.episode_ids) <= 128, "LP05_CONFORMANCE_EPISODE_ROSTER")
+        _public_counter_v1(self.capture_cutoff_wall_ns)
+        _native_require(_public_counter_v1(self.tape_byte_count) <= 65536
+                        and len(self.episode_ids) <= _public_counter_v1(self.event_count) <= 4096
+                        and _public_counter_v1(self.maximum_work) <= 1_000_000,
+                        "LP05_CONFORMANCE_RESOURCE_BOUND")
+        quantum = _native_retail_decimal_string_v1(self.support_quantum_text)
+        _native_require(quantum > 0 and _native_retail_finite_decimal_text_v1(Fraction(quantum)) == self.support_quantum_text,
+                        "LP05_CONFORMANCE_QUANTITY_QUANTUM")
+        for grid in (self.support_quanta, self.horizons_ns):
+            _native_require(type(grid) is tuple and 0 < len(grid) <= 128, "LP05_CONFORMANCE_GRID_BOUND")
+            for member in grid:
+                _public_counter_v1(member, allow_zero=True)
+            _native_require(all(left < right for left, right in zip(grid, grid[1:])), "LP05_CONFORMANCE_GRID_ORDER")
+        _native_require(len(self.support_quanta) >= 2 and self.support_quanta[0] == 0, "LP05_CONFORMANCE_QUANTITY_GRID")
+
+    @classmethod
+    def from_canonical_mapping(cls, value: object) -> "ExecutionEpisodeConformancePayloadV1":
+        data = dict(_native_obj(value, tuple(member.name for member in dataclass_fields(cls))))
+        for name in ("episode_ids", "support_quanta", "horizons_ns"):
+            data[name] = _evidence_tuple_decode_v1(data[name])
+        return cls(**data)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -5341,6 +5438,11 @@ class EvidenceVerificationKeyV1:
             _native_ident(getattr(self, name))
         _native_require(type(self.purpose) is EvidenceKeyPurposeV1
                         and type(self.origin) is EvidenceOriginV1, "LP03_KEY_PURPOSE_OR_ORIGIN")
+        if self.purpose is EvidenceKeyPurposeV1.EXECUTION_EPISODE_CONFORMANCE:
+            _native_require(self.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE
+                            and self.principal == _LP05_EXECUTION_EPISODE_ISSUER_V1
+                            and self.deployment_id.startswith(_LP05_EXECUTION_EPISODE_DEPLOYMENT_PREFIX_V1),
+                            "LP05_CONFORMANCE_KEY_SCOPE")
         _native_require(type(self.public_key_hex) is str
                         and re.fullmatch(r"[0-9a-f]{64}", self.public_key_hex) is not None,
                         "LP03_ED25519_PUBLIC_KEY")
@@ -5417,7 +5519,7 @@ class EvidenceAuthorizationMessageV1:
         _native_require(type(self.payload) in (dict, MappingProxyType) and bool(self.payload),
                         "LP03_MESSAGE_PAYLOAD")
         object.__setattr__(self, "payload", _evidence_frozen_data_v1(self.payload))
-        _native_require(len(b"QTT-LP03-EVIDENCE-AUTH-V1\0") + len(deterministic_json(self).encode("utf-8")) <= 65536,
+        _native_require(len(_evidence_signature_domain_v1(self.kind)) + len(deterministic_json(self).encode("utf-8")) <= 65536,
                         "LP03_MESSAGE_BYTE_BOUND")
         _evidence_decode_authorization_payload_v1(self)
 
@@ -6660,6 +6762,7 @@ def _evidence_decode_authorization_payload_v1(message: EvidenceAuthorizationMess
         EvidenceMessageKindV1.RECEIVER_ADMISSION: EvidenceReceiverAdmissionPayloadV1,
         EvidenceMessageKindV1.RECEIVER_ACK: EvidenceReceiverAckPayloadV1,
         EvidenceMessageKindV1.REVOCATION: EvidenceRevocationPayloadV1,
+        EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE: ExecutionEpisodeConformancePayloadV1,
     }
     cls = constructors.get(message.kind)
     _native_require(cls is not None, "LP03_AUTH_PAYLOAD_UNAVAILABLE")
@@ -6706,6 +6809,18 @@ def _evidence_decode_authorization_payload_v1(message: EvidenceAuthorizationMess
         _native_require(
             message.subject == payload.claim_ref and message.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE,
             "LP04_LIFECYCLE_MESSAGE_BINDING",
+        )
+    elif type(payload) is ExecutionEpisodeConformancePayloadV1:
+        _native_require(
+            message.subject == _LP05_EXECUTION_EPISODE_SUBJECT_V1
+            and message.audience == _LP05_EXECUTION_EPISODE_AUDIENCE_V1
+            and message.issuer == _LP05_EXECUTION_EPISODE_ISSUER_V1
+            and message.deployment_id.startswith(_LP05_EXECUTION_EPISODE_DEPLOYMENT_PREFIX_V1)
+            and message.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE
+            and message.generation == 1
+            and payload.capture_cutoff_wall_ns <= message.valid_from_wall_ns
+            and message.exclusive_expiry_wall_ns - message.valid_from_wall_ns <= _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1,
+            "LP05_CONFORMANCE_MESSAGE_BINDING",
         )
     else:
         _native_require(message.subject == payload.record_body["record_id"]
@@ -6761,6 +6876,11 @@ class EvidenceHostPublicConfigurationV1:
         _native_require(len(selected) == 1 and selected[0].principal == self.service_principal
                         and selected[0].purpose is not EvidenceKeyPurposeV1.OWNER_APPROVAL,
                         "LP03_HOST_SIGNING_CUSTODY")
+        if selected[0].purpose is EvidenceKeyPurposeV1.EXECUTION_EPISODE_CONFORMANCE:
+            self._require_execution_episode_conformance_v1()
+            return
+        _native_require(all(item.purpose is not EvidenceKeyPurposeV1.EXECUTION_EPISODE_CONFORMANCE
+                            for item in self.verification_keys), "LP05_CONFORMANCE_KEY_ISOLATION")
         allowed = {
             "AGENT_ORCH1": (EvidenceKeyPurposeV1.EVIDENCE_ISSUER, EvidenceKeyPurposeV1.RECEIVER_ACCEPTANCE),
             "SVC1": (EvidenceKeyPurposeV1.EVIDENCE_PRODUCER, EvidenceKeyPurposeV1.RECEIVER_ACCEPTANCE),
@@ -6791,6 +6911,25 @@ class EvidenceHostPublicConfigurationV1:
                             "LP03_CONFORMANCE_NOT_NATIVE_QUALIFICATION")
         else:
             _native_ident(self.native_qualification_ref_or_absence)
+
+    def _require_execution_episode_conformance_v1(self) -> None:
+        _native_require(self.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE
+                        and self.service_owner == "QKU_COMPUTATION_CONTROL_PLANE"
+                        and self.service_principal == _LP05_EXECUTION_EPISODE_ISSUER_V1
+                        and self.deployment_id.startswith(_LP05_EXECUTION_EPISODE_DEPLOYMENT_PREFIX_V1)
+                        and self.generation == 1 and len(self.verification_keys) == 1
+                        and type(self.environment_identity) is EvidenceEnvironmentIdentityV1
+                        and self.native_qualification_ref_or_absence == EvidenceAbsenceV1("SOFTWARE_CONFORMANCE_ONLY"),
+                        "LP05_CONFORMANCE_HOST_SCOPE")
+        _native_require(type(self.store_bindings) is tuple and len(self.store_bindings) == 1
+                        and type(self.store_bindings[0]) is EvidenceStoreBindingV1, "LP05_CONFORMANCE_STORE_ROSTER")
+        store, = self.store_bindings
+        _native_require(store.role is _ExecutionEpisodeConformanceStoreRoleV1.EXECUTION_EPISODE_CONFORMANCE
+                        and store.origin is self.origin and store.deployment_id == self.deployment_id
+                        and store.allowed_writer_principal == self.service_principal
+                        and store.experiment_scope == (_LP05_EXECUTION_EPISODE_SUBJECT_V1,)
+                        and store.allowed_reader_purposes == (_LP05_EXECUTION_EPISODE_AUDIENCE_V1,),
+                        "LP05_CONFORMANCE_STORE_SCOPE")
 
     @classmethod
     def from_canonical_mapping(cls, value: object) -> "EvidenceHostPublicConfigurationV1":

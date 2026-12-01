@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools.independent_validate_qku_computation_control_plane_execution import (
     _lp03_sqlite_topology_nodes_v1,
+    _lp05_synthetic_sqlite_readback_nodes_v1,
     _qualified_callable_name,
 )
 
@@ -1419,6 +1420,7 @@ def _runtime_topology_failures(
 ) -> tuple[str, ...]:
     policy = RUNTIME_TOPOLOGY_EXCEPTIONS.get(file_name)
     native_sqlite_imports, native_sqlite_calls = _lp03_sqlite_topology_nodes_v1(file_name, tree)
+    lp05_sqlite_imports, lp05_sqlite_calls = _lp05_synthetic_sqlite_readback_nodes_v1(file_name, tree)
     failures: list[str] = []
     permitted_import_count = 0
     permitted_call_count = 0
@@ -1518,7 +1520,7 @@ def _runtime_topology_failures(
                     failures.append(f"runtime import {alias.name}")
                 if root not in FORBIDDEN_IMPORT_ROOTS:
                     continue
-                if node in public_thread_imports or node in native_sqlite_imports:
+                if node in public_thread_imports or node in native_sqlite_imports or node in lp05_sqlite_imports:
                     continue
                 is_exact_exception = (
                     policy is not None
@@ -1551,6 +1553,8 @@ def _runtime_topology_failures(
                     failures.append(f"runtime import {node.module}")
         elif isinstance(node, ast.Call):
             qualified_name = _qualified_callable_name(node.func)
+            if node in lp05_sqlite_calls:
+                continue
             is_exact_exception = policy is not None and (
                 qualified_name == policy.allowed_qualified_call or node in native_sqlite_calls)
             if is_exact_exception:

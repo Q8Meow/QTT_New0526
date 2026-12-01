@@ -32,6 +32,7 @@ EXPECTED_PRODUCTION_FILES = {
     "stack_resolver.py",
     "unit_conversion.py",
     "economic_math.py",
+    "execution_science.py",
     "receipts.py",
     "persistence.py",
     "migrations.py",

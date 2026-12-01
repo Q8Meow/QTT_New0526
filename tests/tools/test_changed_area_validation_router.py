@@ -252,6 +252,7 @@ def test_qku_shared_integration_paths_use_the_exact_allowlists() -> None:
                 *inventory.S1_PIT_DATA_PHASE_A_01_ALLOWED_EXACT_PATHS,
                 *inventory.S1_PLUGIN_PACKAGE_CURRENTIZATION_ALLOWED_EXACT_PATHS,
                 inventory.S1_LP04_PROBABILITY_MODEL_PATH,
+                inventory.S1_LP05_EXECUTION_SCIENCE_PATH,
             )
         )
     for path in inventory.QKU_ALLOWED_EXACT_PATHS:
@@ -266,6 +267,14 @@ def test_qku_shared_integration_paths_use_the_exact_allowlists() -> None:
         "pytest_shard_8_qku_computation_control_plane_pytest",
     } <= set(result.classified_files[launch_path])
     assert launch_path not in result.unknown_files
+    execution_science_path = inventory.S1_LP05_EXECUTION_SCIENCE_PATH
+    assert {
+        "independent_validate_qku_computation_control_plane_execution",
+        "pytest_shard_8_qku_computation_control_plane_pytest",
+    } <= set(result.classified_files[execution_science_path])
+    assert execution_science_path not in result.unknown_files
+    for nearby_path in (execution_science_path + ".copy", "src/qtt/pretrade/execution_science.py"):
+        assert nearby_path not in router.QKU_ALLOWED_EXACT_PATHS
     conditional_package_path = (
         "docs/master_plan/generated/"
         "PR152_GrandGlobalDebugLogicalConsistencyAuditEntireQTTRepo.report.json"

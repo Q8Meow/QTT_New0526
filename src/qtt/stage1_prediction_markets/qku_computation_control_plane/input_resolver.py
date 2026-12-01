@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -11,7 +11,7 @@ from fractions import Fraction
 import math
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from .bindings import (
     CURRENT_FORMULA_INPUT_AUTHORITY_BY_MATH_ID,
@@ -57,6 +57,7 @@ from .stage1_launch_graph import Stage1VenueProfileIdV1
 from .models import (
     ComputationExecutionContextV1,
     ComputationScopeV1,
+    EvidenceOriginV1,
     ImplementationVersionPinV1,
     NO_EFFECTS_V1,
     OwnerActionConfirmationReceiptV1,
@@ -65,6 +66,12 @@ from .models import (
     ST12FEvidenceStateV1,
 )
 from .specification import FROZEN_FORMULA_REQUIREMENTS
+
+if TYPE_CHECKING:
+    from .execution_science import (
+        ExecutionFillFitV1, ExecutionScienceConformanceAssessmentV1, ExecutionScienceConformanceContextV1,
+        ExecutionScienceLocalOutcomeV1,
+    )
 
 
 def _freeze(value: object, *, _packet_facts=None) -> object:
@@ -9920,3 +9927,1293 @@ class PrivateObservationPublisherV1:
                     slot['result'] = _f14_freeze_v1(_f14_plain_v1(observation))
                     slot['state'] = 'RESOLVED'
                 return _f14_freeze_v1(_f14_plain_v1(slot['result']))
+
+
+_LP05_SYNTHETIC_EPISODE_IDS_V1 = (
+    "LP05::SYNTHETIC::PARTIAL", "LP05::SYNTHETIC::CENSOR", "LP05::SYNTHETIC::FULL",
+)
+_LP05_SYNTHETIC_EPISODE_EVENT_COUNT_V1 = 7
+_LP05_SYNTHETIC_HORIZONS_NS_V1 = tuple(seconds * 10**9 for seconds in (1, 2, 5, 10, 30, 60, 120, 300))
+
+
+def _encode_lp05_execution_episode_tape_v1(*, capture_cutoff_wall_ns, episodes, source_rights_ref, parameter_ref):
+    from .models import _LP05_EXECUTION_EPISODE_SUBJECT_V1
+    from .serialization import deterministic_json
+
+    return deterministic_json(dict(
+        schema_version="1.0", record_id=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        origin="SOFTWARE_CONFORMANCE", use="LOCAL_TEST", clock_domain="UTC_NS",
+        source_rights_ref=source_rights_ref, parameter_ref=parameter_ref,
+        capture_cutoff_wall_ns=capture_cutoff_wall_ns, episodes=episodes,
+    )).encode("utf-8")
+
+
+def _build_lp05_synthetic_execution_episode_tape_v1(capture_cutoff_wall_ns: int) -> bytes:
+    """Construct the only approved original tape, with no caller-supplied order histories."""
+    from .context import _public_counter_v1
+
+    _public_counter_v1(capture_cutoff_wall_ns)
+    second = 10**9
+    _native_require(capture_cutoff_wall_ns >= 4 * second, "LP05_SYNTHETIC_CAPTURE_CUTOFF")
+    anchor = capture_cutoff_wall_ns - 3 * second
+    event_layouts = (
+        (("ACK", 0, 0, 10, 0), ("FILL", second, 5, 5, 0), ("TERMINAL_CANCEL", 2 * second, 5, 0, 5)),
+        (("ACK", 0, 0, 10, 0), ("COVERAGE_END", second, 0, 10, 0)),
+        (("ACK", 0, 0, 10, 0), ("TERMINAL_FILL", 2 * second, 10, 0, 0)),
+    )
+    episodes = []
+    for episode_id, layout in zip(_LP05_SYNTHETIC_EPISODE_IDS_V1, event_layouts, strict=True):
+        events = []
+        for sequence, (kind, offset, filled, live, unfilled) in enumerate(layout, 1):
+            observed = anchor + offset
+            events.append(dict(
+                event_id=f"{episode_id}::{sequence}", sequence=sequence, kind=kind,
+                observed_wall_ns=observed, available_wall_ns=observed + 1,
+                cumulative_filled_quanta=filled, live_quanta=live, terminal_unfilled_quanta=unfilled,
+            ))
+        episodes.append(dict(
+            episode_id=episode_id, cluster_id=episode_id + "::COMPONENT",
+            observed_from_wall_ns=anchor, observed_through_wall_ns=events[-1]["observed_wall_ns"], events=events,
+        ))
+    return _encode_lp05_execution_episode_tape_v1(
+        source_rights_ref="LP05::LOCAL_TEST::FIXED_SYNTHETIC_TEMPLATE",
+        parameter_ref="LP05::LOCAL_TEST::FROZEN_EXECUTION_CELL",
+        capture_cutoff_wall_ns=capture_cutoff_wall_ns, episodes=episodes,
+    )
+
+
+def _require_lp05_original_execution_episode_tape_v1(tape_bytes, payload, error_code):
+    from hashlib import sha256
+
+    _native_require(type(tape_bytes) is bytes and len(tape_bytes) == payload.tape_byte_count
+                    and sha256(tape_bytes).hexdigest() == payload.tape_sha256
+                    and tape_bytes == _build_lp05_synthetic_execution_episode_tape_v1(payload.capture_cutoff_wall_ns),
+                    error_code)
+
+
+def _lp05_execution_episode_payload_v1(*, store_id: str, capture_cutoff_wall_ns: int, lifecycle: bool = False):
+    from hashlib import sha256
+    from .models import ExecutionEpisodeConformancePayloadV1, _LP05_EXECUTION_EPISODE_SUBJECT_V1
+
+    _native_require(type(lifecycle) is bool, "LP05_FIXED_FIXTURE_SELECTION_REQUIRED")
+    if lifecycle:
+        tape = _build_lp05_synthetic_execution_lifecycle_tape_v1(capture_cutoff_wall_ns)
+        event_count = _LP05_LIFECYCLE_TAPE_EVENT_COUNT_V1
+    else:
+        tape = _build_lp05_synthetic_execution_episode_tape_v1(capture_cutoff_wall_ns)
+        event_count = _LP05_SYNTHETIC_EPISODE_EVENT_COUNT_V1
+    return ExecutionEpisodeConformancePayloadV1(
+        store_id=store_id, tape_record_id=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        tape_sha256=sha256(tape).hexdigest(), tape_byte_count=len(tape),
+        episode_ids=_LP05_SYNTHETIC_EPISODE_IDS_V1, event_count=event_count,
+        capture_cutoff_wall_ns=capture_cutoff_wall_ns, support_quantum_text="1",
+        support_quanta=(0, 5, 10), horizons_ns=_LP05_SYNTHETIC_HORIZONS_NS_V1, maximum_work=10_000,
+    )
+
+
+def _lp05_expected_execution_fixture_payload_v1(payload):
+    return _lp05_execution_episode_payload_v1(
+        store_id=payload.store_id, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns,
+        lifecycle=_is_lp05_lifecycle_payload_v1(payload),
+    )
+
+
+def _lp05_execution_fixture_tape_v1(payload) -> bytes:
+    if _is_lp05_lifecycle_payload_v1(payload):
+        return _build_lp05_synthetic_execution_lifecycle_tape_v1(payload.capture_cutoff_wall_ns)
+    return _build_lp05_synthetic_execution_episode_tape_v1(payload.capture_cutoff_wall_ns)
+
+
+def _verify_lp05_execution_episode_message_v1(host_binding, signed_message):
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .models import (
+        EvidenceMessageKindV1, _LP05_EXECUTION_EPISODE_AUDIENCE_V1,
+        _LP05_EXECUTION_EPISODE_ISSUER_V1, _LP05_EXECUTION_EPISODE_SUBJECT_V1,
+    )
+
+    _native_require(type(host_binding) is EvidenceHostBindingV1, "LP05_ORIGINAL_HOST_REQUIRED")
+    message, payload = EvidenceHostBindingV1._verify_message_v1(
+        host_binding, signed_message, expected_kind=EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE,
+        expected_issuer=_LP05_EXECUTION_EPISODE_ISSUER_V1, expected_subject=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        expected_audience=_LP05_EXECUTION_EPISODE_AUDIENCE_V1, expected_generation=1,
+    )
+    expected = _lp05_expected_execution_fixture_payload_v1(payload)
+    _native_require(payload == expected and payload.capture_cutoff_wall_ns <= message.valid_from_wall_ns,
+                    "LP05_SIGNED_FIXED_SYNTHETIC_TAPE_REQUIRED")
+    return message, payload
+
+
+def _publish_lp05_execution_episode_conformance_v1(*, host_binding, store, signed_message) -> None:
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .sqlite_reference import SQLiteReferenceAdapterV1
+
+    _native_require(type(host_binding) is EvidenceHostBindingV1 and type(store) is SQLiteReferenceAdapterV1,
+                    "LP05_ORIGINAL_HOST_STORE_REQUIRED")
+    with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        SQLiteReferenceAdapterV1._write_lp05_execution_episode_tape_v1(store, host_binding, signed_message)
+
+
+
+
+_LP05_LIFECYCLE_ORDER_REFS_V1 = tuple("LP05::LOCAL_TEST::ORDER:" + leg for leg in ("P", "A", "B"))
+_LP05_LIFECYCLE_RIGHTS_V1 = "LP05::LOCAL_TEST::FIXED_SYNTHETIC_LIFECYCLE"
+_LP05_LIFECYCLE_POLICY_V1 = "LP05::LOCAL_TEST::FROZEN_LIFECYCLE_AND_DIAGNOSTICS::1"
+_LP05_LIFECYCLE_EVENT_LAYOUT_V1 = (
+    ("P", "DECISION", (1, 41, 0)), ("P", "ARRIVAL", ()), ("P", "RESERVE", (45,)),
+    ("P", "ACK", ()), ("P", "WITHDRAW_REQUEST", ("FIXTURE_VOLATILITY_WITHDRAWAL",)),
+    ("P", "CANCEL_ACK", ()), ("P", "RECONCILE", (45, "NO_PENDING_AMENDMENT")),
+    ("A", "DECISION", (10, 41, 0)), ("A", "ARRIVAL", ()), ("A", "RESERVE", (430,)),
+    ("A", "ACK", ()), ("A", "FILL", (4, 41, 2)), ("A", "REPLACE_REQUEST", (8, 42)),
+    ("A", "CANCEL_REQUEST", ()), ("A", "CANCEL_ACK", ()), ("A", "LATE_FILL", (1, 41, 1)),
+    ("A", "RECONCILE", (222, "SUPERSEDED_BY_CANCEL")),
+    ("A", "SETTLEMENT_DUE", (500,)), ("A", "SETTLEMENT_DELAY", ()), ("A", "SETTLEMENT", (500,)),
+    ("B", "DECISION", (4, 41, 0)), ("B", "ARRIVAL", ()), ("B", "RESERVE", (170,)),
+    ("B", "ACK", ()), ("B", "FILL", (2, 41, 1)), ("B", "REPLACE_REQUEST", (3, 41)),
+    ("B", "REPLACE_ACK", ()), ("B", "CANCEL_REQUEST", ()), ("B", "CANCEL_ACK", ()),
+    ("B", "RECONCILE", (87, "NO_PENDING_AMENDMENT")), ("B", "VOID", (82,)),
+)
+_LP05_LIFECYCLE_TAPE_EVENT_COUNT_V1 = _LP05_SYNTHETIC_EPISODE_EVENT_COUNT_V1 + len(_LP05_LIFECYCLE_EVENT_LAYOUT_V1)
+
+
+def _is_lp05_lifecycle_payload_v1(payload) -> bool:
+    return (payload.episode_ids == _LP05_SYNTHETIC_EPISODE_IDS_V1
+            and payload.event_count == _LP05_LIFECYCLE_TAPE_EVENT_COUNT_V1)
+
+
+
+def _lp05_lifecycle_policy_operands_v1(primary, prior):
+    decision = primary["DECISION"]
+    now = decision["effective_wall_ns"]
+    arrival = primary["ARRIVAL"]
+    expiry = arrival["book"]["valid_until_wall_ns"]
+    quote_ref = decision["book"]["snapshot_ref"]
+    priority_ref = arrival["book"]["snapshot_ref"]
+    local_ref = decision["event_id"] + "::LOCAL_POLICY"
+    role_condition_ref = local_ref + "::BUY_MAKER_5Q_50MS"
+    action_policy = dict(
+        policy_ref=local_ref, available_ns=now - 150_000_000, expires_ns=expiry,
+        candidates=(
+            ("POST_ONLY_MAKE", 5, 0, 41, None, 0), ("MAKE_WITH_SKEW", 5, 0, 40, None, 0),
+            ("TAKE", 0, 10, None, 44, 0), ("SPLIT", 5, 5, 41, 44, 0), ("WAIT", 0, 0, None, None, 0),
+            ("CANCEL_REPLACE", 0, 0, None, None, 0), ("WITHDRAW", 0, 0, None, None, 0),
+            ("NO_TRADE", 0, 0, None, None, 0), ("MAKE", 5, 0, 41, None, 0),
+        ),
+        role_fees_minor=(2, 1, 3, 0), fee_ref=local_ref + "::ROLE_FEES",
+        inventory_max_quanta=10, maintenance_minor=1, maintenance_ref=local_ref + "::MAINTENANCE",
+        venue_state="OPEN", own_resting_quanta=0, market_resting_quanta=6,
+        rate_ref=local_ref + "::RATE", rate_window_ref=local_ref + "::RATE_WINDOW",
+        rate_capacity_units=12, rate_remaining_operations=8, rate_unit_cost=1,
+        rate_available_ns=now - 150_000_000, rate_expiry_ns=expiry,
+        competitive_condition_ref=role_condition_ref,
+        competitive_observations=tuple(
+            (f"{local_ref}::PRESSURE:{index}", origin, now - offset, now - offset + 1_000, ticks, role_condition_ref)
+            for index, (origin, offset, ticks) in enumerate((
+                ("MARKET", 700_000_000, 3), ("OWN_ORDER", 500_000_000, 4), ("MARKET", 300_000_000, 1),
+            ), 1)
+        ),
+    )
+    withdrawal = prior["WITHDRAW_REQUEST"]
+    reconciliation = prior["RECONCILE"]
+    shock = dict(
+        withdrawal_ref=withdrawal["event_id"], reconciliation_ref=reconciliation["event_id"],
+        withdrawn_order_ref=withdrawal["order_ref"], cooldown_ns=500_000_000,
+        risk_ref=local_ref + "::RISK_CHECK", risk_remaining_quanta=10,
+        risk_available_ns=now - 100_000_000, risk_expiry_ns=expiry, decision_quote_ref=quote_ref,
+        priority_snapshot_ref=priority_ref,
+        axes=tuple(
+            (hazard, unit, f"{local_ref}::HAZARD_POLICY:{hazard}", (("0", "1"), ("3", "0.5"), ("5", "0")),
+             f"{local_ref}::HAZARD_OBSERVATION:{hazard}", "1", now - 200_000_000, now - 150_000_000, expiry)
+            for hazard, unit in (
+                ("VOLATILITY", "TICKS_VOLATILITY"), ("SPREAD", "TICKS"), ("DEPTH_CONTRACTION", "QUANTA"),
+                ("FILL_CONTRACTION", "QUANTA"), ("LATENCY", "MILLISECONDS"), ("ADVERSE_SELECTION", "TICKS"),
+                ("DRAWDOWN", "USD_CENTS"), ("OPERATIONAL", "EVENT_COUNT"),
+            )
+        ),
+    )
+    cells = []
+    horizon = 2 * 10**9
+    for quantity, participation, costs in (
+        (5, "0.05", ("-0.01", "0.06")), (5, "0.10", ("0.02", "0.04")),
+        (10, "0.05", ("0.01", "0.03")), (10, "0.10", ("0.02", "0.05")),
+    ):
+        cell_ref = f"{local_ref}::COST:{quantity}:{participation}"
+        observations = tuple(
+            (f"{cell_ref}:{index}", f"{cell_ref}::CLUSTER:{index}", cost, weight,
+             now - 3 * 10**9 - index * 10**6, now - 400_000_000 + index * 10**6)
+            for index, (cost, weight) in enumerate(zip(costs, ("2", "1"), strict=True), 1)
+        )
+        cells.append((quantity, participation, observations))
+    impact = dict(
+        provenance="SOFTWARE_CONFORMANCE_WEIGHTED_COSTS", decision_quote_ref=quote_ref,
+        horizon_ns=horizon, liquidity_role="MAKER", quantity_grid=(5, 10), participations=("0.05", "0.10"),
+        taus=("0.50", "0.90", "0.95", "0.99"), cells=cells, quantity_quanta=5, requested_participation="0.10",
+    )
+    return dict(action_policy=action_policy, shock=shock, impact=impact)
+
+
+def _build_lp05_synthetic_execution_lifecycle_tape_v1(capture_cutoff_wall_ns: int) -> bytes:
+    from .context import _public_counter_v1
+    from .serialization import _evidence_canonical_object_v1, deterministic_json
+
+    second = 10**9
+    _public_counter_v1(capture_cutoff_wall_ns)
+    _native_require(capture_cutoff_wall_ns >= 361 * second, "LP05_LIFECYCLE_CAPTURE_CUTOFF")
+    start = capture_cutoff_wall_ns // 1000 * 1000 - 360 * second
+    old = _evidence_canonical_object_v1(_build_lp05_synthetic_execution_episode_tape_v1(capture_cutoff_wall_ns))
+    rows = []
+    cancel_ack = {}
+    fill_ids = {order: [] for order in _LP05_LIFECYCLE_ORDER_REFS_V1}
+    for sequence, (leg, kind, facts) in enumerate(_LP05_LIFECYCLE_EVENT_LAYOUT_V1, 1):
+        order_ref = "LP05::LOCAL_TEST::ORDER:" + leg
+        effective = start + sequence * second
+        available = effective + 1_000
+        if kind == "LATE_FILL":
+            effective -= 1_500_000_000
+        event_id = f"{order_ref}::{sequence}:{kind}"
+        book = None
+        if kind in ("DECISION", "ARRIVAL"):
+            arrives = kind == "ARRIVAL"
+            book = dict(
+                snapshot_ref=event_id + "::BOOK", effective_wall_ns=effective - 100_000_000,
+                available_wall_ns=effective - 50_000_000, valid_until_wall_ns=effective + 50_000_000,
+                bid_levels=((41, 6), (40, 8)), ask_levels=((44 if arrives else 43, 10), (45, 8)),
+                own_limit_ticks=41, observed_queue_lower_quanta=3, observed_queue_upper_quanta=6,
+                known_depletion_quanta=1 if arrives else 0,
+                unattributed_depletion_quanta=1 if arrives else 0,
+            )
+        if kind == "CANCEL_ACK":
+            cancel_ack[order_ref] = event_id
+        if kind in ("FILL", "LATE_FILL"):
+            fill_ids[order_ref].append(event_id + "::FILL")
+        reconciliation = None
+        if kind == "RECONCILE":
+            reconciliation = (cancel_ack[order_ref], tuple(fill_ids[order_ref]))
+        rows.append(dict(
+            event_id=event_id, sequence=sequence, kind=kind, order_ref=order_ref,
+            effective_wall_ns=effective, available_wall_ns=available, facts=facts,
+            book=book, reconciliation=reconciliation,
+        ))
+    primary_ref = "LP05::LOCAL_TEST::ORDER:A"
+    primary = {row["kind"]: row for row in rows if row["order_ref"] == primary_ref}
+    first_fill = primary["FILL"]
+    marks = []
+    for seconds, ticks in ((1, 42), (5, 43), (30, 39), (60, 44), (300, 50)):
+        horizon = seconds * second
+        effective = first_fill["effective_wall_ns"] + horizon
+        marks.append((horizon, f"{first_fill['event_id']}::MARK:{seconds}", effective, effective + 1_000, ticks, 4))
+    operands = dict(
+        provenance="SOFTWARE_CONFORMANCE_BOUNDS", source_case_order_ref=first_fill["order_ref"],
+        benchmark_fill_ref=first_fill["event_id"] + "::FILL", markouts=marks,
+        capacity=(
+            dict(quantity_quanta=0, fill_lower_text="0", adverse_cost_upper_minor=0, flow_lower_quanta=0),
+            dict(quantity_quanta=5, fill_lower_text="4", adverse_cost_upper_minor=30, flow_lower_quanta=5),
+            dict(quantity_quanta=10, fill_lower_text="6", adverse_cost_upper_minor=70, flow_lower_quanta=10),
+        ),
+        hard_max_quanta=10, minimum_fill_lower_text="3", maximum_cost_minor=100,
+        maximum_flow_quanta=10, bounds_ref="LP05::LOCAL_TEST::CAPACITY_BOUNDS::1",
+        bounds_available_wall_ns=start + 1_000,
+        bounds_valid_until_wall_ns=primary["ARRIVAL"]["book"]["valid_until_wall_ns"],
+        decision_benchmark_basis="EXECUTABLE_OPPOSING_TOUCH", currency="USD", price_tick_text="0.01",
+        venue_version_ref="LP05::LOCAL_TEST::FIXTURE_DCM_LIMIT_GTC::1",
+        feature_version_ref="LP05::LOCAL_TEST::QUOTE_QUEUE_FEATURES::1",
+        model_version_ref="LP05::LOCAL_TEST::DISCRETE_FILL_CONFORMANCE::1",
+    )
+    prior = {row["kind"]: row for row in rows if row["order_ref"] == "LP05::LOCAL_TEST::ORDER:P"}
+    operands.update(_lp05_lifecycle_policy_operands_v1(primary, prior))
+    return deterministic_json(dict(
+        schema_version="1.2", record_id=old["record_id"], origin="SOFTWARE_CONFORMANCE",
+        use="LOCAL_TEST", clock_domain="UTC_NS", capture_cutoff_wall_ns=capture_cutoff_wall_ns,
+        source_rights_ref=_LP05_LIFECYCLE_RIGHTS_V1, parameter_ref=_LP05_LIFECYCLE_POLICY_V1,
+        funding=(1000, 1000), legacy_episodes=old["episodes"], lifecycle_order_refs=_LP05_LIFECYCLE_ORDER_REFS_V1,
+        events=rows, operands=operands,
+    )).encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05LifecycleBookV1:
+    snapshot_ref: str
+    effective_wall_ns: int
+    available_wall_ns: int
+    valid_until_wall_ns: int
+    bid_levels: tuple[tuple[int, int], ...]
+    ask_levels: tuple[tuple[int, int], ...]
+    own_limit_ticks: int
+    observed_queue_lower_quanta: int
+    observed_queue_upper_quanta: int
+    known_depletion_quanta: int
+    unattributed_depletion_quanta: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05LifecycleDecisionV1:
+    requested_quanta: int
+    limit_price_ticks: int
+    current_live_quanta: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05LifecycleFillV1:
+    fill_ref: str
+    quantity_quanta: int
+    price_ticks: int
+    fee_minor: int
+    fee_charge_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05LifecycleOrderV1:
+    order_ref: str
+    revision: int
+    requested_quanta: int
+    limit_price_ticks: int
+    cumulative_filled_quanta: int
+    live_quanta: int
+    terminal_unfilled_quanta: int
+    custody_state: str
+    pending_cancel_ref: str | None = None
+    pending_replace_ref: str | None = None
+    priority_disposition: str = "FIXTURE_INITIAL_PRIORITY"
+    fill_refs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05LifecycleCashV1:
+    available_minor: int
+    reserved_minor: int
+    pending_minor: int
+    owner_protected_minor: int
+    quarantined_minor: int
+    accepted_basis_minor: int
+    position_cost_minor: int
+    fee_paid_minor: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05LifecycleFrameV1:
+    event_id: str
+    sequence: int
+    kind: str
+    order_ref: str
+    effective_wall_ns: int
+    available_wall_ns: int
+    book_or_none: _LP05LifecycleBookV1 | None
+    fill_or_none: _LP05LifecycleFillV1 | None
+    order_or_none: _LP05LifecycleOrderV1 | None
+    cash: _LP05LifecycleCashV1
+    postings: tuple
+    custody_or_none: object | None
+    decision_or_none: _LP05LifecycleDecisionV1 | None
+
+    @property
+    def posting_refs(self) -> tuple[str, ...]:
+        return tuple(posting.posting_id for posting in self.postings)
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05LifecycleCapacityPointV1:
+    quantity_quanta: int
+    fill_lower_text: str
+    adverse_cost_upper_minor: int
+    flow_lower_quanta: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05LifecycleOperandsV1:
+    provenance: str
+    source_case_order_ref: str
+    benchmark_fill_ref: str
+    markouts: tuple[tuple[int, str, int, int, int, int], ...]
+    capacity: tuple[_LP05LifecycleCapacityPointV1, ...]
+    hard_max_quanta: int
+    minimum_fill_lower_text: str
+    maximum_cost_minor: int
+    maximum_flow_quanta: int
+    bounds_ref: str
+    bounds_available_wall_ns: int
+    bounds_valid_until_wall_ns: int
+    decision_benchmark_basis: str
+    currency: str
+    price_tick_text: str
+    venue_version_ref: str
+    feature_version_ref: str
+    model_version_ref: str
+    action_policy: Mapping[str, object]
+    shock: Mapping[str, object]
+    impact: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05ExecutionLifecycleV1:
+    context: ExecutionScienceConformanceContextV1
+    fit: ExecutionFillFitV1
+    frames: tuple[_LP05LifecycleFrameV1, ...]
+    operands: _LP05LifecycleOperandsV1
+
+    @property
+    def currency(self) -> str:
+        return self.operands.currency
+
+    @property
+    def price_tick_text(self) -> str:
+        return self.operands.price_tick_text
+
+    def __post_init__(self):
+        from .execution_science import ExecutionScienceConformanceContextV1
+        from .serialization import _evidence_canonical_object_v1
+
+        _native_require(type(self.context) is ExecutionScienceConformanceContextV1
+                        and type(self.frames) is tuple
+                        and len(self.frames) == len(_LP05_LIFECYCLE_EVENT_LAYOUT_V1)
+                        and all(type(frame) is _LP05LifecycleFrameV1 for frame in self.frames)
+                        and type(self.operands) is _LP05LifecycleOperandsV1,
+                        "LP05_LIFECYCLE_RESULT_TYPE")
+        payload = self.context.payload
+        expected_payload = _lp05_expected_execution_fixture_payload_v1(payload)
+        _native_require(_is_lp05_lifecycle_payload_v1(payload) and payload == expected_payload
+                        and self.context.source_rights_ref == _LP05_LIFECYCLE_RIGHTS_V1
+                        and self.context.parameter_ref == _LP05_LIFECYCLE_POLICY_V1,
+                        "LP05_LIFECYCLE_RESULT_SOURCE")
+        tape = _evidence_canonical_object_v1(_lp05_execution_fixture_tape_v1(payload))
+        frames, operands = _project_lp05_lifecycle_v1(tape)
+        _native_require(self.frames == frames and self.operands == operands
+                        and self.fit == _fit_lp05_lifecycle_episodes_v1(tape, payload),
+                        "LP05_LIFECYCLE_EXACT_ORIGINAL_PROJECTION")
+
+
+
+def _lp05_lifecycle_utc_v1(wall_ns: int) -> datetime:
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=wall_ns // 1000)
+
+
+def _admit_lp05_lifecycle_clock_v1(ref, effective, available, as_of, field_class) -> None:
+    from .context import ComputationContextKeyV1
+
+    _native_require(all(type(value) is int and value % 1000 == 0 for value in (effective, available, as_of))
+                    and 0 <= effective <= available <= as_of, "LP05_LIFECYCLE_POINT_IN_TIME")
+    seen, ready, cut = map(_lp05_lifecycle_utc_v1, (effective, available, as_of))
+    context = ComputationContextKeyV1(ref, cut, seen, _LP05_LIFECYCLE_RIGHTS_V1, "1.1", timedelta(seconds=3))
+    PointInTimePolicyV1.validate(
+        receipt_id=ref, field_class=field_class, clocks=PointInTimeClocksV1(seen, seen, ready, ready, ready, cut),
+        context=context,
+    )
+    context.assert_fresh()
+
+
+def _lp05_lifecycle_money_v1(minor: int) -> str:
+    return f"{minor // 100}.{minor % 100:02d}"
+
+
+class _LP05LifecycleJournalV1:
+    """Private projection of the fixed fixture journal, in whole USD cents."""
+
+    def __init__(self, funding):
+        from .accounting import JournalAccountV1, NormalBalanceV1
+
+        available, clearing = funding
+        self.balances = dict(available=available, reserved=0, pending=0, protected=0, quarantined=0,
+                             position=0, fees=0, clearing=clearing)
+        self.accepted = available
+        self.accounts = {
+            account: JournalAccountV1(account, account.upper(), NormalBalanceV1.DEBIT, "CURRENCY", "USD",
+                                      "LP05_LOCAL_TEST_CASH", "ACTIVE")
+            for account in self.balances
+        }
+
+    def apply_v1(self, row, transfers, accepted_delta):
+        from .accounting import AccountingAndTCAServiceV1, EntrySideV1, JournalPostingV1, JournalTransactionV1
+
+        if not transfers:
+            _native_require(accepted_delta == 0, "LP05_LIFECYCLE_CASH_WITHOUT_POSTING")
+            return ()
+        event_id = row["event_id"]
+        transaction_id = event_id + "::JOURNAL"
+        effective = _lp05_lifecycle_utc_v1(row["effective_wall_ns"])
+        available = _lp05_lifecycle_utc_v1(row["available_wall_ns"])
+        postings = []
+        updated = self.balances.copy()
+        for index, (source, destination, amount, economic_ref) in enumerate(transfers, 1):
+            _native_require(type(amount) is int and amount > 0 and source != destination,
+                            "LP05_LIFECYCLE_INVALID_CASH_TRANSFER")
+            for account, side in ((source, EntrySideV1.CREDIT), (destination, EntrySideV1.DEBIT)):
+                postings.append(JournalPostingV1(
+                    f"{transaction_id}:{index}:{side.value}", transaction_id, account, side,
+                    _lp05_lifecycle_money_v1(amount), "CURRENCY", "USD", "LP05_LOCAL_TEST_CASH", 2,
+                    effective, available, economic_ref,
+                ))
+            updated[source] -= amount
+            updated[destination] += amount
+        _native_require(all(value >= 0 for value in updated.values()), "LP05_LIFECYCLE_CASH_UNFUNDED")
+        refs = tuple(dict.fromkeys((event_id, *(item[3] for item in transfers))))
+        transaction = JournalTransactionV1(
+            transaction_id, row["kind"], refs, tuple(posting.posting_id for posting in postings),
+            effective, available, row["kind"], "DETERMINISTIC_FIXTURE_ONLY",
+        )
+        AccountingAndTCAServiceV1.validate_journal(transaction, postings, self.accounts)
+        self.balances = updated
+        self.accepted += accepted_delta
+        return tuple(postings)
+
+    def view_v1(self):
+        from .accounting import AccountingAmountV1, AccountingAndTCAServiceV1
+
+        values = tuple(self.balances[account] for account in ("available", "reserved", "pending", "protected", "quarantined"))
+        amounts = tuple(AccountingAmountV1(
+            _lp05_lifecycle_money_v1(value), "USD", "CURRENCY", "LP05_LOCAL_TEST_CASH", 2, "EXACT_MINOR_UNIT",
+        ) for value in (*values, self.accepted))
+        AccountingAndTCAServiceV1.validate_reserve_conservation(
+            available_cash=amounts[0], reserved_cash=amounts[1], pending_cash=amounts[2],
+            owner_protected_cash=amounts[3], quarantined_cash=amounts[4], accepted_cash_basis=amounts[5],
+        )
+        return _LP05LifecycleCashV1(*values, self.accepted, self.balances["position"], self.balances["fees"])
+
+
+def _lp05_lifecycle_book_v1(row, requested) -> _LP05LifecycleBookV1:
+    from .execution_science import ExecutionDepthSnapshotV1, walk_execution_depth_v1
+
+    raw = row["book"]
+    book = _LP05LifecycleBookV1(**{
+        **raw, "bid_levels": tuple(map(tuple, raw["bid_levels"])), "ask_levels": tuple(map(tuple, raw["ask_levels"])),
+    })
+    _admit_lp05_lifecycle_clock_v1(
+        book.snapshot_ref, book.effective_wall_ns, book.available_wall_ns, row["effective_wall_ns"],
+        PointInTimeFieldClassV1.OBSERVATION,
+    )
+    _native_require(book.bid_levels[0][0] < book.ask_levels[0][0] and book.own_limit_ticks == requested.limit_price_ticks,
+                    "LP05_LIFECYCLE_BOOK_ORDER_JOIN")
+    for side, levels in (("ASK", book.ask_levels), ("BID", book.bid_levels)):
+        _native_require(all(0 < price < 100 for price, _ in levels), "LP05_LIFECYCLE_NATIVE_PRICE_GRID")
+        depth = ExecutionDepthSnapshotV1(
+            side, tuple((Decimal(_lp05_lifecycle_money_v1(ticks)), quantity) for ticks, quantity in levels),
+            book.effective_wall_ns, book.available_wall_ns, book.valid_until_wall_ns,
+        )
+        if side == "ASK":
+            walk = walk_execution_depth_v1(
+                side="BUY", requested_quanta=requested.requested_quanta, quantity_quantum=Decimal(1),
+                limit_price=Decimal(_lp05_lifecycle_money_v1(requested.limit_price_ticks)),
+                arrival_ns=row["effective_wall_ns"], snapshot=depth,
+            )
+            _native_require(walk.filled_quanta == 0, "LP05_LIFECYCLE_POST_ONLY_WOULD_CROSS")
+        else:
+            walk_execution_depth_v1(
+                side="SELL", requested_quanta=1, quantity_quantum=Decimal(1), limit_price=Decimal(1),
+                arrival_ns=row["effective_wall_ns"], snapshot=depth,
+            )
+    return book
+
+
+class _LP05LifecycleOrderReducerV1:
+    """One fixture order and its lifetime fills, independent of any live provider."""
+
+    def __init__(self):
+        self.decision = None
+        self.arrival_ref = None
+        self.order = None
+        self.fills = ()
+        self.amendment = None
+        self.cancel_ack = None
+        self.reconciled = False
+        self.held = 0
+        self.position_cost = 0
+        self.pending = 0
+        self.delayed = False
+
+    def apply_v1(self, row):
+        from .lifecycle import ExecutionCustodyReceiptV1, FillAccumulatorV1, FUTURE_ORDER_CUSTODY_STATE_MACHINE_V1
+        from .serialization import deterministic_json
+
+        event_id, kind, ref = row["event_id"], row["kind"], row["order_ref"]
+        facts = row["facts"]
+        book = fill = receipt = None
+        transfers = []
+        accepted_delta = 0
+        order = self.order
+
+        def custody(event_class, previous, candidate, request_ref):
+            return ExecutionCustodyReceiptV1(
+                event_id + "::CUSTODY", event_id, request_ref, ref, ref + "::FIXTURE_ATTEMPT",
+                ref + "::FIXTURE_PROVIDER_ORDER", event_class, event_id,
+                _lp05_lifecycle_utc_v1(row["effective_wall_ns"]), _lp05_lifecycle_utc_v1(row["available_wall_ns"]),
+                str(row["sequence"]), previous, candidate, "DETERMINISTIC_FIXTURE_ONLY",
+            )
+
+        if kind == "DECISION":
+            _native_require(self.decision is None and len(facts) == 3 and facts[0] > 0 and facts[2] == 0,
+                            "LP05_LIFECYCLE_DUPLICATE_OR_NONFLAT_DECISION")
+            self.decision = _LP05LifecycleDecisionV1(*facts)
+            book = _lp05_lifecycle_book_v1(row, self.decision)
+        elif kind == "ARRIVAL":
+            _native_require(self.decision is not None and self.arrival_ref is None, "LP05_LIFECYCLE_ARRIVAL_JOIN")
+            book = _lp05_lifecycle_book_v1(row, self.decision)
+            self.arrival_ref = event_id
+        elif kind == "RESERVE":
+            _native_require(self.arrival_ref is not None and not self.held and order is None
+                            and facts[0] > self.decision.requested_quanta * self.decision.limit_price_ticks,
+                            "LP05_LIFECYCLE_RESERVE_JOIN")
+            self.held = facts[0]
+            transfers.append(("available", "reserved", self.held, event_id))
+        elif kind == "ACK":
+            _native_require(order is None and self.held > 0, "LP05_LIFECYCLE_ACK_WITHOUT_RESERVE")
+            quantity = self.decision.requested_quanta
+            order = _LP05LifecycleOrderV1(
+                ref, 1, quantity, self.decision.limit_price_ticks, 0, quantity, 0, "ACKNOWLEDGED",
+            )
+            receipt = custody("ACK", "PROVIDER_PENDING", "ACKNOWLEDGED", self.arrival_ref)
+        else:
+            _native_require(order is not None, "LP05_LIFECYCLE_ORDER_WITHOUT_ACK")
+            if kind in ("FILL", "LATE_FILL"):
+                quantity, price, fee = facts
+                late = kind == "LATE_FILL"
+                allow_late = (self.cancel_ack is not None and not self.reconciled
+                              and row["effective_wall_ns"] < self.cancel_ack[1])
+                _native_require((allow_late and order.custody_state == "CANCELLED" if late
+                                 else order.live_quanta > 0 and self.cancel_ack is None)
+                                and 0 < price <= order.limit_price_ticks and fee > 0,
+                                "LP05_LIFECYCLE_FILL_ORDER_OR_CLOCK")
+                fill = _LP05LifecycleFillV1(event_id + "::FILL", quantity, price, fee, event_id + "::FEE_CHARGE")
+                event_time = _lp05_lifecycle_utc_v1(row["effective_wall_ns"])
+                checked = FillAccumulatorV1(str(order.requested_quanta), (*self.fills, (
+                    fill.fill_ref, row["sequence"], event_time, str(quantity), deterministic_json(fill),
+                )))
+                self.fills = checked.accepted_fills
+                remaining = int(checked.remaining_quantity)
+                candidate = "PARTIALLY_FILLED" if remaining else "FILLED"
+                receipt = custody("FILL", order.custody_state, candidate, self.arrival_ref)
+                order = replace(
+                    order, cumulative_filled_quanta=int(checked.filled_quantity),
+                    live_quanta=0 if late else remaining, terminal_unfilled_quanta=remaining if late else 0,
+                    custody_state=candidate, fill_refs=(*order.fill_refs, fill.fill_ref),
+                )
+                cost = quantity * price
+                _native_require(self.held >= cost + fee, "LP05_LIFECYCLE_UNRESERVED_FILL")
+                self.held -= cost + fee
+                self.position_cost += cost
+                accepted_delta = -cost - fee
+                transfers.extend((("reserved", "position", cost, event_id), ("reserved", "fees", fee, fill.fee_charge_ref)))
+            elif kind == "REPLACE_REQUEST":
+                _native_require(self.amendment is None and order.live_quanta > 0,
+                                "LP05_LIFECYCLE_AMBIGUOUS_REPLACE")
+                self.amendment = tuple(facts)
+                order = replace(order, pending_replace_ref=event_id)
+            elif kind == "REPLACE_ACK":
+                _native_require(order.pending_replace_ref is not None and order.pending_cancel_ref is None
+                                and self.cancel_ack is None and self.amendment is not None,
+                                "LP05_LIFECYCLE_AMBIGUOUS_REPLACE")
+                requested, limit = self.amendment
+                _native_require(limit == order.limit_price_ticks and order.cumulative_filled_quanta < requested < order.requested_quanta,
+                                "LP05_LIFECYCLE_UNSUPPORTED_AMENDMENT")
+                retained = FillAccumulatorV1(str(requested), self.fills)
+                order = replace(
+                    order, revision=order.revision + 1, requested_quanta=requested, live_quanta=int(retained.remaining_quantity),
+                    pending_replace_ref=None, priority_disposition="FIXTURE_SAME_PRICE_REDUCTION_RETAINED",
+                )
+                self.amendment = None
+            elif kind in ("CANCEL_REQUEST", "WITHDRAW_REQUEST"):
+                if kind == "WITHDRAW_REQUEST":
+                    _native_require(facts == ["FIXTURE_VOLATILITY_WITHDRAWAL"] and not self.reconciled,
+                                    "LP05_LIFECYCLE_WITHDRAWAL_SOURCE_REQUIRED")
+                FUTURE_ORDER_CUSTODY_STATE_MACHINE_V1.validate(order.custody_state, "CANCEL_PENDING")
+                order = replace(order, custody_state="CANCEL_PENDING", pending_cancel_ref=event_id)
+            elif kind == "CANCEL_ACK":
+                _native_require(order.pending_cancel_ref is not None and self.cancel_ack is None,
+                                "LP05_LIFECYCLE_CANCEL_WITHOUT_REQUEST")
+                receipt = custody("CANCEL", order.custody_state, "CANCELLED", order.pending_cancel_ref)
+                self.cancel_ack = (event_id, row["effective_wall_ns"])
+                order = replace(order, live_quanta=0, terminal_unfilled_quanta=order.live_quanta,
+                                pending_cancel_ref=None, custody_state="CANCELLED")
+            elif kind == "RECONCILE":
+                replacement_outcome = "SUPERSEDED_BY_CANCEL" if order.pending_replace_ref else "NO_PENDING_AMENDMENT"
+                release, outcome = facts
+                _native_require(self.cancel_ack is not None and not self.reconciled and not order.live_quanta
+                                and row["reconciliation"] == [self.cancel_ack[0], list(order.fill_refs)]
+                                and outcome == replacement_outcome and release == self.held,
+                                "LP05_LIFECYCLE_AMBIGUOUS_CASH_RECONCILIATION")
+                self.reconciled = True
+                self.held = 0
+                self.amendment = None
+                order = replace(order, pending_replace_ref=None)
+                transfers.append(("reserved", "available", release, event_id))
+            elif kind == "SETTLEMENT_DUE":
+                _native_require(self.reconciled and not self.pending and self.position_cost > 0
+                                and facts[0] == order.cumulative_filled_quanta * 100,
+                                "LP05_LIFECYCLE_SETTLEMENT_BASIS_UNPROVEN")
+                self.pending = accepted_delta = facts[0]
+                transfers.extend((("position", "clearing", self.position_cost, event_id),
+                                  ("clearing", "pending", self.pending, event_id)))
+                self.position_cost = 0
+            elif kind == "SETTLEMENT_DELAY":
+                _native_require(self.pending > 0 and not self.delayed, "LP05_LIFECYCLE_SETTLEMENT_DELAY_UNPROVEN")
+                self.delayed = True
+            elif kind == "SETTLEMENT":
+                _native_require(self.delayed and self.pending > 0 and facts[0] == self.pending,
+                                "LP05_LIFECYCLE_SETTLEMENT_RELEASE_UNPROVEN")
+                receipt = custody("SETTLEMENT", order.custody_state, "SETTLED", self.cancel_ack[0])
+                order = replace(order, custody_state="SETTLED")
+                transfers.append(("pending", "available", self.pending, event_id))
+                self.pending = 0
+            elif kind == "VOID":
+                _native_require(self.reconciled and not self.pending and self.position_cost > 0
+                                and facts[0] == self.position_cost, "LP05_LIFECYCLE_VOID_BASIS_UNPROVEN")
+                order = replace(order, custody_state="VOIDED")
+                accepted_delta = self.position_cost
+                transfers.append(("position", "available", self.position_cost, event_id))
+                self.position_cost = 0
+            else:
+                _native_require(False, "LP05_LIFECYCLE_UNSUPPORTED_EVENT")
+        if order is not None:
+            _native_require(order.requested_quanta == sum((
+                order.cumulative_filled_quanta, order.live_quanta, order.terminal_unfilled_quanta,
+            )) and all(value >= 0 for value in (
+                order.cumulative_filled_quanta, order.live_quanta, order.terminal_unfilled_quanta,
+            )), "LP05_LIFECYCLE_QUANTITY_IMBALANCE")
+        self.order = order
+        return book, fill, order, receipt, transfers, accepted_delta
+
+
+
+def _fit_lp05_lifecycle_episodes_v1(tape, payload):
+    from .execution_science import fit_execution_fill_quantities_v1
+
+    original = tape["legacy_episodes"]
+    _native_require(tuple(row["episode_id"] for row in original) == _LP05_SYNTHETIC_EPISODE_IDS_V1,
+                    "LP05_LIFECYCLE_LEGACY_EPISODE_ROSTER")
+    observations = tuple(_project_lp05_original_execution_episode_v1(
+        row, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns, requested_quanta=payload.support_quanta[-1],
+    ) for row in original)
+    return fit_execution_fill_quantities_v1(
+        episodes=tuple(observation._fit_episode_v1() for observation in observations),
+        support_quantum=Decimal(payload.support_quantum_text), support_quanta=payload.support_quanta,
+        horizons_ns=payload.horizons_ns, maximum_work=payload.maximum_work,
+    )
+
+
+def _project_lp05_lifecycle_v1(tape):
+    rows = tape["events"]
+    _native_require(len(rows) == len(_LP05_LIFECYCLE_EVENT_LAYOUT_V1)
+                    and tuple(tape["lifecycle_order_refs"]) == _LP05_LIFECYCLE_ORDER_REFS_V1,
+                    "LP05_LIFECYCLE_EVENT_ROSTER")
+    journal = _LP05LifecycleJournalV1(tape["funding"])
+    orders = {ref: _LP05LifecycleOrderReducerV1() for ref in _LP05_LIFECYCLE_ORDER_REFS_V1}
+    event_ids = set()
+    previous_available = -1
+    capture = tape["capture_cutoff_wall_ns"]
+    frames = []
+    for expected, row in enumerate(rows, 1):
+        ref = row["order_ref"]
+        _native_require(row["sequence"] == expected and row["event_id"] not in event_ids
+                        and previous_available < row["available_wall_ns"] <= capture and ref in orders,
+                        "LP05_LIFECYCLE_DUPLICATE_GAP_OR_OUT_OF_ORDER")
+        previous_available = row["available_wall_ns"]
+        event_ids.add(row["event_id"])
+        field_class = (PointInTimeFieldClassV1.SETTLEMENT
+                       if row["kind"].startswith("SETTLEMENT") else PointInTimeFieldClassV1.EVENT_OUTCOME)
+        _admit_lp05_lifecycle_clock_v1(
+            row["event_id"], row["effective_wall_ns"], row["available_wall_ns"], row["available_wall_ns"], field_class,
+        )
+        book, fill, order, receipt, transfers, accepted_delta = orders[ref].apply_v1(row)
+        postings = journal.apply_v1(row, transfers, accepted_delta)
+        cash = journal.view_v1()
+        _native_require(cash.reserved_minor == sum(item.held for item in orders.values())
+                        and cash.pending_minor == sum(item.pending for item in orders.values())
+                        and cash.position_cost_minor == sum(item.position_cost for item in orders.values()),
+                        "LP05_LIFECYCLE_ORDER_CASH_RECONCILIATION")
+        frames.append(_LP05LifecycleFrameV1(
+            row["event_id"], expected, row["kind"], ref, row["effective_wall_ns"], row["available_wall_ns"],
+            book, fill, order, cash, postings, receipt, orders[ref].decision if row["kind"] == "DECISION" else None,
+        ))
+
+    raw = tape["operands"]
+    operands = _LP05LifecycleOperandsV1(**{
+        **raw, "markouts": tuple(map(tuple, raw["markouts"])),
+        "capacity": tuple(_LP05LifecycleCapacityPointV1(**point) for point in raw["capacity"]),
+        **{name: _freeze(raw[name]) for name in ("action_policy", "shock", "impact")},
+    })
+    benchmark, = (frame for frame in frames if frame.fill_or_none is not None
+                  and frame.fill_or_none.fill_ref == operands.benchmark_fill_ref)
+    _native_require(benchmark.order_ref == operands.source_case_order_ref
+                    and operands.provenance == "SOFTWARE_CONFORMANCE_BOUNDS"
+                    and operands.decision_benchmark_basis == "EXECUTABLE_OPPOSING_TOUCH",
+                    "LP05_LIFECYCLE_BENCHMARK_ORDER_JOIN")
+    for horizon, ref, effective, available, ticks, executable_quanta in operands.markouts:
+        _native_require(effective == benchmark.effective_wall_ns + horizon and available <= capture
+                        and 0 < ticks < 100 and executable_quanta >= benchmark.fill_or_none.quantity_quanta,
+                        "LP05_LIFECYCLE_MARKOUT_HORIZON")
+        _admit_lp05_lifecycle_clock_v1(ref, effective, available, available, PointInTimeFieldClassV1.OBSERVATION)
+    return tuple(frames), operands
+
+
+def _read_lp05_original_lifecycle_tape_v1(tape_bytes, payload):
+    from hashlib import sha256
+    from .serialization import _evidence_canonical_object_v1
+
+    _native_require(_is_lp05_lifecycle_payload_v1(payload) and type(tape_bytes) is bytes
+                    and len(tape_bytes) == payload.tape_byte_count and sha256(tape_bytes).hexdigest() == payload.tape_sha256
+                    and tape_bytes == _lp05_execution_fixture_tape_v1(payload), "LP05_LIFECYCLE_ORIGINAL_TAPE_REQUIRED")
+    return _evidence_canonical_object_v1(tape_bytes)
+
+
+
+
+def _lp05_original_action_policy_v1(source, context):
+    from .execution_science import (
+        ExecutionScienceActionCandidateV1, ExecutionScienceActionPolicyV1, ExecutionScienceActionV1,
+        ExecutionScienceCompetitiveObservationV1,
+    )
+    from .lifecycle import RateLimitBudgetV1, RateLimitDispositionV1
+
+    policy = source.operands.action_policy
+    budget = RateLimitBudgetV1(
+        budget_ref=policy["rate_ref"], provider_ref=context.source.payload.profile_id,
+        account_scope_ref=context.order_ref, endpoint_ref=policy["policy_ref"],
+        window_ref=policy["rate_window_ref"], source_binding_ref=context.source.transaction_ref,
+        capacity_units=policy["rate_capacity_units"], remaining_units=policy["rate_remaining_operations"],
+        operation_costs=(("FIXTURE_OPERATION", policy["rate_unit_cost"], 0),),
+        operation_class="FIXTURE_OPERATION", item_count=1,
+        evaluated_at=_lp05_lifecycle_utc_v1(policy["rate_available_ns"]),
+        reset_at=_lp05_lifecycle_utc_v1(policy["rate_expiry_ns"]), retry_after_until=None, refill_units_per_second=None,
+    )
+    _native_require(budget.admission_decision.disposition is RateLimitDispositionV1.ADMIT
+                    and budget.admission_decision.total_cost_units == 1
+                    and policy["rate_available_ns"] <= context.decision_ns < context.arrival_ns < policy["rate_expiry_ns"],
+                    "LP05_LIFECYCLE_ORIGINAL_ACTION_BUDGET_UNAVAILABLE")
+    candidates = tuple(ExecutionScienceActionCandidateV1(
+        action=ExecutionScienceActionV1(action), maker_quanta=maker_qty, taker_quanta=taker_qty,
+        maker_limit=None if maker_limit is None else Decimal(_lp05_lifecycle_money_v1(maker_limit)),
+        taker_limit=None if taker_limit is None else Decimal(_lp05_lifecycle_money_v1(taker_limit)),
+        cancel_quanta=cancel_qty,
+    ) for action, maker_qty, taker_qty, maker_limit, taker_limit, cancel_qty in policy["candidates"])
+    maker_fee, maker_rebate, taker_fee, taker_rebate = (
+        Decimal(_lp05_lifecycle_money_v1(amount)) for amount in policy["role_fees_minor"]
+    )
+    competitive = tuple(ExecutionScienceCompetitiveObservationV1(
+        event_ref=event_ref, origin=origin, effective_ns=effective, available_ns=available,
+        adverse_ticks=ticks, condition_ref=condition_ref,
+    ) for event_ref, origin, effective, available, ticks, condition_ref in policy["competitive_observations"])
+    return ExecutionScienceActionPolicyV1(
+        context=context, policy_ref=policy["policy_ref"], available_ns=policy["available_ns"], expires_ns=policy["expires_ns"],
+        candidates=candidates, maker_fee_per_quantum=maker_fee, maker_rebate_per_quantum=maker_rebate,
+        taker_fee_per_quantum=taker_fee, taker_rebate_per_quantum=taker_rebate, fee_ref=policy["fee_ref"],
+        inventory_max_quanta=policy["inventory_max_quanta"], maintenance_cash=Decimal(
+            _lp05_lifecycle_money_v1(policy["maintenance_minor"]),
+        ), maintenance_ref=policy["maintenance_ref"], rate_ref=policy["rate_ref"],
+        rate_remaining_operations=int(budget.remaining_units), rate_available_ns=policy["rate_available_ns"],
+        rate_expiry_ns=policy["rate_expiry_ns"], venue_state=policy["venue_state"],
+        own_resting_quanta=policy["own_resting_quanta"], market_resting_quanta=policy["market_resting_quanta"],
+        competitive_observations=competitive, competitive_condition_ref=policy["competitive_condition_ref"],
+    )
+
+
+def _lp05_original_shock_policy_v1(source, context, book):
+    from .execution_science import (
+        ExecutionScienceHazardObservationV1, ExecutionScienceHazardV1, ExecutionScienceShockAxisV1,
+        ExecutionScienceShockInputV1, ExecutionScienceShockReentryInputV1,
+    )
+
+    policy = source.operands.shock
+    prior = {frame.kind: frame for frame in source.frames if frame.order_ref == policy["withdrawn_order_ref"]}
+    withdrawal, cancelled, reconciled = (prior[kind] for kind in ("WITHDRAW_REQUEST", "CANCEL_ACK", "RECONCILE"))
+    order = reconciled.order_or_none
+    custody = cancelled.custody_or_none
+    _native_require(withdrawal.event_id == policy["withdrawal_ref"] and reconciled.event_id == policy["reconciliation_ref"]
+                    and order is not None and custody is not None and custody.provider_request_ref == withdrawal.event_id
+                    and cancelled.available_wall_ns < reconciled.effective_wall_ns and bool(reconciled.postings)
+                    and order.custody_state == "CANCELLED" and order.pending_cancel_ref is None
+                    and order.pending_replace_ref is None and order.live_quanta == 0
+                    and (book.decision_ref, book.arrival_ref) == (policy["decision_quote_ref"], policy["priority_snapshot_ref"]),
+                    "LP05_LIFECYCLE_ORIGINAL_WITHDRAWAL_RECONCILIATION_REQUIRED")
+    reentry = ExecutionScienceShockReentryInputV1(
+        context=context, withdrawal_ref=withdrawal.event_id, withdrawn_order_ref=withdrawal.order_ref,
+        withdrawal_ns=withdrawal.effective_wall_ns, withdrawal_available_ns=withdrawal.available_wall_ns,
+        reconciliation_ref=reconciled.event_id, reconciliation_withdrawal_ref=custody.provider_request_ref,
+        reconciled_order_ref=reconciled.order_ref, reconciliation_ns=reconciled.effective_wall_ns,
+        reconciliation_available_ns=reconciled.available_wall_ns, requested_quanta=order.requested_quanta,
+        cumulative_filled_quanta=order.cumulative_filled_quanta, terminal_unfilled_quanta=order.terminal_unfilled_quanta,
+        live_quanta=order.live_quanta, cooldown_ns=policy["cooldown_ns"], risk_ref=policy["risk_ref"],
+        risk_remaining_quanta=policy["risk_remaining_quanta"], risk_available_ns=policy["risk_available_ns"],
+        risk_expiry_ns=policy["risk_expiry_ns"], decision_quote_ref=policy["decision_quote_ref"],
+        priority_snapshot_ref=policy["priority_snapshot_ref"],
+    )
+    axes, observations = [], []
+    for name, unit, policy_ref, schedule, evidence_ref, value, effective, available, expiry in policy["axes"]:
+        hazard = ExecutionScienceHazardV1(name)
+        axes.append(ExecutionScienceShockAxisV1(
+            hazard, unit, policy_ref, tuple((Decimal(threshold), Decimal(multiplier)) for threshold, multiplier in schedule),
+        ))
+        observations.append(ExecutionScienceHazardObservationV1(
+            hazard, unit, evidence_ref, Decimal(value), effective, available, expiry,
+        ))
+    return ExecutionScienceShockInputV1(
+        context=context, axes=tuple(axes), observations=tuple(observations),
+        previous_withdrawal_ref=withdrawal.event_id, reentry=reentry,
+    )
+
+
+def _lp05_original_impact_input_v1(source, context, book):
+    from .execution_science import (
+        ExecutionImpactCellV1, ExecutionImpactObservationV1, ExecutionImpactScopeV1, ExecutionScienceImpactInputV1,
+    )
+
+    impact = source.operands.impact
+    _native_require(impact["provenance"] == "SOFTWARE_CONFORMANCE_WEIGHTED_COSTS"
+                    and impact["decision_quote_ref"] == book.decision_ref,
+                    "LP05_LIFECYCLE_IMPACT_SOURCE_OR_QUOTE_MISMATCH")
+    scope = ExecutionImpactScopeV1(
+        stratum_ref=context.source.payload.instrument_id, source_ref=context.source.transaction_ref,
+        point_in_time_ref=book.decision_ref, liquidity_role=impact["liquidity_role"], horizon_ns=impact["horizon_ns"],
+        model_version_ref=context.model_version_ref, quantity_quantum=context.quantity_quantum,
+        cost_unit_ref=context.currency,
+    )
+    cells, clocks = [], []
+    for quantity, participation, original in impact["cells"]:
+        observations = []
+        for ref, cluster, cost, weight, effective, available in original:
+            _native_require(effective + scope.horizon_ns <= available <= context.decision_ns,
+                            "LP05_LIFECYCLE_IMPACT_OBSERVATION_NOT_MATURE")
+            observations.append(ExecutionImpactObservationV1(ref, cluster, Decimal(cost), Decimal(weight)))
+            clocks.append((ref, effective, available))
+        cells.append(ExecutionImpactCellV1(scope, quantity, Decimal(participation), tuple(observations)))
+    return ExecutionScienceImpactInputV1(
+        context=context, scope=scope, quantity_grid=impact["quantity_grid"],
+        participations=tuple(map(Decimal, impact["participations"])), taus=tuple(map(Decimal, impact["taus"])),
+        cells=tuple(cells), observation_clocks=tuple(clocks), quantity_quanta=impact["quantity_quanta"],
+        requested_participation=Decimal(impact["requested_participation"]),
+    )
+
+
+def _compile_lp05_original_lifecycle_pack_v1(source: _LP05ExecutionLifecycleV1) -> ExecutionScienceLocalOutcomeV1:
+    from .execution_science import (
+        ExecutionCapacityPointV1, ExecutionDepthSnapshotV1, ExecutionMarkoutBenchmarkV1,
+        ExecutionScienceBookInputV1, ExecutionScienceCapacityInputV1, ExecutionScienceContextV1,
+        ExecutionScienceFillInputV1, ExecutionScienceLocalInputsV1, ExecutionScienceLocalOutcomeV1,
+        ExecutionScienceTCAInputV1, _compile_local_execution_science_v1,
+    )
+
+    operands = source.operands
+    frames = tuple(frame for frame in source.frames if frame.order_ref == operands.source_case_order_ref)
+    decision, = (frame for frame in frames if frame.kind == "DECISION")
+    arrival, = (frame for frame in frames if frame.kind == "ARRIVAL")
+    intent = decision.decision_or_none
+    decision_book, arrival_book = decision.book_or_none, arrival.book_or_none
+    _native_require(intent is not None and decision_book is not None and arrival_book is not None
+                    and decision_book.ask_levels[0][1] >= intent.requested_quanta
+                    and arrival_book.ask_levels[0][1] >= intent.requested_quanta
+                    and intent.limit_price_ticks == arrival_book.own_limit_ticks
+                    and operands.bounds_available_wall_ns <= decision.effective_wall_ns
+                    <= arrival.effective_wall_ns < operands.bounds_valid_until_wall_ns,
+                    "LP05_LIFECYCLE_ORIGINAL_BENCHMARK_OR_BOUNDS_UNAVAILABLE")
+    source_context = source.context
+    tick = Decimal(source.price_tick_text)
+    context = ExecutionScienceContextV1(
+        source_context, operands.source_case_order_ref, operands.venue_version_ref,
+        operands.feature_version_ref, operands.model_version_ref, source.currency, tick,
+        decision.effective_wall_ns, arrival.effective_wall_ns, source_context.valid_from_wall_ns,
+    )
+    depth = ExecutionDepthSnapshotV1(
+        "ASK", tuple((Decimal(_lp05_lifecycle_money_v1(price)), quantity) for price, quantity in arrival_book.ask_levels),
+        arrival_book.effective_wall_ns, arrival_book.available_wall_ns, arrival_book.valid_until_wall_ns,
+    )
+    passive_external_depth = sum(
+        quantity for price, quantity in arrival_book.bid_levels if price == intent.limit_price_ticks
+    )
+    book = ExecutionScienceBookInputV1(
+        context, decision_book.snapshot_ref, Decimal(_lp05_lifecycle_money_v1(decision_book.ask_levels[0][0])),
+        arrival_book.snapshot_ref, depth, Decimal(_lp05_lifecycle_money_v1(intent.limit_price_ticks)),
+        (arrival_book.observed_queue_lower_quanta, arrival_book.observed_queue_upper_quanta),
+        arrival_book.known_depletion_quanta, arrival_book.unattributed_depletion_quanta, passive_external_depth,
+        passive_levels=tuple((Decimal(_lp05_lifecycle_money_v1(price)), quantity) for price, quantity in arrival_book.bid_levels),
+    )
+    fills = []
+    for frame in frames:
+        fill = frame.fill_or_none
+        if fill is not None:
+            fee, = (posting for posting in frame.postings
+                    if posting.source_event_ref == fill.fee_charge_ref and posting.account_id == "fees")
+            _native_require(fee.amount_text == _lp05_lifecycle_money_v1(fill.fee_minor),
+                            "LP05_LIFECYCLE_ORIGINAL_FEE_POSTING_REQUIRED")
+            fills.append(ExecutionScienceFillInputV1(
+                fill.fill_ref, fill.quantity_quanta, Decimal(_lp05_lifecycle_money_v1(fill.price_ticks)), frame.effective_wall_ns,
+                frame.available_wall_ns, Decimal(fee.amount_text), fee.posting_id,
+            ))
+    marks = tuple(
+        (horizon, ref, ExecutionMarkoutBenchmarkV1(
+            Decimal(_lp05_lifecycle_money_v1(ticks)), "BID", Decimal(executable_quanta),
+            observed, available, source_context.exclusive_expiry_wall_ns,
+        ))
+        for horizon, ref, observed, available, ticks, executable_quanta in operands.markouts
+    )
+    tca = ExecutionScienceTCAInputV1(context, tuple(fills), operands.benchmark_fill_ref, marks)
+    points = tuple(ExecutionCapacityPointV1(
+        point.quantity_quanta, Decimal(point.fill_lower_text),
+        Decimal(_lp05_lifecycle_money_v1(point.adverse_cost_upper_minor)), Decimal(point.flow_lower_quanta),
+        operands.bounds_available_wall_ns, operands.bounds_valid_until_wall_ns,
+    ) for point in operands.capacity)
+    capacity = ExecutionScienceCapacityInputV1(
+        context, operands.bounds_ref, tuple(point.quantity_quanta for point in points), points,
+        Decimal(operands.minimum_fill_lower_text), Decimal(_lp05_lifecycle_money_v1(operands.maximum_cost_minor)),
+        operands.hard_max_quanta, operands.maximum_flow_quanta,
+    )
+    result = _compile_local_execution_science_v1(ExecutionScienceLocalInputsV1(
+        context, source.fit, book, tca, capacity, intent.requested_quanta, intent.current_live_quanta,
+        arrival_book.valid_until_wall_ns - arrival.effective_wall_ns,
+        action_policy=_lp05_original_action_policy_v1(source, context),
+        shock=_lp05_original_shock_policy_v1(source, context, book),
+        impact=_lp05_original_impact_input_v1(source, context, book),
+    ))
+    _native_require(type(result) is ExecutionScienceLocalOutcomeV1 and result.context is context
+                    and result.no_effect_flags is NO_EFFECTS_V1, "LP05_LIFECYCLE_PACK_CONTEXT_MISMATCH")
+    return result
+
+
+def _resolve_lp05_execution_lifecycle_v1(*, host_binding, store, signed_message) -> _LP05ExecutionLifecycleV1:
+    """Read the closed LOCAL_TEST fixture with original owner and expiry custody."""
+    return _resolve_lp05_lifecycle_owner_v1(host_binding=host_binding, store=store, signed_message=signed_message, compile_pack=False)
+
+
+def _resolve_lp05_execution_science_pack_v1(*, host_binding, store, signed_message) -> ExecutionScienceLocalOutcomeV1:
+    """Compile the private local pack using only the original committed lifecycle."""
+    return _resolve_lp05_lifecycle_owner_v1(host_binding=host_binding, store=store, signed_message=signed_message, compile_pack=True)
+
+
+def _resolve_lp05_lifecycle_owner_v1(*, host_binding, store, signed_message, compile_pack: bool):
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .execution_science import ExecutionScienceConformanceContextV1
+    from .sqlite_reference import SQLiteReferenceAdapterV1
+
+    _native_require(type(host_binding) is EvidenceHostBindingV1 and type(store) is SQLiteReferenceAdapterV1,
+                    "LP05_ORIGINAL_HOST_STORE_REQUIRED")
+    with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        message, payload = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        _native_require(_is_lp05_lifecycle_payload_v1(payload), "LP05_LIFECYCLE_SIGNED_VARIANT_REQUIRED")
+        first = SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(store, host_binding, signed_message)
+    transaction_ref, original_tape = first
+    tape = _read_lp05_original_lifecycle_tape_v1(original_tape, payload)
+    frames, operands = _project_lp05_lifecycle_v1(tape)
+    context = ExecutionScienceConformanceContextV1(
+        payload=payload, deployment_id=message.deployment_id, transaction_ref=transaction_ref,
+        message_nonce=message.nonce, key_id=message.key_id, generation=message.generation,
+        valid_from_wall_ns=message.valid_from_wall_ns, exclusive_expiry_wall_ns=message.exclusive_expiry_wall_ns,
+        source_rights_ref=tape["source_rights_ref"], parameter_ref=tape["parameter_ref"],
+    )
+    lifecycle = _LP05ExecutionLifecycleV1(context, _fit_lp05_lifecycle_episodes_v1(tape, payload), frames, operands)
+    result = _compile_lp05_original_lifecycle_pack_v1(lifecycle) if compile_pack else lifecycle
+    with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        _native_require(SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(
+            store, host_binding, signed_message,
+        ) == first, "LP05_ORIGINAL_TAPE_CHANGED_BEFORE_RETURN")
+        _native_require(_verify_lp05_execution_episode_message_v1(host_binding, signed_message) == (message, payload),
+                        "LP05_SOURCE_FENCE_CHANGED_BEFORE_RETURN")
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05OrderQuantityObservationV1:
+    event_id: str
+    sequence: int
+    kind: str
+    observed_wall_ns: int
+    available_wall_ns: int
+    cumulative_filled_quanta: int
+    live_quanta: int
+    terminal_unfilled_quanta: int
+
+    def __post_init__(self) -> None:
+        _native_require(all(type(value) is str and 0 < len(value) <= 256 and value.isascii()
+                            for value in (self.event_id, self.kind))
+                        and all(type(value) is int and 0 <= value < 2**63 for value in (
+                            self.sequence, self.observed_wall_ns, self.available_wall_ns, self.cumulative_filled_quanta,
+                            self.live_quanta, self.terminal_unfilled_quanta,
+                        )), "LP05_LOCAL_OBSERVATION_EVENT_TYPE")
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05AcknowledgedOrderObservationV1:
+    """Exact local order observations starting at the acknowledgement."""
+
+    episode_id: str
+    cluster_id: str
+    observed_from_wall_ns: int
+    observed_through_wall_ns: int
+    events: tuple[_LP05OrderQuantityObservationV1, ...]
+
+    def __post_init__(self) -> None:
+        _native_require(all(type(value) is str and 0 < len(value) <= 256 and value.isascii()
+                            for value in (self.episode_id, self.cluster_id))
+                        and all(type(value) is int and 0 <= value < 2**63 for value in (
+                            self.observed_from_wall_ns, self.observed_through_wall_ns,
+                        )) and type(self.events) is tuple and 0 < len(self.events) <= _LP05_SYNTHETIC_EPISODE_EVENT_COUNT_V1
+                        and all(type(event) is _LP05OrderQuantityObservationV1 for event in self.events),
+                        "LP05_LOCAL_OBSERVATION_EPISODE_TYPE")
+
+    def _fit_episode_v1(self):
+        from .execution_science import ExecutionFillEpisodeV1, ExecutionFillEventV1
+
+        anchor = self.observed_from_wall_ns
+        updates = tuple(
+            ExecutionFillEventV1(event.observed_wall_ns - anchor, event.cumulative_filled_quanta,
+                                 event.kind in ("TERMINAL_CANCEL", "TERMINAL_FILL"))
+            for event in self.events[1:] if event.kind != "COVERAGE_END"
+        )
+        return ExecutionFillEpisodeV1(self.episode_id, self.cluster_id, self.observed_through_wall_ns - anchor, updates)
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05ExecutionEpisodeLocalEvidenceV1:
+    deployment_id: str
+    store_id: str
+    tape_record_id: str
+    tape_sha256: str
+    transaction_ref: str
+    message_nonce: str
+    key_id: str
+    generation: int
+    valid_from_wall_ns: int
+    exclusive_expiry_wall_ns: int
+    acknowledged_order_observations: tuple[_LP05AcknowledgedOrderObservationV1, ...]
+    fit: ExecutionFillFitV1
+    assessment: ExecutionScienceConformanceAssessmentV1
+    use: str = field(default="LOCAL_TEST", init=False)
+    origin: EvidenceOriginV1 = field(default=EvidenceOriginV1.SOFTWARE_CONFORMANCE, init=False)
+
+    def __post_init__(self) -> None:
+        from .execution_science import ExecutionScienceConformanceAssessmentV1
+
+        _native_require(type(self.assessment) is ExecutionScienceConformanceAssessmentV1,
+                        "LP05_LOCAL_ASSESSMENT_REQUIRED")
+        context = self.assessment.context
+        _native_require(self.fit is self.assessment.fill_and_queue.local_fit and (
+            self.deployment_id, self.store_id, self.tape_record_id, self.tape_sha256, self.transaction_ref,
+            self.message_nonce, self.key_id, self.generation, self.valid_from_wall_ns, self.exclusive_expiry_wall_ns,
+        ) == (
+            context.deployment_id, context.payload.store_id, context.payload.tape_record_id, context.payload.tape_sha256,
+            context.transaction_ref, context.message_nonce, context.key_id, context.generation,
+            context.valid_from_wall_ns, context.exclusive_expiry_wall_ns,
+        ), "LP05_LOCAL_ASSESSMENT_SOURCE_MISMATCH")
+        observations = self.acknowledged_order_observations
+        _native_require(type(observations) is tuple and len(observations) == len(context.payload.episode_ids)
+                        and all(type(row) is _LP05AcknowledgedOrderObservationV1 for row in observations)
+                        and tuple(row.episode_id for row in observations) == context.payload.episode_ids
+                        and sum(len(row.events) for row in observations) == context.payload.event_count
+                        and tuple(sorted((row.episode_id, row.cluster_id) for row in observations)) == self.fit.episode_refs,
+                        "LP05_LOCAL_OBSERVATION_ROSTER_MISMATCH")
+        projected_tape = _encode_lp05_execution_episode_tape_v1(
+            capture_cutoff_wall_ns=context.payload.capture_cutoff_wall_ns, episodes=observations,
+            source_rights_ref=context.source_rights_ref, parameter_ref=context.parameter_ref,
+        )
+        _require_lp05_original_execution_episode_tape_v1(
+            projected_tape, context.payload, "LP05_LOCAL_OBSERVATION_SOURCE_MISMATCH",
+        )
+
+
+def _project_lp05_original_execution_episode_v1(original, *, capture_cutoff_wall_ns, requested_quanta):
+    """Preserve original event clocks and conserved quantities before fitting."""
+    anchor = original["observed_from_wall_ns"]
+    observed_through = original["observed_through_wall_ns"]
+    rows = original["events"]
+    _native_require(bool(rows) and type(anchor) is int and type(observed_through) is int
+                    and 0 <= anchor <= observed_through <= capture_cutoff_wall_ns,
+                    "LP05_ORIGINAL_EPISODE_COVERAGE")
+    acknowledged_quanta = rows[0]["live_quanta"]
+    _native_require(type(acknowledged_quanta) is int and 0 < acknowledged_quanta == requested_quanta,
+                    "LP05_ORIGINAL_EPISODE_ACK")
+    previous_time = anchor - 1
+    previous_filled = 0
+    observations = []
+    for sequence, row in enumerate(rows, 1):
+        observed = row["observed_wall_ns"]
+        available = row["available_wall_ns"]
+        _native_require(type(row["sequence"]) is int and row["sequence"] == sequence
+                        and type(observed) is int and type(available) is int
+                        and previous_time < observed <= observed_through
+                        and observed <= available <= capture_cutoff_wall_ns,
+                        "LP05_ORIGINAL_EPISODE_SEQUENCE_OR_CLOCK")
+        filled = row["cumulative_filled_quanta"]
+        live = row["live_quanta"]
+        unfilled = row["terminal_unfilled_quanta"]
+        _native_require(all(type(quanta) is int and quanta >= 0 for quanta in (filled, live, unfilled))
+                        and filled + live + unfilled == acknowledged_quanta,
+                        "LP05_ORIGINAL_EPISODE_QUANTITY_CONSERVATION")
+        kind = row["kind"]
+        if sequence == 1:
+            _native_require(kind == "ACK" and observed == anchor and filled == unfilled == 0,
+                            "LP05_ORIGINAL_EPISODE_ACK")
+        elif kind == "FILL":
+            _native_require(filled > previous_filled and live > 0 and unfilled == 0,
+                            "LP05_ORIGINAL_EPISODE_PARTIAL_FILL")
+        elif kind == "TERMINAL_CANCEL":
+            _native_require(filled == previous_filled and live == 0 and unfilled > 0,
+                            "LP05_ORIGINAL_EPISODE_TERMINAL_CANCEL")
+        elif kind == "TERMINAL_FILL":
+            _native_require(filled > previous_filled and live == unfilled == 0,
+                            "LP05_ORIGINAL_EPISODE_TERMINAL_FILL")
+        elif kind == "COVERAGE_END":
+            _native_require(filled == previous_filled and live > 0 and unfilled == 0,
+                            "LP05_ORIGINAL_EPISODE_CENSOR")
+        else:
+            _native_require(False, "LP05_ORIGINAL_EPISODE_UNSUPPORTED_EVENT")
+        closes_episode = kind in ("TERMINAL_CANCEL", "TERMINAL_FILL", "COVERAGE_END")
+        _native_require(closes_episode == (sequence == len(rows))
+                        and (not closes_episode or observed == observed_through),
+                        "LP05_ORIGINAL_EPISODE_COVERAGE")
+        observations.append(_LP05OrderQuantityObservationV1(
+            row["event_id"], row["sequence"], kind, observed, available, filled, live, unfilled,
+        ))
+        previous_time, previous_filled = observed, filled
+    return _LP05AcknowledgedOrderObservationV1(
+        original["episode_id"], original["cluster_id"], anchor, observed_through, tuple(observations),
+    )
+
+
+def _reduce_lp05_execution_episode_tape_v1(tape_bytes: bytes, payload):
+    from .serialization import _evidence_canonical_object_v1
+
+    _require_lp05_original_execution_episode_tape_v1(tape_bytes, payload, "LP05_REFERENCE_TAPE_ORIGINAL_BYTES")
+    tape = _evidence_canonical_object_v1(tape_bytes)
+    observations = tuple(
+        _project_lp05_original_execution_episode_v1(
+            original, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns,
+            requested_quanta=payload.support_quanta[-1],
+        )
+        for original in tape["episodes"]
+    )
+    return observations, tape["source_rights_ref"], tape["parameter_ref"]
+
+
+def _resolve_lp05_execution_episode_conformance_v1(*, host_binding, store, signed_message):
+    """Return private local diagnostics and abstention after a second original committed read."""
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .execution_science import (
+        ExecutionScienceConformanceContextV1, _assess_execution_science_conformance_v1,
+        fit_execution_fill_quantities_v1,
+    )
+    from .sqlite_reference import SQLiteReferenceAdapterV1
+
+    _native_require(type(host_binding) is EvidenceHostBindingV1 and type(store) is SQLiteReferenceAdapterV1,
+                    "LP05_ORIGINAL_HOST_STORE_REQUIRED")
+    with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        message, payload = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        first = SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(store, host_binding, signed_message)
+        transaction_ref, original_tape = first
+    observations, source_rights_ref, parameter_ref = _reduce_lp05_execution_episode_tape_v1(original_tape, payload)
+    fit = fit_execution_fill_quantities_v1(
+        episodes=tuple(observation._fit_episode_v1() for observation in observations),
+        support_quantum=Decimal(payload.support_quantum_text), support_quanta=payload.support_quanta,
+        horizons_ns=payload.horizons_ns, maximum_work=payload.maximum_work,
+    )
+    context = ExecutionScienceConformanceContextV1(
+        payload=payload, deployment_id=message.deployment_id, transaction_ref=transaction_ref,
+        message_nonce=message.nonce, key_id=message.key_id, generation=message.generation,
+        valid_from_wall_ns=message.valid_from_wall_ns, exclusive_expiry_wall_ns=message.exclusive_expiry_wall_ns,
+        source_rights_ref=source_rights_ref, parameter_ref=parameter_ref,
+    )
+    assessment = _assess_execution_science_conformance_v1(context, fit)
+    result = _LP05ExecutionEpisodeLocalEvidenceV1(
+        message.deployment_id, payload.store_id, payload.tape_record_id, payload.tape_sha256,
+        transaction_ref, message.nonce, message.key_id, message.generation,
+        message.valid_from_wall_ns, message.exclusive_expiry_wall_ns, observations, fit, assessment,
+    )
+    with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        _native_require(SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(
+            store, host_binding, signed_message,
+        ) == first, "LP05_ORIGINAL_TAPE_CHANGED_BEFORE_RETURN")
+        current = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        _native_require(current == (message, payload), "LP05_SOURCE_FENCE_CHANGED_BEFORE_RETURN")
+        return result

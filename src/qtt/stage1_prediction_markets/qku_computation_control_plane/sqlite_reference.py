@@ -264,11 +264,22 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
         a dependency on the not-yet-created assembly grant or store binding.
         """
         _native_require(cls is SQLiteReferenceAdapterV1, "LP03_EXACT_SQLITE_ADAPTER_REQUIRED")
+        from .models import EvidenceStoreBindingV1, _ExecutionEpisodeConformanceStoreRoleV1
+
+        _native_require(type(store_binding) is not EvidenceStoreBindingV1
+                        or store_binding.role is not _ExecutionEpisodeConformanceStoreRoleV1.EXECUTION_EPISODE_CONFORMANCE,
+                        "LP05_NEW_ORIGINAL_DISPOSABLE_STORE_REQUIRED")
         retained = _EvidenceBoundStoreV1(host_binding=host_binding, binding=store_binding,
                                          owned_role_root=owned_role_root)
+        return cls._initialize_bound_adapter_v1(
+            retained, busy_timeout_ms=busy_timeout_ms, max_transaction_attempts=max_transaction_attempts,
+        )
+
+    @classmethod
+    def _initialize_bound_adapter_v1(cls, retained, *, busy_timeout_ms, max_transaction_attempts):
         result = None
         try:
-            _native_require(store_binding.expected_schema_version == REFERENCE_SCHEMA_VERSION_V1,
+            _native_require(retained.binding.expected_schema_version == REFERENCE_SCHEMA_VERSION_V1,
                             "LP03_STORE_SCHEMA_VERSION")
             database = _EvidenceBoundStoreV1._database_path_for_open_v1(retained)
             # Retain the exact object before __init__, including its native
@@ -289,6 +300,72 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
                     "LP03_STORE_INITIALIZATION_CLEANUP_UNPROVEN:" + type(cleanup).__name__) from original
             raise
         return result
+
+    @classmethod
+    def _open_lp05_execution_episode_owner_v1(cls, owned_scratch_root, *, validity_ns, lifecycle=False):
+        """Create the private test host and its newly owned file. No existing database is an input."""
+        from tempfile import mkdtemp
+        from uuid import uuid4
+        from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+        from .input_resolver import _lp05_execution_episode_payload_v1
+        from .models import (
+            EvidenceMessageKindV1, EvidenceOriginV1, EvidenceStoreBindingV1,
+            _ExecutionEpisodeConformanceStoreRoleV1, _LP05_EXECUTION_EPISODE_AUDIENCE_V1,
+            _LP05_EXECUTION_EPISODE_ISSUER_V1, _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1,
+            _LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        )
+
+        _native_require(type(lifecycle) is bool, "LP05_FIXED_FIXTURE_SELECTION_REQUIRED")
+        _native_require(cls is SQLiteReferenceAdapterV1 and type(validity_ns) is int
+                        and 0 < validity_ns <= _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1,
+                        "LP05_EXPLICIT_TEST_VALIDITY_REQUIRED")
+        _native_require(os.name == "nt", "LP05_NATIVE_STORE_CONTAINMENT_UNAVAILABLE")
+        scratch = Path(owned_scratch_root)
+        _native_require(scratch.is_absolute() and scratch.resolve(strict=True) == scratch and scratch.is_dir(),
+                        "LP05_ORIGINAL_SCRATCH_PARENT_REQUIRED")
+        root = Path(mkdtemp(prefix="le", dir=scratch))
+        _native_require(root.parent == scratch and root.resolve(strict=True) == root, "LP05_NEW_DISPOSABLE_ROOT_REQUIRED")
+        role = _ExecutionEpisodeConformanceStoreRoleV1.EXECUTION_EPISODE_CONFORMANCE
+        database = root / (role.value.lower() + ".sqlite3")
+        with database.open("xb"):
+            pass
+        directory_stat, database_stat = root.stat(), database.stat()
+        deployment = "LP05::LOCAL_TEST::" + uuid4().hex
+        store_binding = EvidenceStoreBindingV1(
+            store_id=deployment + "::STORE", role=role, origin=EvidenceOriginV1.SOFTWARE_CONFORMANCE,
+            deployment_id=deployment, experiment_scope=(_LP05_EXECUTION_EPISODE_SUBJECT_V1,),
+            resolved_root_identity=(directory_stat.st_dev, directory_stat.st_ino),
+            database_file_identity=(database_stat.st_dev, database_stat.st_ino),
+            expected_schema_version=REFERENCE_SCHEMA_VERSION_V1, allowed_writer_principal=_LP05_EXECUTION_EPISODE_ISSUER_V1,
+            allowed_reader_purposes=(_LP05_EXECUTION_EPISODE_AUDIENCE_V1,),
+            retention_policy_ref="LP05::LOCAL_TEST::DISPOSABLE", capacity_budget_ref="LP05::LOCAL_TEST::ONE_TAPE",
+            qualification_ref="LP05::LOCAL_TEST::NO_RUNTIME_QUALIFICATION",
+        )
+        start = time.time_ns()
+        payload = _lp05_execution_episode_payload_v1(
+            store_id=store_binding.store_id, capture_cutoff_wall_ns=start, lifecycle=lifecycle,
+        )
+        host = EvidenceHostBindingV1.for_lp05_execution_episode_conformance_v1(
+            store_binding, conformance_payload=payload, valid_from_wall_ns=start,
+            exclusive_expiry_wall_ns=start + validity_ns,
+        )
+        adapter = None
+        try:
+            with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host):
+                retained = _EvidenceBoundStoreV1(host_binding=host, binding=store_binding, owned_role_root=root)
+                adapter = cls._initialize_bound_adapter_v1(retained, busy_timeout_ms=0, max_transaction_attempts=1)
+                signed = EvidenceHostBindingV1._sign_message_v1(
+                    host, kind=EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE,
+                    subject=_LP05_EXECUTION_EPISODE_SUBJECT_V1, audience=_LP05_EXECUTION_EPISODE_AUDIENCE_V1,
+                    generation=1, valid_from_wall_ns=start, exclusive_expiry_wall_ns=start + validity_ns,
+                    payload=safe_json_loads(deterministic_json(payload)),
+                )
+        except BaseException:
+            if adapter is not None:
+                SQLiteReferenceAdapterV1.close(adapter)
+            raise
+        return host, adapter, signed
+
 
     @property
     def availability(self) -> PersistenceAvailabilityV1:
@@ -348,6 +425,156 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
         elif connection is not None:
             connection.close()
         self._availability = PersistenceAvailabilityV1.UNAVAILABLE
+
+    def _lp05_execution_episode_store_row_v1(self, host_binding, signed_message):
+        """Bind one authenticated fixture record to the original configured SQLite owner."""
+        from datetime import UTC, timedelta
+        from .input_resolver import (
+            _lp05_execution_fixture_tape_v1, _verify_lp05_execution_episode_message_v1,
+        )
+        from .models import _ExecutionEpisodeConformanceStoreRoleV1
+
+        _native_require(type(self) is SQLiteReferenceAdapterV1, "LP05_EXACT_REFERENCE_STORE_REQUIRED")
+        binder = getattr(self, "_evidence_store_binding_v1", None)
+        _native_require(type(binder) is _EvidenceBoundStoreV1 and binder.binding.role is
+                        _ExecutionEpisodeConformanceStoreRoleV1.EXECUTION_EPISODE_CONFORMANCE,
+                        "LP05_ORIGINAL_CONFORMANCE_STORE_REQUIRED")
+        _EvidenceBoundStoreV1._require_original_objects_v1(binder, host_binding, self)
+        message, payload = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        _native_require(payload.store_id == binder.binding.store_id and message.deployment_id == binder.binding.deployment_id,
+                        "LP05_EXECUTION_EPISODE_STORE_SCOPE")
+        _native_require(self._active_transaction is None and not self._connection.in_transaction,
+                        "LP05_COMMITTED_READ_REQUIRES_IDLE_STORE")
+
+        transaction_ref = payload.tape_record_id + "::" + message.nonce
+        tape_text = _lp05_execution_fixture_tape_v1(payload).decode("utf-8")
+        canonical = deterministic_json(dict(
+            tape=tape_text, record_id=payload.tape_record_id, transaction_ref=transaction_ref,
+            issuer=message.issuer, key_id=message.key_id, generation=message.generation,
+            deployment_id=message.deployment_id, store_id=payload.store_id,
+        ))
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        effective = epoch + timedelta(microseconds=payload.capture_cutoff_wall_ns // 1000)
+        recorded = epoch + timedelta(microseconds=message.valid_from_wall_ns // 1000)
+        row = (payload.tape_record_id, effective.isoformat(), recorded.isoformat(), message.subject, canonical)
+        return binder, row, transaction_ref
+
+    def _write_lp05_execution_episode_tape_v1(self, host_binding, signed_message) -> None:
+        """Publish the exact original owner commit after a separate readback, once."""
+        from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+        from .input_resolver import _verify_lp05_execution_episode_message_v1
+
+        with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+            binder, row, transaction_ref = SQLiteReferenceAdapterV1._lp05_execution_episode_store_row_v1(
+                self, host_binding, signed_message,
+            )
+            original = (host_binding, signed_message, self, binder, row, transaction_ref)
+            committed = getattr(self, "_lp05_execution_episode_committed_v1", None)
+            if committed is None:
+                connection = self._connection
+                sqlite3.Connection.set_trace_callback(connection, None)
+                sqlite3.Connection.set_authorizer(connection, None)
+                sqlite3.Connection.set_progress_handler(connection, None, 0)
+                begun = False
+                try:
+                    sqlite3.Connection.execute(connection, "BEGIN IMMEDIATE").close()
+                    begun = True
+                    sqlite3.Connection.execute(connection, "INSERT INTO receipt_records VALUES(?,?,?,?,?)", row).close()
+                    _EvidenceBoundStoreV1._require_original_objects_v1(binder, host_binding, self)
+                    _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+                    sqlite3.Connection.execute(connection, "COMMIT").close()
+                    begun = False
+                    self._lp05_execution_episode_committed_v1 = original
+                    committed = original
+                except sqlite3.IntegrityError as exc:
+                    raise PersistenceContractError(ReasonCode.PERSISTENCE_CONFLICT, "LP05_UNIQUE_SYNTHETIC_TAPE") from exc
+                except sqlite3.Error as exc:
+                    raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "LP05_TAPE_COMMIT_UNPROVEN") from exc
+                finally:
+                    if begun and connection.in_transaction:
+                        sqlite3.Connection.execute(connection, "ROLLBACK").close()
+            _native_require(all(left is right for left, right in zip(committed[:4], original[:4], strict=True))
+                            and committed[4:] == original[4:], "LP05_ORIGINAL_SYNTHETIC_COMMIT_CONFLICT")
+            SQLiteReferenceAdapterV1._read_lp05_execution_episode_committed_v1(self, host_binding, binder, row)
+            _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+            self._lp05_execution_episode_publication_v1 = committed
+
+    def _read_lp05_execution_episode_tape_v1(self, host_binding, signed_message) -> tuple[str, bytes]:
+        """Require original publication custody as well as immutable committed bytes."""
+        from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+
+        with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+            binder, expected, transaction_ref = SQLiteReferenceAdapterV1._lp05_execution_episode_store_row_v1(
+                self, host_binding, signed_message,
+            )
+            publication = getattr(self, "_lp05_execution_episode_publication_v1", None)
+            if (publication is None or publication is not self._lp05_execution_episode_committed_v1
+                    or publication[0] is not host_binding or publication[1] is not signed_message
+                    or publication[2] is not self or publication[3] is not binder
+                    or publication[4:] != (expected, transaction_ref)):
+                raise PersistenceContractError(ReasonCode.EVIDENCE_PUBLICATION_UNPROVEN,
+                                               "LP05_ORIGINAL_SYNTHETIC_PUBLICATION_REQUIRED")
+            tape = SQLiteReferenceAdapterV1._read_lp05_execution_episode_committed_v1(
+                self, host_binding, binder, expected,
+            )
+            return transaction_ref, tape
+
+    def _read_lp05_execution_episode_committed_v1(self, host_binding, binder, expected) -> bytes:
+        """Read an exact bounded row from an independent native read-only connection."""
+        import _sqlite3
+        from types import BuiltinFunctionType
+        from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+        from .input_resolver import _verify_lp05_execution_episode_message_v1
+        from .models import _ExecutionEpisodeConformanceStoreRoleV1
+
+        EvidenceHostBindingV1._require_execution_episode_current_v1(host_binding)
+        original = getattr(self, "_lp05_execution_episode_committed_v1", None)
+        _native_require(
+            type(self) is SQLiteReferenceAdapterV1 and type(binder) is _EvidenceBoundStoreV1
+            and binder.binding.role is _ExecutionEpisodeConformanceStoreRoleV1.EXECUTION_EPISODE_CONFORMANCE
+            and original is not None and original[0] is host_binding and original[2] is self
+            and original[3] is binder and original[4] == expected,
+            "LP05_INDEPENDENT_READBACK_ORIGINAL_COMMIT_REQUIRED",
+        )
+        _EvidenceBoundStoreV1._require_original_objects_v1(binder, host_binding, self)
+        _verify_lp05_execution_episode_message_v1(host_binding, original[1])
+        path = Path(self.database_path)
+        _EvidenceBoundStoreV1._assert_opened_database_v1(binder, self)
+        _native_require(type(_sqlite3.connect) is BuiltinFunctionType
+                        and _sqlite3.connect.__module__ == "_sqlite3",
+                        "LP05_NATIVE_COMMITTED_READER_REQUIRED")
+        reader = None
+        try:
+            reader = _sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0, isolation_level=None)
+            cursor = sqlite3.Connection.execute(reader, "PRAGMA database_list")
+            try:
+                databases = sqlite3.Cursor.fetchmany(cursor, 2)
+            finally:
+                sqlite3.Cursor.close(cursor)
+            _native_require(len(databases) == 1 and databases[0][1] == "main"
+                            and Path(databases[0][2]) == path and reader is not self._connection,
+                            "LP05_INDEPENDENT_READBACK_STORE_IDENTITY")
+            cursor = sqlite3.Connection.execute(reader,
+                "SELECT record_id, effective_at, recorded_at, aggregate_id, payload_json FROM receipt_records "
+                "WHERE record_id=? AND length(CAST(payload_json AS BLOB))=?",
+                (expected[0], len(expected[-1].encode("utf-8"))),
+            )
+            try:
+                actual = sqlite3.Cursor.fetchmany(cursor, 2)
+            finally:
+                sqlite3.Cursor.close(cursor)
+        except sqlite3.Error as exc:
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "LP05_TAPE_READBACK_FAILED") from exc
+        finally:
+            if reader is not None:
+                sqlite3.Connection.close(reader)
+        _EvidenceBoundStoreV1._require_original_objects_v1(binder, host_binding, self)
+        if len(actual) != 1 or actual[0] != expected:
+            raise PersistenceContractError(ReasonCode.EVIDENCE_PUBLICATION_UNPROVEN,
+                                           "LP05_COMMITTED_CANONICAL_TAPE_MISSING_OR_CHANGED")
+        envelope = _payload_mapping(actual[0][-1], "LP05 committed original")
+        return envelope["tape"].encode("utf-8")
+
 
     def _evidence_bootstrap_assembly_v1(self, operation):
         """Closed CONTROL transaction. It cannot accept caller SQL or members."""
