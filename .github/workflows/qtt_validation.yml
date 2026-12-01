@@ -1,72 +1,61 @@
-name: QTT Validation
+name: LP06 Shard 8 Pilot
 
 on:
-  pull_request:
   workflow_dispatch:
-    inputs:
-      full_validation:
-        description: Run the full validation suite
-        required: true
-        default: true
-        type: boolean
-  push:
-    branches:
-      - main
 
 permissions:
   contents: read
+  actions: read
 
 env:
-  QTT_FORCE_FULL_VALIDATION: ${{ github.event_name == 'workflow_dispatch' && inputs.full_validation && '1' || '0' }}
+  LP06_SHARD8_BASELINE: 980c8ba12a9caf1e7aedc919518b92bcae4f34ee
+  LP06_SHARD8_TREE: 81aa6afadf7a28c6c1b939fd8aa42e986cca89eb
+  QTT_FORCE_FULL_VALIDATION: '1'
 
 jobs:
-  validation_shards:
-    name: Validation Shard (${{ matrix.group }})
+  shard8:
+    name: Shard 8 Pilot (${{ matrix.group }})
+    if: ${{ github.ref == 'refs/heads/ci-pilot-lp06-shard8-36' && github.run_attempt == '1' }}
     runs-on: windows-2025
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
-    timeout-minutes: ${{ matrix.phase == 'pytest-shard-8' && 300 || 90 }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - phase: fast-preflight
-            group: fast-preflight
-          - phase: deterministic-validators-a
-            group: tools-generated-artifacts-a
-          - phase: deterministic-validators-b
-            group: tools-generated-artifacts-b
-          - phase: deterministic-validators-c
-            group: tools-generated-artifacts-c
-          - phase: pytest-shard-1
-            group: tools-core
-          - phase: pytest-shard-2
-            group: tools-authority-boundary
-          - phase: pytest-shard-3
-            group: pr168-rp-core
-          - phase: pytest-shard-4
-            group: pr168-rp-evidence
-          - phase: pytest-shard-5
-            group: pr168-rp-quantum
-          - phase: pytest-shard-6
-            group: pr168-rp-dag-no-orphan
-          - phase: pytest-shard-7
-            group: repo-wide-integrity-a
-          - phase: pytest-shard-8
-            group: repo-wide-integrity-b
-          - phase: post-validation
-            group: repo-wide-integrity
+        group:
+          - qku-remainder
+          - input-1
+          - input-2
+          - input-3
+          - review-1
+          - review-2
+          - review-3
 
     steps:
-      - name: Check out repository
+      - name: Check out experiment source
         uses: actions/checkout@v4
         env:
           GIT_CONFIG_COUNT: '1'
           GIT_CONFIG_KEY_0: core.autocrlf
           GIT_CONFIG_VALUE_0: 'false'
-        with: &checkout_full
+        with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Stage experiment helper and switch to protected baseline
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$LP06_SHARD8_BASELINE" refs/remotes/origin/main
+          test "$(git rev-parse "$LP06_SHARD8_BASELINE^{tree}")" = "$LP06_SHARD8_TREE"
+          scratch="$(cygpath -u "$RUNNER_TEMP")"
+          cp .github/workflows/lp06_shard8_pilot.py "$scratch/lp06_shard8_pilot.py"
+          git -c core.autocrlf=false switch -C main "$LP06_SHARD8_BASELINE"
+          test "$(git rev-parse HEAD)" = "$LP06_SHARD8_BASELINE"
+          test -z "$(git status --porcelain --untracked-files=all)"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -75,224 +64,87 @@ jobs:
 
       - name: Restore pip download cache
         uses: actions/cache@v4
-        with: &pip_cache
+        with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-python-3.14.6-pip-pytest-9.1.1-${{ hashFiles('.github/workflows/qtt_validation.yml') }}
           restore-keys: |
             ${{ runner.os }}-python-3.14.6-pip-pytest-9.1.1-
 
-      - name: Install test dependency
-        id: install
+      - name: Install baseline test dependencies
         env:
           PIP_CACHE_DIR: ~/.cache/pip
-        run: &install_pytest |
+        run: |
           python -m pip install pytest==9.1.1
           python -m pip install --only-binary=:all: --no-deps --index-url https://pypi.org/simple websockets==17.0.1 cryptography==50.0.1 cffi==2.1.1 pycparser==3.0 fido2==2.2.1
 
-      - name: Run validation shard
-        if: ${{ matrix.phase != 'pytest-shard-8' }}
-        run: &validation_shard_command >
-          python -B tools/run_validation_gates.py
-          --phase ${{ matrix.phase }}
-          --timing-report .tmp/qtt-validation-timing/${{ matrix.phase }}.json
-          --router-report .tmp/qtt-validation-router/${{ matrix.phase }}.json
-
-      - name: Run validation shard 8
-        if: ${{ matrix.phase == 'pytest-shard-8' }}
-        timeout-minutes: 270
-        run: *validation_shard_command
-
-      - name: Record native phase outcome
-        if: ${{ always() && steps.install.outcome == 'success' }}
+      - name: Run and attest the assigned original shard coverage
         env:
-          VALIDATION_PHASE: ${{ matrix.phase }}
+          PILOT_GROUP: ${{ matrix.group }}
         run: |
-          python -B - <<'PY'
-          import os
-          import re
-          import tempfile
-          from collections import Counter
-          from pathlib import Path
+          set -euo pipefail
+          scratch="$(cygpath -u "$RUNNER_TEMP")"
+          python -B "$scratch/lp06_shard8_pilot.py" run "$PILOT_GROUP" "$scratch/lp06-shard8-evidence"
 
-          from tools.validation_reliability import (
-              CommandExecutionReceiptV1, ValidationCompletionReceiptV1, _nested_pytest_command, _read_evidence_json,
-              _require_direct_regular_evidence_file, command_receipt_file_indexes,
-              command_terminal_custody_proven, validate_published_completion_receipt,
-          )
-
-          phase = os.environ["VALIDATION_PHASE"]
-          parents = {Path(os.environ["SystemDrive"] + "/qttv"), Path(tempfile.gettempdir()) / "qttv"}
-          matches = []
-          for parent in parents:
-              for directory in parent.glob("run_*.evidence"):
-                  if not re.fullmatch(r"run_\d{8}T\d{12}Z_\d+_\d+\.evidence", directory.name):
-                      continue
-                  record = _read_evidence_json(directory, "run.json")
-                  paths = record["paths"]
-                  if record["phase"] == phase and Path(paths["repo_root"]) == Path.cwd():
-                      if (directory.name != record["run_id"] + ".evidence" or paths["run_id"] != record["run_id"]
-                              or Path(paths["evidence_root"]) != directory):
-                          raise SystemExit("Validation run identity mismatch")
-                      target = Path(paths["cleanup_target"])
-                      if target.parent != parent or target != Path(paths["process_root"]):
-                          raise SystemExit("Unexpected native cleanup target")
-                      matches.append((directory, record["run_id"], target))
-          if len(matches) != 1:
-              raise SystemExit("Expected one original evidence directory for this phase")
-          directory, run_id, target = matches[0]
-          receipt = ValidationCompletionReceiptV1(**_read_evidence_json(directory, "completion.json"))
-          validate_published_completion_receipt(directory, receipt)
-          cleanup = _read_evidence_json(directory, "cleanup.json")
-          if (receipt.run_id != run_id or receipt.phase != phase or cleanup["run_id"] != run_id
-                  or Path(cleanup["cleanup_target"]) != target
-                  or cleanup["cleanup_state"] != receipt.process_root_cleanup_state):
-              raise SystemExit("Validation completion and cleanup receipts disagree")
-          print(f"QTT_HOSTED_COMPLETION phase={phase} run={run_id} planned={receipt.command_count_planned} "
-                f"started={receipt.command_count_started} completed={receipt.command_count_completed} "
-                f"first_failed={receipt.first_failed_command_index_or_null} exit={receipt.terminal_native_exit_code} "
-                f"state={receipt.final_state} text={receipt.text_integrity_preflight_state} "
-                f"cleanup={receipt.process_root_cleanup_state.split(':', 1)[0]}")
-          if receipt.final_state != "PASS" or receipt.command_count_planned == 0:
-              raise SystemExit("The phase has no passing native completion")
-          try:
-              target.lstat()
-          except FileNotFoundError:
-              pass
-          else:
-              raise SystemExit("The completed phase retained its process root")
-          indexes = command_receipt_file_indexes(directory)
-          if indexes != tuple(range(1, receipt.command_count_completed + 1)):
-              raise SystemExit("The published command receipt roster differs from completion")
-          nested = list(directory.glob("nested-pytest-*"))
-          expected_nested, observed_nested = Counter(), Counter()
-          sizes = {"stdout": 0, "stderr": 0}
-          for folder in (directory, *nested):
-              outer = folder == directory
-              if not outer and (folder.is_symlink() or folder.is_junction() or
-                                not re.fullmatch(r"nested-pytest-\d+-\d+", folder.name) or
-                                command_receipt_file_indexes(folder) != (1,)):
-                  raise SystemExit("Unexpected nested receipt directory")
-              for index in indexes if outer else (1,):
-                  cmd = CommandExecutionReceiptV1(**_read_evidence_json(folder, f"command-{index}.json"))
-                  terminal = (command_terminal_custody_proven(cmd) if outer else
-                              cmd.termination_state == "DELEGATED_TO_AUTHENTICATED_OUTER;PIPES:EOF")
-                  if (not terminal or cmd.run_id != run_id or cmd.command_index != index or cmd.pid is None
-                          or cmd.phase != (phase if outer else "nested-pytest") or Path(cmd.cwd) != Path.cwd()
-                          or cmd.native_exit_code != 0 or cmd.failure_class is not None):
-                      raise SystemExit("A native command receipt lacks successful terminal custody")
-                  if outer:
-                      child_argv = _nested_pytest_command(cmd.argv, Path(cmd.cwd))
-                      if child_argv is not None:
-                          expected_nested[child_argv] += 1
-                  else:
-                      observed_nested[tuple(cmd.argv)] += 1
-                  for stream in sizes:
-                      path, info = _require_direct_regular_evidence_file(folder, f"command-{index}.{stream}.bin")
-                      if Path(getattr(cmd, stream + "_path")) != path or getattr(cmd, stream + "_byte_count") != info.st_size:
-                          raise SystemExit("A native stream differs from its receipt")
-                      sizes[stream] += info.st_size
-          if expected_nested != observed_nested:
-              raise SystemExit("Published nested command receipts differ from the supervised helper commands")
-          print(f"QTT_HOSTED_NATIVE_VERIFIED phase={phase} commands={len(indexes)} nested={len(nested)} "
-                f"stdout_bytes={sizes['stdout']} stderr_bytes={sizes['stderr']} process_root_absent=true")
-          PY
-
-      - name: Upload validation timing artifact
+      - name: Retain shard evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: validation-timing-${{ matrix.phase }}
-          path: .tmp/qtt-validation-timing/${{ matrix.phase }}.json
+          name: lp06-shard8-${{ matrix.group }}
+          path: ${{ runner.temp }}/lp06-shard8-evidence
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Upload validation router artifact
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: validation-router-${{ matrix.phase }}
-          path: .tmp/qtt-validation-router/${{ matrix.phase }}.json
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 7
-
-  validation:
-    name: Validation Gates
+  reconciliation:
+    name: Shard 8 Pilot Reconciliation
+    if: ${{ always() && github.ref == 'refs/heads/ci-pilot-lp06-shard8-36' && github.run_attempt == '1' }}
+    needs: [shard8]
     runs-on: ubuntu-latest
-    needs:
-      - validation_shards
-    if: ${{ always() }}
-    timeout-minutes: 90
+    timeout-minutes: 15
 
     steps:
-      - name: Check out repository
+      - name: Check out experiment source
         uses: actions/checkout@v4
-        with: *checkout_full
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Stage experiment helper and verify baseline
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$LP06_SHARD8_BASELINE" refs/remotes/origin/main
+          test "$(git rev-parse "$LP06_SHARD8_BASELINE^{tree}")" = "$LP06_SHARD8_TREE"
+          cp .github/workflows/lp06_shard8_pilot.py "$RUNNER_TEMP/lp06_shard8_pilot.py"
+          git switch -C main "$LP06_SHARD8_BASELINE"
+          test "$(git rev-parse HEAD)" = "$LP06_SHARD8_BASELINE"
+          test -z "$(git status --porcelain --untracked-files=all)"
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.14.6'
 
-      - name: Download validation shard artifacts
+      - name: Download all shard evidence
         uses: actions/download-artifact@v4
         with:
-          pattern: validation-*
-          path: .tmp/qtt-validation-artifacts
+          pattern: lp06-shard8-*
+          path: ${{ runner.temp }}/lp06-shard8-artifacts
 
-      - name: Aggregate validation shard artifacts
-        run: >
-          python -B tools/validate_pr169_val1.py
-          --repo-root .
-          --artifact-root .tmp/qtt-validation-artifacts
-
-      - name: Verify AtomicRows bundle materialized and SHA absent
-        run: |
-          test -f docs/master_plan/atomic_rows/AtomicRows.bundle.jsonl
-          test ! -e docs/master_plan/atomic_rows/AtomicRows.bundle.sha256
-          python - <<'PY'
-          from pathlib import Path
-
-          rows = Path("docs/master_plan/atomic_rows/AtomicRows.bundle.jsonl").read_text(
-              encoding="utf-8"
-          ).splitlines()
-          if len(rows) != 4183:
-              raise SystemExit(f"expected 4183 AtomicRows rows, got {len(rows)}")
-          PY
-
-      - name: Report changed-area validation scope
-        run: python -B tools/changed_area_validation_router.py --repo-root . --report-out .tmp/qtt-validation-router/validation-gates.json
-
-      - name: Fail closed unless every phase succeeded
+      - name: Reconcile coverage, custody, and GitHub timing
+        if: ${{ always() }}
         env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python - <<'PY'
-          import json
-          import os
-          import sys
+          python -B "$RUNNER_TEMP/lp06_shard8_pilot.py" reconcile \
+            "$RUNNER_TEMP/lp06-shard8-artifacts" "$RUNNER_TEMP/lp06-shard8-reconciliation" "$GITHUB_WORKSPACE"
 
-          router_report = ".tmp/qtt-validation-router/validation-gates.json"
-          with open(router_report, encoding="utf-8") as handle:
-              router = json.load(handle)
-          print("required_jobs=" + ",".join(router["required_jobs"]))
-          print("full_validation_required=" + str(router["full_validation_required"]))
-          print("full_validation_reason=" + router["full_validation_reason"])
-          print("skipped_validator_count=" + str(len(router["skipped_validators"])))
-
-          needs = json.loads(os.environ["NEEDS_JSON"])
-          failures = []
-          for job_id, data in sorted(needs.items()):
-              result = data.get("result")
-              print(f"{job_id}: {result}")
-              if result != "success":
-                  failures.append(f"{job_id}={result}")
-          if failures:
-              print(
-                  "Validation phase failure(s): " + ", ".join(failures),
-                  file=sys.stderr,
-              )
-              raise SystemExit(1)
-          print("All validation phase jobs succeeded.")
-          PY
+      - name: Retain reconciliation
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lp06-shard8-reconciliation
+          path: ${{ runner.temp }}/lp06-shard8-reconciliation
+          if-no-files-found: warn
+          retention-days: 7
