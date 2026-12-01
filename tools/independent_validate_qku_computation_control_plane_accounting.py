@@ -8,6 +8,7 @@ import base64
 from collections import Counter
 from copy import deepcopy
 from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+from fractions import Fraction
 import json
 from pathlib import Path
 import sys
@@ -34,7 +35,7 @@ PACKAGE = REPO_ROOT / "src" / "qtt" / "stage1_prediction_markets" / "qku_computa
 EXPECTED_PRODUCTION = (
     "context.py", "economic_math.py", "receipts.py", "persistence.py", "migrations.py",
     "outbox.py", "transaction.py", "idempotency.py", "rollback.py", "accounting.py",
-    "lifecycle.py", "sqlite_reference.py",
+    "lifecycle.py", "sqlite_reference.py", "portfolio_economics.py",
 )
 PROHIBITED = ("decimal_math.py", "execution.py", "accounting_tca_adapter.py", "telemetry.py", "sqlite_runtime.py")
 EXPECTED_MATH_IDS = tuple(f"MATH-{value}" for value in range(26, 39))
@@ -948,10 +949,56 @@ def _semantic_repair_closure(
         failures.append("central accounting matrix lacks compact residual semantic coverage")
 
 
+def _check_portfolio_economics(failures: list[str]) -> None:
+    """Independently reconstruct the finite portfolio and fractional tail reference cases."""
+    path = PACKAGE / "portfolio_economics.py"
+    try:
+        source = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError) as exc:
+        failures.append(f"LP06 economic owner unavailable: {exc}")
+        return
+    roots = {
+        "EconomicDecisionKernelV1", "BranchCashflowScenarioPackV1", "NetCashLCBAndNoTradePackV1",
+        "PortfolioExposureAndSizingPackV1", "ForwardActionValuePackV1",
+    }
+    defined = {node.name for node in source.body if isinstance(node, ast.ClassDef)}
+    if missing := roots - defined:
+        failures.append(f"LP06 economic roots missing: {sorted(missing)}")
+
+    # The incumbent receives 2 or owes 1. Activating both children incurs one
+    # shared cost of 8 in either scenario, even though each child alone gains.
+    means = {}
+    for a in (0, 1):
+        for b in (0, 1):
+            up = 2 + 3 * a + 2 * b - 8 * a * b
+            down = -1 + a + 2 * b - 8 * a * b
+            means[a, b] = Fraction(3 * up + 2 * down, 5)
+    if means != {(0, 0): Fraction(4, 5), (0, 1): Fraction(14, 5), (1, 0): 3, (1, 1): -3}:
+        failures.append("LP06 nonlinear joint scenario reference differs")
+    for capacity, incumbent_reserved, expected in ((9, 0, (1, 0)), (3, 0, (0, 0)), (9, 10, None)):
+        feasible = [pair for pair in means if incumbent_reserved + 4 * sum(pair) <= capacity]
+        best = max(feasible, key=means.__getitem__, default=None)
+        if best != expected:
+            failures.append("LP06 joint capacity or incumbent feasibility reference differs")
+        if len(feasible) > 1 and min(means[best] - means[other] for other in feasible if other != best) <= Fraction(1, 10):
+            failures.append("LP06 reference winner does not clear the strict switching hurdle")
+
+    # Independent expected shortfall via the convex variational expression,
+    # including the fractional boundary of the worst ten percent of the mass.
+    outcomes = ((9, Fraction(1, 20)), (3, Fraction(1, 4)), (0, Fraction(7, 10)))
+    expected_shortfall = min(
+        threshold + 10 * sum(weight * max(loss - threshold, 0) for loss, weight in outcomes)
+        for threshold, _ in outcomes
+    )
+    if expected_shortfall != 6:
+        failures.append("LP06 weighted expected-shortfall reference differs")
+
+
 def main() -> int:
     failures: list[str] = []
     receipt_rows: tuple[IndependentMathRowEvidenceV1, ...] = ()
     _source_safety(failures)
+    _check_portfolio_economics(failures)
     try:
         policies = _archive_rows(PACKAGE / "parameter_policy.py", "_ST12C_POLICY_ARCHIVE_B85")
         bindings = _archive_rows(PACKAGE / "parameter_policy.py", "_ST12C_BINDING_ARCHIVE_B85")

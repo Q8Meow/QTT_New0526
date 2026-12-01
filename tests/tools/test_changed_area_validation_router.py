@@ -253,6 +253,7 @@ def test_qku_shared_integration_paths_use_the_exact_allowlists() -> None:
                 *inventory.S1_PLUGIN_PACKAGE_CURRENTIZATION_ALLOWED_EXACT_PATHS,
                 inventory.S1_LP04_PROBABILITY_MODEL_PATH,
                 inventory.S1_LP05_EXECUTION_SCIENCE_PATH,
+                inventory.S1_LP06_PORTFOLIO_ECONOMICS_PATH,
             )
         )
     for path in inventory.QKU_ALLOWED_EXACT_PATHS:
@@ -273,6 +274,13 @@ def test_qku_shared_integration_paths_use_the_exact_allowlists() -> None:
         "pytest_shard_8_qku_computation_control_plane_pytest",
     } <= set(result.classified_files[execution_science_path])
     assert execution_science_path not in result.unknown_files
+    portfolio_path = inventory.S1_LP06_PORTFOLIO_ECONOMICS_PATH
+    assert {
+        "independent_validate_qku_computation_control_plane_accounting",
+        "pytest_shard_8_qku_computation_control_plane_pytest",
+    } <= set(result.classified_files[portfolio_path])
+    assert portfolio_path not in result.unknown_files
+    assert portfolio_path + ".copy" not in router.QKU_ALLOWED_EXACT_PATHS
     for nearby_path in (execution_science_path + ".copy", "src/qtt/pretrade/execution_science.py"):
         assert nearby_path not in router.QKU_ALLOWED_EXACT_PATHS
     conditional_package_path = (

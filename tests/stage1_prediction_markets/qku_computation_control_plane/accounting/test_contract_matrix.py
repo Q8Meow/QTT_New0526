@@ -1289,6 +1289,7 @@ def test_accounting_contract_matrix(case) -> None:
 
     slug = case.control_slug
     if slug == "capital-and-reserves":
+        _assert_lp06_portfolio_decision_and_campaign()
         value = AccountingAndTCAServiceV1.deployable_capital(
             settled_spendable_cash=_amount("100.00"), reserve_cash_floor=_amount("10.00"),
             owner_protected_cash=_amount("5.00"), quarantined_capital=_amount("3.00"),
@@ -5372,3 +5373,515 @@ def _assert_f14_composition_prefixes():
                 assert out['committed_stage'] == stage and out['runtime_effect_authorized'] is False
                 accepted += 1
     assert (checked,accepted) == (1920,16)
+
+
+def _assert_lp06_portfolio_decision_and_campaign() -> None:
+    from fractions import Fraction
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import portfolio_economics as econ
+
+    cash = Fraction
+    funding = dict(
+        settled_spendable=_amount("100.00"), reserve_floor=_amount("50.00"),
+        owner_protected=_amount("2.00"), quarantined=_amount("1.00"),
+        reconciliation=ReconciliationStateV1.RECONCILED,
+    )
+    original_reservation = econ.FundingReservationV1("open-order", _amount("10.00"), False)
+    already_deducted = econ.FundingReservationV1("older-open-order", _amount("12.00"), True)
+    reserve_rows = (original_reservation, original_reservation, already_deducted)
+    assert econ.derive_portfolio_deployable_cash_v1(**funding, reservations=reserve_rows) == 37
+    with pytest.raises(ComputationControlPlaneError, match="same economic obligation"):
+        econ.derive_portfolio_deployable_cash_v1(**funding, reservations=(
+            *reserve_rows, replace(original_reservation, deducted_from_free_cash=True),
+        ))
+    obligations = ("held-position", "resting-order-reservation", "pending-settlement")
+    context = econ.PortfolioEconomicsContextV2(
+        "fixture-context", "fixture-input-lock", "KALSHI_US_DCM_DIRECT", "USD", "PROJECTED_EXECUTABLE",
+        60_000_000_000, ("finite-law", "dependence", "preregistration", "fresh-price", "fresh-fill",
+                         "fresh-model", "reentry-policy", "position-partial", "position-closed", "size-family-a"),
+        evaluated_at_ns=100,
+    )
+    axes = tuple((
+        econ.PortfolioActionV1(f"{axis}0", econ.PortfolioActionKindV1.NO_TRADE, 0, False),
+        econ.PortfolioActionV1(f"{axis}1", econ.PortfolioActionKindV1.ENTER, 4, True, f"enter-{axis}"),
+    ) for axis in ("a", "b"))
+    scenarios = (
+        econ.JointScenarioV1("up", cash(3, 5)),
+        econ.JointScenarioV1("down", cash(2, 5)),
+    )
+    kind = econ.PortfolioConstraintKindV1
+    constraints = tuple(econ.PortfolioConstraintV1(
+        item.value, item, "fixture-funding-scope", unit, cash(0), cash(limit), "fixture-risk-bound",
+    ) for item, unit, limit in (
+        (kind.CASH_TOTAL, "USD", 9), (kind.CASH_PARTITION_TIME_SCENARIO, "USD", 9),
+        (kind.TRADE_WORST_LOSS, "USD", 9), (kind.CAMPAIGN_WORST_LOSS, "USD", 19),
+        (kind.EXPOSURE, "CONTRACT", 12), (kind.CAPACITY, "CONTRACT", 12),
+        (kind.RATE, "COMMAND", 4), (kind.MARKET_COUNT, "MARKET", 2),
+    ))
+    entry = econ.EconomicComponentClassV1.ENTRY
+    settle = econ.EconomicComponentClassV1.SETTLEMENT
+    fee = econ.EconomicComponentClassV1.DIRECT
+    price = econ.EconomicComponentClassV1.PRICE
+
+    def component(identity, cls, amount, ref="fixture-receipt", *, embedded=False):
+        return econ.EconomicComponentLineV2(identity, cls, cash(amount), (ref,), embedded)
+
+    def choice(names, payouts, locked, markets):
+        branches = tuple(econ.ActionScenarioInputV1(
+            scenario.scenario_id,
+            (component("entry", entry, -7), component("settlement", settle, value + 8),
+             component("fee", fee, 1, "fee-receipt"), component("fee", fee, 1, "fee-bill"),
+             component("embedded-price", price, 2, embedded=True)),
+            (econ.CapitalLockKnotV1(0, cash(locked)), econ.CapitalLockKnotV1(context.horizon_ns, cash(1))),
+            obligations,
+        ) for scenario, value in zip(scenarios, payouts, strict=True))
+        values = (locked, locked, max(0, -min(payouts)), max(0, -min(payouts)),
+                  4 * markets, 4 * markets, markets, markets)
+        return econ.PortfolioChoiceInputV1(
+            names, branches, tuple((bound.constraint_id, cash(value))
+                                   for bound, value in zip(constraints, values, strict=True)),
+        )
+
+    # Independently reconstructed full joint table from the v3.11 finite-grid reference.
+    choices = (
+        choice(("a0", "b0"), (2, -1), 2, 0),
+        choice(("a0", "b1"), (4, 1), 4, 1),
+        choice(("a1", "b0"), (5, 0), 5, 1),
+        choice(("a1", "b1"), (-1, -6), 7, 2),
+    )
+    projection = econ.JointDecisionPolynomialProjectionV36(
+        context, scenarios, axes, choices, constraints, choices[0].choice, obligations,
+        True, True, True, cash(1, 10), 4, 10_000_000, exact_distribution_ref="finite-law",
+    )
+    evaluate = econ.evaluate_portfolio_economics_v1
+    state = econ.PortfolioDecisionStateV1
+    result = evaluate(projection)
+    assert result.no_effect_flags is context.no_effect_flags
+    assert result.comparison.state is state.CANDIDATE_NO_EFFECT
+    assert result.comparison.selected_choice == ("a1", "b0")
+    assert tuple(record.expected_net_cash for record in result.forward_values.values) == (
+        cash(4, 5), cash(14, 5), cash(3), cash(-3),
+    )
+    selected = result.forward_values.values[2]
+    assert selected.worst_pairwise_lcb is None
+    assert (selected.worst_alternative_margin, selected.robust_opportunity_power,
+            selected.expected_capital_time_cash_seconds) == (cash(1, 5), cash(1, 300), cash(300))
+    assert selected.probability_positive_incremental_cash == 1
+    assert selected.expected_incremental_cash_over_no_trade == cash(11, 5)
+    assert selected.alpha_survival_ratio == 1
+    baseline = result.cashflows.branches_by_choice[0][1][0]
+    assert (baseline.projected_net_cash, baseline.explicit_costs) == (cash(2), cash(1))
+    assert tuple(line.evidence_refs for line in baseline.components if line.component_class is fee) == (
+        ("fee-bill", "fee-receipt"),
+    )
+    assert baseline.obligation_refs == tuple(sorted(obligations))
+    assert baseline.capital_lock[-1].locked_cash == 1
+    ir = result.forward_values.comparator_ir
+    assert ir.state is econ.PortfolioQuantumIRStateV1.EXACT_BACKEND_NEUTRAL
+    objective = ir.polynomials[0]
+    assert (objective.unit, objective.scale, objective.lower_encoded, objective.upper_encoded) == ("USD", 5, -15, 15)
+    assert dict(objective.terms) == {(): 4, ("a1",): 11, ("b1",): 10, ("a1", "b1"): -40}
+    assert ir.baseline_choice == choices[0].choice and ir.original_feasibility_recheck_required
+    assert econ._weighted_shortfall(
+        (cash(9), cash(3), cash(0)), (cash(1, 20), cash(1, 4), cash(7, 10)), cash(9, 10),
+    ) == 6
+
+    cash_limited = (replace(constraints[0], upper=cash(3)), *constraints[1:])
+    assert evaluate(replace(projection, constraints=cash_limited, exact_distribution_ref=None)).comparison.state is (
+        state.NO_TRADE_ONLY_INCUMBENT_FEASIBLE
+    )
+    breach = (replace(constraints[0], upper=cash(1)), *constraints[1:])
+    safe_hold = evaluate(replace(projection, constraints=breach))
+    assert safe_hold.comparison.state is state.SAFE_HOLD_BASELINE_CONSTRAINT_BREACH
+    assert safe_hold.exposure.current_obligation_refs == obligations
+    regional_limit = econ.PortfolioConstraintV1(
+        "specific-funding-pool", kind.CASH_PARTITION_TIME_SCENARIO, "funding-pool-b", "USD",
+        cash(0), cash(2), "funding-pool-b-reconciliation",
+    )
+    regional = evaluate(replace(
+        projection, constraints=(*constraints, regional_limit),
+        choices=tuple(replace(row, resource_values=(*row.resource_values, (
+            regional_limit.constraint_id, cash(3 if row.choice[0] == "a1" else 1),
+        ))) for row in choices),
+    ))
+    assert regional.comparison.selected_choice == choices[1].choice
+    assert regional.exposure.choices[2].failures == ("specific-funding-pool",)
+    for mutation in ({"cash_state_known": False}, {"risk_state_known": False}, {"custody_known": False}):
+        blocked = evaluate(replace(projection, **mutation))
+        assert blocked.comparison.state is state.NO_TRADE_HARD_INPUT_UNAVAILABLE
+        assert blocked.comparison.reasons
+        assert blocked.exposure.current_obligation_refs == obligations
+    assert evaluate(replace(projection, maximum_choices=3)).comparison.state is state.NO_TRADE_SEARCH_INCOMPLETE
+    assert evaluate(replace(projection, deadline_monotonic_ns=1)).comparison.selected_choice == choices[0].choice
+    tied = evaluate(replace(projection, cash_hurdle=cash(1, 5)))
+    assert tied.comparison.state is state.NO_TRADE
+
+    expensive = replace(choices[2], branches=tuple(replace(branch, components=(
+        *branch.components, component("new-fee", fee, 1),
+    )) for branch in choices[2].branches))
+    changed = evaluate(replace(projection, choices=(*choices[:2], expensive, choices[3])))
+    assert changed.comparison.selected_choice == choices[1].choice
+    bad_branch = choices[0].branches[0]
+    with pytest.raises(ComputationControlPlaneError, match="conflicting representations"):
+        evaluate(replace(projection, choices=(replace(choices[0], branches=(
+            replace(bad_branch, components=(*bad_branch.components, component("fee", fee, 2))),
+            choices[0].branches[1],
+        )), *choices[1:])))
+    with pytest.raises(ComputationControlPlaneError, match="currency or basis"):
+        evaluate(replace(projection, choices=(replace(choices[0], branches=(
+            replace(bad_branch, components=(replace(bad_branch.components[0], currency="EUR"), *bad_branch.components[1:])),
+            choices[0].branches[1],
+        )), *choices[1:])))
+    with pytest.raises(ComputationControlPlaneError, match="exact canonical Cartesian"):
+        evaluate(replace(projection, choices=choices[:3]))
+    with pytest.raises(ComputationControlPlaneError, match="must carry every incumbent"):
+        evaluate(replace(projection, choices=(replace(choices[0], branches=(
+            replace(bad_branch, obligation_refs=obligations[:1]), choices[0].branches[1],
+        )), *choices[1:])))
+
+    for repetitions, expected_state in ((1000, state.NO_TRADE_UNBOUNDED_LOWER), (5000, state.CANDIDATE_NO_EFFECT)):
+        sample = econ.PairedActionSamplesV1(
+            context.input_lock_id, "dependence", "preregistration",
+            tuple(f"draw-{index}" for index in range(repetitions)),
+            tuple(row.choice for row in choices), ((cash(4, 5), cash(14, 5), cash(3), cash(-3)),) * repetitions,
+            101,
+        )
+        paired = evaluate(replace(projection, exact_distribution_ref=None, paired_samples=sample))
+        assert paired.comparison.state is expected_state
+        if repetitions == 5000:
+            assert paired.comparison.finite_order_rank == 3
+            assert paired.forward_values.values[2].worst_pairwise_lcb == cash(1, 5)
+            intervals = {(row.left, row.right): (row.lower, row.upper) for row in paired.comparison.comparisons}
+            assert all(intervals[(right, left)] == (-upper, -lower)
+                       for (left, right), (lower, upper) in intervals.items())
+    hold = econ.PortfolioActionV1("a2", econ.PortfolioActionKindV1.HOLD, 0, False)
+    aliased = evaluate(replace(
+        projection, axes=((*axes[0], hold), axes[1]), maximum_choices=6,
+        choices=(*choices, replace(choices[0], choice=("a2", "b0")), replace(choices[1], choice=("a2", "b1"))),
+    ))
+    assert (("a0", "b0"), ("a2", "b0")) in aliased.comparison.equivalent_choices
+    third_axis = (
+        econ.PortfolioActionV1("c0", econ.PortfolioActionKindV1.NO_TRADE, 0, False),
+        econ.PortfolioActionV1("c1", econ.PortfolioActionKindV1.ENTER, 1, True, "enter-c"),
+    )
+    third_choices = []
+    for row in choices:
+        third_choices.append(replace(row, choice=(*row.choice, "c0")))
+        branches = tuple(replace(branch, components=(*branch.components, component("third", fee, 1)))
+                         for branch in row.branches) if row.choice == ("a1", "b1") else row.branches
+        third_choices.append(replace(row, choice=(*row.choice, "c1"), branches=branches))
+    higher_order = evaluate(replace(
+        projection, axes=(*axes, third_axis), choices=tuple(third_choices), maximum_choices=8,
+        baseline_choice=(*projection.baseline_choice, "c0"),
+    ))
+    assert higher_order.forward_values.comparator_ir.state is econ.PortfolioQuantumIRStateV1.UNAVAILABLE_HIGHER_ORDER
+    assert higher_order.forward_values.comparator_ir.polynomials == ()
+    smaller = replace(axes[0][1], size_family_ref="size-family-a")
+    larger = replace(smaller, action_id="a3", quantity_quanta=6)
+    sized = evaluate(replace(
+        projection, axes=((axes[0][0], smaller, larger), axes[1]), maximum_choices=6,
+        choices=(*choices, choice(("a3", "b0"), (2, 0), 6, 1), choice(("a3", "b1"), (1, -7), 8, 2)),
+    ))
+    marginal = sized.forward_values.marginal_sizes[0]
+    assert (marginal.smaller_choice, marginal.larger_choice, marginal.expected_incremental_cash,
+            marginal.comparison_lower_cash, marginal.expected_incremental_capital_time) == (
+        choices[2].choice, ("a3", "b0"), cash(-9, 5), cash(-9, 5), cash(60),
+    )
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.accounting import PositionEventClassV1, PositionEventV1
+
+    posted_at = datetime(1970, 1, 1, tzinfo=UTC)
+    chart = (*_accounts().values(), JournalAccountV1(
+        "fee-expense", "EXPENSE", NormalBalanceV1.DEBIT, "USD", "USD", "SETTLED", "ACTIVE",
+    ))
+
+    def posted_exit(
+        sequence, ref, before, after, before_basis, after_basis, posted_cash, gross,
+        *, at=posted_at, child_ref=None, direct_fee="0.05",
+    ):
+        event_id = f"position-event-{sequence}"
+        journal_id = f"journal-close-{sequence}"
+        event = PositionEventV1(
+            event_id, child_ref or f"accepted-fill-{sequence}", PositionEventClassV1.ACCEPTED_FILL, sequence,
+            "-1", str(Decimal(after_basis) - Decimal(before_basis)), at, at, "{}",
+        )
+        posts = tuple(JournalPostingV1(
+            f"{journal_id}-{account}", journal_id, account, side, amount, "USD", "USD",
+            "SETTLED", 2, at, at, event_id,
+        ) for account, side, amount in (
+            ("cash", EntrySideV1.DEBIT, posted_cash), ("fee-expense", EntrySideV1.DEBIT, direct_fee),
+            ("clearing", EntrySideV1.CREDIT, gross),
+        ))
+        journal = JournalTransactionV1(
+            journal_id, "FILL", (event_id,), tuple(row.posting_id for row in posts), at, at,
+            "FILL_ACCEPTED", "DETERMINISTIC_FIXTURE",
+        )
+        return econ.PostedCampaignRealizationV1(
+            "prior-lot", journal, posts, chart, "cash", ("fee-expense",), event,
+            cash(before), cash(after), cash(before_basis), cash(after_basis), ref,
+        )
+
+    partial_posting = posted_exit(1, "position-partial", 2, 1, "1.00", "0.50", "0.70", "0.75")
+    final_posting = posted_exit(2, "position-closed", 1, 0, "0.50", "0.00", "0.25", "0.30")
+    history = econ.CampaignHistoryV1("campaign", ("winner", "loser", "no-trade"), (
+        econ.CampaignChildOutcomeV1("winner", state.POSTED_EXIT_RECONCILED, 40,
+                                    (), 4, cash(3), cash(12), "cluster", posted_realizations=(partial_posting,)),
+        econ.CampaignChildOutcomeV1("loser", state.POSTED_EXIT_RECONCILED, 50,
+                                    (), 4, cash(5), cash(30), "cluster", reconciled_close_ref="position-closed",
+                                    posted_realizations=(final_posting,)),
+        econ.CampaignChildOutcomeV1("no-trade", state.NO_TRADE, 60, (), 0, cash(0), cash(0), "cluster"),
+    ))
+    campaign = evaluate(replace(projection, campaign=history)).forward_values.campaign
+    assert (campaign.realized_net_cash, campaign.peak_drawdown_cash, campaign.gross_costs,
+            campaign.peak_exposure_upper_cash, campaign.capital_time_cash_seconds) == (
+        cash("-0.05"), cash("0.25"), cash("0.10"), cash(8), cash(42),
+    )
+    assert campaign.posted_net_cash == cash("0.95")
+    assert campaign.remaining_lot_balances == ()
+    settlement_event = replace(
+        final_posting.position_event, event_class=PositionEventClassV1.SETTLEMENT, signed_quantity_text="0",
+        canonical_payload_json='{"lot_ref":"prior-lot","settled_payout_text":"0.00","settled_quantity_text":"1"}',
+    )
+    settlement_chart = (*chart, JournalAccountV1(
+        "released-basis", "EXPENSE", NormalBalanceV1.DEBIT, "USD", "USD", "SETTLED", "ACTIVE",
+    ))
+    settlement_postings = (
+        replace(final_posting.postings[0], account_id="released-basis", amount_text="0.50"),
+        replace(final_posting.postings[2], amount_text="0.50"),
+    )
+    settlement = replace(
+        final_posting, position_event=settlement_event, postings=settlement_postings, accounts=settlement_chart,
+        fee_account_ids=(), journal=replace(
+            final_posting.journal, transaction_class="SETTLEMENT",
+            posting_refs=tuple(row.posting_id for row in settlement_postings),
+        ),
+    )
+    zero_payout_history = replace(history, children=(
+        history.children[0], replace(history.children[1], decision=state.POSTED_SETTLEMENT_RECONCILED,
+                                     posted_realizations=(settlement,)), history.children[2],
+    ))
+    zero_payout = evaluate(replace(projection, campaign=zero_payout_history)).forward_values.campaign
+    assert (zero_payout.posted_net_cash, zero_payout.realized_net_cash, zero_payout.remaining_lot_balances) == (
+        cash("0.70"), cash("-0.30"), (),
+    )
+    partial_history = replace(history, expected_child_refs=("winner",), children=history.children[:1])
+    partial_campaign = evaluate(replace(projection, campaign=partial_history)).forward_values.campaign
+    assert (partial_campaign.posted_net_cash, partial_campaign.realized_net_cash,
+            partial_campaign.remaining_lot_balances) == (
+        cash("0.70"), cash("0.20"), (("prior-lot", cash(1), cash("0.50")),),
+    )
+    marked = replace(history.children[0], posted_realizations=(),
+                     realized_cash_lines=(component("mark", settle, 4),))
+    with pytest.raises(ComputationControlPlaneError, match="realized campaign child"):
+        evaluate(replace(projection, campaign=replace(partial_history, children=(marked,))))
+    with pytest.raises(ComputationControlPlaneError, match="whole-position closure"):
+        evaluate(replace(projection, campaign=replace(
+            partial_history, children=(replace(history.children[0], reconciled_close_ref="position-partial"),),
+        )))
+    future_event = replace(partial_posting.position_event, recorded_at=posted_at.replace(microsecond=1))
+    with pytest.raises(ComputationControlPlaneError, match="unavailable at the campaign cut"):
+        evaluate(replace(projection, campaign=replace(
+            partial_history, children=(replace(
+                history.children[0], posted_realizations=(replace(partial_posting, position_event=future_event),),
+            ),),
+        )))
+    assert campaign.child_refs == ("winner", "loser", "no-trade")
+    assert campaign.dependence_refs == ("cluster", "cluster", "cluster")
+    reentry = replace(axes[0][1], action_kind=econ.PortfolioActionKindV1.REENTER)
+    no_fresh = evaluate(replace(projection, axes=((axes[0][0], reentry), axes[1]), campaign=history))
+    assert no_fresh.comparison.selected_choice == choices[1].choice
+    fresh = econ.FreshReentryEvidenceV1(
+        context.input_lock_id, history.campaign_ref, 50, 61, 101, "fresh-price", "fresh-fill", "fresh-model",
+        "reentry-policy", 50, cash(3, 20),
+    )
+    fresh_result = evaluate(replace(
+        projection, axes=((axes[0][0], replace(reentry, reentry=fresh)), axes[1]), campaign=history,
+    ))
+    assert fresh_result.comparison.selected_choice == choices[2].choice
+    for mutation, expected_choice in (
+        ({"minimum_cooldown_ns": 51}, choices[1].choice),
+        ({"previous_closed_at_ns": 60}, choices[1].choice),
+        ({"minimum_incremental_cash": cash(1, 5)}, choices[0].choice),
+    ):
+        modified = replace(reentry, reentry=replace(fresh, **mutation))
+        assert evaluate(replace(
+            projection, axes=((axes[0][0], modified), axes[1]), campaign=history,
+        )).comparison.selected_choice == expected_choice
+    _assert_lp06_forward_lot_disposition(econ, projection, history)
+    _assert_lp06_parent_exposure(econ, projection, posted_exit)
+
+
+def _assert_lp06_forward_lot_disposition(econ, projection, history) -> None:
+    cash = Fraction
+    lineage = ("held-lot-reconciliation", "payout-law", "settlement-status", "partial-quote", "exit-quote", "bid", "fee")
+    context = replace(projection.context, source_refs=(*projection.context.source_refs, *lineage))
+    lot = econ.HeldPortfolioLotV1(
+        "held-lot", 2, cash(1), cash("0.51"), ("held-lot", "reserved-cash"), "held-lot-reconciliation",
+    )
+    holdings = (
+        econ.ForwardHoldingScenarioV1("up", cash(1), context.horizon_ns, "payout-law", "settlement-status"),
+        econ.ForwardHoldingScenarioV1("down", cash(0), context.horizon_ns + 60_000_000_000,
+                                      "payout-law", "settlement-status"),
+    )
+    partial_fill = econ.ForwardExitFillV1("partial", 1, cash("0.45"), cash("0.01"), 10_000_000_000, "bid", "fee")
+    second_fill = replace(partial_fill, fill_id="remaining", offset_ns=20_000_000_000, executable_bid=cash("0.40"))
+    partial = econ.ForwardExitPlanV1(
+        "REDUCE_1", 1, "partial-quote", 99, context.horizon_ns + 101,
+        tuple(econ.ForwardExitScenarioV1(scenario.scenario_id, (partial_fill,)) for scenario in holdings),
+    )
+    full = econ.ForwardExitPlanV1("EXIT_2", 2, "exit-quote", 99, context.horizon_ns + 101, (
+        econ.ForwardExitScenarioV1("up", (partial_fill, second_fill)),
+        econ.ForwardExitScenarioV1("down", (partial_fill,)),
+    ))
+
+    def compare(plans, positive_probability=cash(1, 4), campaign=history):
+        alternatives = econ.compile_forward_lot_cashflows_v1(context=context, lot=lot, scenarios=holdings, exits=plans)
+        scenarios = tuple(econ.JointScenarioV1(row.scenario_id, weight)
+                          for row, weight in zip(holdings, (positive_probability, 1 - positive_probability), strict=True))
+        choices = []
+        for row in alternatives:
+            usage = (cash("1.02"), cash("1.02"), cash(0), cash(0), cash(2),
+                     cash(row.action.quantity_quanta), cash(row.action.command_ref is not None), cash(1))
+            choices.append(econ.PortfolioChoiceInputV1(
+                (row.action.action_id,), tuple(outcome.branch for outcome in row.scenarios),
+                tuple((constraint.constraint_id, value)
+                      for constraint, value in zip(projection.constraints, usage, strict=True)),
+            ))
+        result = econ.evaluate_portfolio_economics_v1(replace(
+            projection, context=context, scenarios=scenarios, axes=(tuple(row.action for row in alternatives),),
+            choices=tuple(choices), baseline_choice=("NO_TRADE",), current_obligation_refs=lot.obligation_refs,
+            maximum_choices=len(choices), cash_hurdle=cash("0.01"), campaign=campaign,
+        ))
+        return result, {row.action.action_id: row.scenarios for row in alternatives}
+
+    result, branches = compare((partial, full))
+    assert result.comparison.selected_choice == ("REDUCE_1",)
+    assert (("NO_TRADE",), ("HOLD",), ("SETTLE",)) in result.comparison.equivalent_choices
+    reduced_up, reduced_down = branches["REDUCE_1"]
+    full_up, full_down = branches["EXIT_2"]
+    incumbent_up, incumbent_down = branches["NO_TRADE"]
+    assert (reduced_up.projected_exit_cash, reduced_up.projected_settlement_cash,
+            reduced_up.remainder_after_fill_quanta, reduced_up.unsettled_quanta) == (
+        cash("0.44"), cash(1), 1, 0,
+    )
+    assert (full_up.projected_exit_cash, full_up.projected_settlement_cash, full_up.remainder_after_fill_quanta) == (
+        cash("0.83"), cash(0), 0,
+    )
+    assert reduced_down.terminal_reserved_cash == full_down.terminal_reserved_cash == cash("0.51")
+    assert incumbent_down.terminal_reserved_cash == cash("1.02")
+    assert (incumbent_up.projected_exit_cash, incumbent_up.projected_settlement_cash) == (cash(0), cash(2))
+    assert tuple(knot.locked_cash for knot in full_up.branch.capital_lock) == (
+        cash("1.02"), cash("0.51"), cash(0), cash(0),
+    )
+    assert result.forward_values.campaign.posted_net_cash == cash("0.95")
+    no_partial_fill = replace(partial, scenarios=(partial.scenarios[0], replace(partial.scenarios[1], fills=())))
+    full_wins, _ = compare((no_partial_fill, full))
+    assert full_wins.comparison.selected_choice == ("EXIT_2",)
+    no_exit, _ = compare((partial, full), cash(13, 20))
+    assert no_exit.comparison.selected_choice == ("NO_TRADE",)
+    expensive_partial = replace(partial, scenarios=tuple(replace(
+        row, fills=(replace(partial_fill, fee_cash=cash("0.20")),),
+    ) for row in partial.scenarios))
+    fee_disposition, _ = compare((expensive_partial, full))
+    assert fee_disposition.comparison.selected_choice == ("EXIT_2",)
+
+    prior_peak = history.children[0].posted_realizations[0]
+    prior_close = history.children[1].posted_realizations[0]
+    moved_basis = replace(
+        history, children=(
+            replace(history.children[0], posted_realizations=(replace(
+                prior_peak, before_cost_basis_cash=cash(2), after_cost_basis_cash=cash("1.50"),
+            ),)),
+            replace(history.children[1], posted_realizations=(replace(
+                prior_close, before_cost_basis_cash=cash("1.50"),
+                position_event=replace(prior_close.position_event, signed_cost_basis_text="-1.50"),
+            ),)),
+            history.children[2],
+        ),
+    )
+    alternative_loss, _ = compare((partial, full), campaign=moved_basis)
+    assert alternative_loss.forward_values.campaign.realized_net_cash == cash("-1.05")
+    assert alternative_loss.comparison.selected_choice == result.comparison.selected_choice
+    with pytest.raises(ComputationControlPlaneError, match="stale or future"):
+        compare((replace(partial, exclusive_expiry_ns=100), full))
+    with pytest.raises(ComputationControlPlaneError, match="at or after quote expiry"):
+        compare((replace(partial, exclusive_expiry_ns=10_000_000_100), full))
+    with pytest.raises(ComputationControlPlaneError, match="exceeds admitted quantity"):
+        compare((replace(partial, scenarios=(
+            replace(partial.scenarios[0], fills=(partial_fill, second_fill)), partial.scenarios[1],
+        )), full))
+
+
+def _assert_lp06_parent_exposure(econ, projection, posted_exit) -> None:
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.accounting import PositionEventClassV1, PositionEventV1
+
+    cash = Fraction
+    posted_state = econ.PortfolioDecisionStateV1.POSTED_EXIT_RECONCILED
+    opened = datetime(1970, 1, 1, 0, 0, 5, tzinfo=UTC)
+    first_cut = opened.replace(second=15)
+    second_cut = opened.replace(second=25)
+    opening_event = PositionEventV1(
+        "original-opening-fill", "opening-child", PositionEventClassV1.ACCEPTED_FILL, 1,
+        "4", "2.04", opened, opened.replace(microsecond=1), "{}",
+    )
+    first = posted_exit(2, "first-reconciliation", 4, 3, "2.04", "1.53", "0.39", "0.40",
+                        at=first_cut, child_ref="first-exit", direct_fee="0.01")
+    second = posted_exit(3, "second-reconciliation", 3, 2, "1.53", "1.02", "0.51", "0.52",
+                         at=second_cut, child_ref="second-exit", direct_fee="0.01")
+    lot = "original-held-lot"
+    first = replace(first, lot_ref=lot)
+    second = replace(second, lot_ref=lot)
+    events = (opening_event, first.position_event, second.position_event)
+    exposure = econ.CampaignLotExposureHistoryV1(lot, events)
+    refs = (lot, "first-reconciliation", "second-reconciliation", *(ref for event in events
+            for ref in (event.event_identity, event.causation_id)))
+    context = replace(
+        projection.context, source_refs=(*projection.context.source_refs, *refs), evaluated_at_ns=45_000_000_000,
+    )
+    children = (
+        econ.CampaignChildOutcomeV1(
+            "first-exit", posted_state, 15_000_001_000, (), 1, cash("0.51"), cash("5.10"), "same-market",
+            posted_realizations=(first,),
+        ),
+        econ.CampaignChildOutcomeV1(
+            "second-exit", posted_state, 25_000_001_000, (), 1, cash("0.51"), cash("10.20"), "same-market",
+            posted_realizations=(second,),
+        ),
+    )
+    history = econ.CampaignHistoryV1(
+        "original-campaign", ("first-exit", "second-exit"), children, lot_exposure_histories=(exposure,),
+    )
+    choices = tuple(replace(row, branches=tuple(replace(
+        branch, obligation_refs=(*branch.obligation_refs, lot),
+    ) for branch in row.branches)) for row in projection.choices)
+    scoped = replace(
+        projection, context=context, choices=choices, campaign=history,
+        current_obligation_refs=(*projection.current_obligation_refs, lot),
+    )
+    evaluate = econ.evaluate_portfolio_economics_v1
+    parent = evaluate(scoped).forward_values.campaign
+    assert (parent.peak_exposure_upper_cash, parent.capital_time_cash_seconds) == (cash("2.04"), cash("56.10"))
+    assert parent.remaining_lot_balances == ((lot, cash(2), cash("1.02")),)
+    assert (parent.posted_net_cash, parent.realized_net_cash, parent.gross_costs) == (
+        cash("0.90"), cash("-0.12"), cash("0.02"),
+    )
+    one_second_earlier = evaluate(replace(scoped, context=replace(context, evaluated_at_ns=44_000_000_000)))
+    assert one_second_earlier.forward_values.campaign.capital_time_cash_seconds == cash("55.08")
+    with pytest.raises(ComputationControlPlaneError, match="unique original lot timelines"):
+        evaluate(replace(scoped, campaign=replace(history, lot_exposure_histories=(exposure, exposure))))
+    duplicate_event = replace(exposure, position_events=(events[0], events[1], replace(events[1], sequence=3)))
+    with pytest.raises(ComputationControlPlaneError, match="duplicated or outside"):
+        evaluate(replace(scoped, campaign=replace(history, lot_exposure_histories=(duplicate_event,))))
+    for mutated_clock in (opened.replace(second=16), opened.replace(second=46)):
+        altered = replace(exposure, position_events=(replace(opening_event, recorded_at=mutated_clock), *events[1:]))
+        with pytest.raises(ComputationControlPlaneError, match="regressive or unavailable"):
+            evaluate(replace(scoped, campaign=replace(history, lot_exposure_histories=(altered,))))
+    with pytest.raises(ComputationControlPlaneError, match="omits an original posted disposition"):
+        evaluate(replace(scoped, campaign=replace(history, lot_exposure_histories=(
+            replace(exposure, position_events=events[:2]),
+        ))))
+    with pytest.raises(ComputationControlPlaneError, match="reduction needs its original posted disposition"):
+        evaluate(replace(scoped, campaign=replace(
+            history, expected_child_refs=("first-exit",), children=children[:1],
+        )))
+    with pytest.raises(ComputationControlPlaneError, match="absent from current obligations"):
+        evaluate(replace(scoped, current_obligation_refs=projection.current_obligation_refs))

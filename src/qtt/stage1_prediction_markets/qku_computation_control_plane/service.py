@@ -68,6 +68,7 @@ from .input_resolver import (
     FormulaInputResolverV1,
     _PUBLIC_RESPONSE_DEPENDENCIES_V1,
     _admit_public_packet_custody_v1,
+    _read_portfolio_economics_sources_v1,
 )
 from .source_policy import _public_response_fence_v1
 from .model_risk import require_selected_probability_capability_v2
@@ -133,6 +134,7 @@ from .models import (
     TerminalProbabilityStackResultV2,
     ST12FEvidenceReferenceV1,
     ST12FEvidenceStateV1,
+    STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1,
     SubmitCandidateProposalRequestV1,
     SubmitCandidateProposalResponseV1,
     TradePlanEvaluationV1,
@@ -190,7 +192,7 @@ def _release_public_response_v1(response, entries, receipt_keys, index=0):
         return _release_public_response_v1(response, entries, receipt_keys, index+1)
 
 
-def _finalize_public_response_v1(*, response, dependencies, context):
+def _finalize_public_response_v1(*, response, dependencies, context, retain_receipts=True):
     from ..orderbook_event_state_snapshot.handoff import _require_public_publication_custody_v1
 
     refs = _public_receipt_references_v1(response) if dependencies else ()
@@ -198,7 +200,7 @@ def _finalize_public_response_v1(*, response, dependencies, context):
         for entry, fence in _PUBLIC_RESULT_DEPENDENCIES_V1.get(ref, {}).get(context, ()):
             dependencies[(id(entry[0]), id(fence))] = (entry, fence)
     entries = tuple(dependencies[key] for key in sorted(dependencies))
-    receipt_keys = tuple(((context, ref), entries) for ref in refs)
+    receipt_keys = tuple(((context, ref), entries) for ref in refs) if retain_receipts else ()
     for entry, _fence in entries:
         if _require_public_publication_custody_v1(publication=entry[0]) is not entry:
             raise InputAuthorityError(ReasonCode.INPUT_PACKET_MISMATCH, "public result publication changed")
@@ -213,6 +215,10 @@ def _finalize_public_operation_v1(operation):
         token = _PUBLIC_RESPONSE_DEPENDENCIES_V1.set(dependencies)
         try:
             response = operation(self, request)
+            if (type(request) is CompareWithNoTradeRequestV1
+                    and request.comparison_basis == STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1):
+                # The offline comparison releases inside its combined owner fence.
+                return response
             context = getattr(request, "context", None)
             # Receipt-only operations retain prior public dependency custody.
             for ref in _public_receipt_references_v1(request):
@@ -391,6 +397,71 @@ def _result_common(
         "terminal_route": terminal_route,
         "evidence_refs": evidence_refs,
     }
+
+
+def _portfolio_economics_no_trade_v1(service, request, admission):
+    from .portfolio_economics import (
+        PortfolioDecisionStateV1, PortfolioEconomicSensitivityV1, evaluate_portfolio_economics_v1,
+    )
+    from .serialization import deterministic_json
+
+    def blocked(blocker, blocker_ref, *, receipt_refs=(), evidence_refs=()):
+        return CompareWithNoTradeResponseV1(
+            **_common_response(request, status=OperationStatusV1.BLOCKED,
+                               blocker_codes=(blocker,), receipt_refs=receipt_refs),
+            comparison=NoTradeComparisonV1(
+                **_result_common(request, terminal_route="NO_TRADE_KEEP_OBLIGATIONS", evidence_refs=evidence_refs),
+                comparison_basis=request.comparison_basis,
+                downstream_blocker_ref=blocker_ref,
+            ),
+        )
+
+    try:
+        with _read_portfolio_economics_sources_v1(
+            registry=service.owner_registry, request=request, admission=admission,
+        ) as original:
+            evidence_refs = tuple(dict.fromkeys((original.input_lock_id, *original.receipt_refs, *original.evidence_refs)))
+            if original.projection is None:
+                blocker = (
+                    OperationBlockerCodeV1.INPUT_SCOPE_MISMATCH
+                    if original.blocker is ReasonCode.INPUT_SCOPE_MISMATCH
+                    else OperationBlockerCodeV1.INPUT_OWNER_MISSING
+                )
+                response = blocked(blocker, original.blocker_ref, receipt_refs=original.receipt_refs,
+                                   evidence_refs=evidence_refs)
+            else:
+                kernel = evaluate_portfolio_economics_v1(original.projection)
+                sensitivities = []
+                for arm_id, assumption_ref, projection in original.sensitivity_projections:
+                    conditional = evaluate_portfolio_economics_v1(projection)
+                    result = conditional.comparison
+                    expected_by_choice = {row.choice: row.expected_net_cash for row in conditional.forward_values.values}
+                    candidate = (request.trade_plan_candidate_id,)
+                    incremental = expected_by_choice[candidate] - expected_by_choice[result.baseline_choice]
+                    candidate_feasibility, = (row for row in conditional.exposure.choices if row.choice == candidate)
+                    reasons = tuple(dict.fromkeys((*result.reasons, *candidate_feasibility.failures)))
+                    if result.state is PortfolioDecisionStateV1.NO_TRADE and not reasons:
+                        reasons = ("STRICT_CASH_HURDLE_NOT_MET",)
+                    sensitivities.append(PortfolioEconomicSensitivityV1(
+                        arm_id, assumption_ref, result.state, result.selected_choice, incremental, reasons,
+                    ))
+                comparison = replace(kernel.comparison, conditional_sensitivities=tuple(sensitivities))
+                response = CompareWithNoTradeResponseV1(
+                    **_common_response(request, status=OperationStatusV1.SUCCEEDED, receipt_refs=original.receipt_refs),
+                    comparison=NoTradeComparisonV1(
+                        **_result_common(request, terminal_route=comparison.state.value, evidence_refs=evidence_refs),
+                        comparison_basis=request.comparison_basis, economic_comparison=comparison,
+                    ),
+                )
+                deterministic_json(response)
+            original.require_current_before_release()
+            return _finalize_public_response_v1(
+                response=response, dependencies=_PUBLIC_RESPONSE_DEPENDENCIES_V1.get(),
+                context=request.context, retain_receipts=False,
+            )
+    except ComputationControlPlaneError as exc:
+        disposition = PublicFallbackBoundaryV1.translate(exc)
+        return blocked(disposition.blocker_code, "LP06::ORIGINAL_OWNER_READ_UNAVAILABLE")
 
 
 def _frozen_output(
@@ -1607,7 +1678,9 @@ class QKUComputationControlPlaneV1:
     def compare_with_no_trade(
         self, request: CompareWithNoTradeRequestV1
     ) -> CompareWithNoTradeResponseV1:
-        _admit_agent_request(self, request)
+        admission = _admit_agent_request(self, request)
+        if type(request) is CompareWithNoTradeRequestV1 and request.comparison_basis == STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1:
+            return _portfolio_economics_no_trade_v1(self, request, admission)
         result = NoTradeComparisonV1(
             **_result_common(
                 request,

@@ -303,11 +303,24 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
 
     @classmethod
     def _open_lp05_execution_episode_owner_v1(cls, owned_scratch_root, *, validity_ns, lifecycle=False):
-        """Create the private test host and its newly owned file. No existing database is an input."""
+        return cls._open_local_execution_fixture_owner_v1(
+            owned_scratch_root, validity_ns=validity_ns, lifecycle=lifecycle, portfolio=False,
+        )
+
+    @classmethod
+    def _open_lp06_portfolio_fixture_owner_v1(cls, owned_scratch_root, *, validity_ns):
+        return cls._open_local_execution_fixture_owner_v1(
+            owned_scratch_root, validity_ns=validity_ns, lifecycle=False, portfolio=True,
+        )
+
+    @classmethod
+    def _open_local_execution_fixture_owner_v1(cls, owned_scratch_root, *, validity_ns, lifecycle, portfolio):
+        """Create a private test host and its newly owned file."""
+
         from tempfile import mkdtemp
         from uuid import uuid4
         from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
-        from .input_resolver import _lp05_execution_episode_payload_v1
+        from .input_resolver import _lp05_execution_episode_payload_v1, _lp06_portfolio_fixture_payload_v1
         from .models import (
             EvidenceMessageKindV1, EvidenceOriginV1, EvidenceStoreBindingV1,
             _ExecutionEpisodeConformanceStoreRoleV1, _LP05_EXECUTION_EPISODE_AUDIENCE_V1,
@@ -315,7 +328,8 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
             _LP05_EXECUTION_EPISODE_SUBJECT_V1,
         )
 
-        _native_require(type(lifecycle) is bool, "LP05_FIXED_FIXTURE_SELECTION_REQUIRED")
+        _native_require(type(lifecycle) is bool and type(portfolio) is bool and not (lifecycle and portfolio),
+                        "LP05_FIXED_FIXTURE_SELECTION_REQUIRED")
         _native_require(cls is SQLiteReferenceAdapterV1 and type(validity_ns) is int
                         and 0 < validity_ns <= _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1,
                         "LP05_EXPLICIT_TEST_VALIDITY_REQUIRED")
@@ -342,9 +356,12 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
             qualification_ref="LP05::LOCAL_TEST::NO_RUNTIME_QUALIFICATION",
         )
         start = time.time_ns()
-        payload = _lp05_execution_episode_payload_v1(
-            store_id=store_binding.store_id, capture_cutoff_wall_ns=start, lifecycle=lifecycle,
-        )
+        if portfolio:
+            payload = _lp06_portfolio_fixture_payload_v1(store_id=store_binding.store_id, capture_cutoff_wall_ns=start)
+        else:
+            payload = _lp05_execution_episode_payload_v1(
+                store_id=store_binding.store_id, capture_cutoff_wall_ns=start, lifecycle=lifecycle,
+            )
         host = EvidenceHostBindingV1.for_lp05_execution_episode_conformance_v1(
             store_binding, conformance_payload=payload, valid_from_wall_ns=start,
             exclusive_expiry_wall_ns=start + validity_ns,

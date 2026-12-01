@@ -178,6 +178,11 @@ F13_BRANCH_CASE = (
     ),
 )
 
+LP06_BRANCH_CASE = (
+    "s1-lp06-portfolio-economics",
+    ("s1-lp06-portfolio-economics-copy", "S1-LP06-PORTFOLIO-ECONOMICS", "s1-lp06-portfolio-economics/"),
+)
+
 LP05_BRANCH_CASE = (
     "s1-lp05-execution-science",
     (
@@ -547,6 +552,8 @@ def test_st12_owner_authorized_branches_are_exactly_validation_only(
         lp05 = LP05_BRANCH_CASE[0]
         assert context.S1_LP05_EXECUTION_SCIENCE_BRANCH == lp05
         assert_selected_branch(*LP05_BRANCH_CASE, generic_pr_authority=False)
+        assert context.S1_LP06_PORTFOLIO_ECONOMICS_BRANCH == LP06_BRANCH_CASE[0]
+        assert_selected_branch(*LP06_BRANCH_CASE, generic_pr_authority=False)
         assert not context.is_pr_or_later_branch("refs/heads/" + lp05, 1)
         scheduled = "s1-kalshi-scheduled-fee-scenario"
         assert context.S1_KALSHI_SCHEDULED_FEE_SCENARIO_BRANCH == scheduled
@@ -568,7 +575,7 @@ def test_st12_pull_request_detached_context_uses_exact_github_head_ref(
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     monkeypatch.setenv("GITHUB_REF", "refs/pull/276/merge")
     monkeypatch.setenv("GITHUB_REF_NAME", "276/merge")
-    for branch, adversarial_branches in (*ST12_BRANCH_CASES, F13_BRANCH_CASE, LP05_BRANCH_CASE):
+    for branch, adversarial_branches in (*ST12_BRANCH_CASES, F13_BRANCH_CASE, LP05_BRANCH_CASE, LP06_BRANCH_CASE):
         for prefix in ("", "refs/heads/", "refs/remotes/origin/", "origin/"):
             monkeypatch.setenv("GITHUB_HEAD_REF", prefix + branch)
             resolved = context.current_branch_context(

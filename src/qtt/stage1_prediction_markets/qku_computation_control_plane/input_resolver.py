@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
         ExecutionFillFitV1, ExecutionScienceConformanceAssessmentV1, ExecutionScienceConformanceContextV1,
         ExecutionScienceLocalOutcomeV1,
     )
+    from .portfolio_economics import JointDecisionPolynomialProjectionV36
 
 
 def _freeze(value: object, *, _packet_facts=None) -> object:
@@ -576,6 +578,32 @@ class CanonicalOwnerPacketRegistryV1:
         _native_require(registry is self, "terminal model registry lacks original owner binding")
         owner._require_owner(owner_context)
         return owner
+
+    def _bind_portfolio_economics_local_sources_v1(
+        self, *, probability_request, execution_host, execution_store, execution_authorization, matched_case=False,
+    ) -> None:
+        """Bind predecessor read handles at setup, without accepting projected values."""
+        from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+        from ..orderbook_event_state_snapshot.handoff import PublicPublicationHandleV1
+        from .models import ComputeTerminalProbabilityStackRequestV2, EvidenceSignedMessageV1
+        from .sqlite_reference import SQLiteReferenceAdapterV1
+
+        if (
+            type(self) is not CanonicalOwnerPacketRegistryV1
+            or type(probability_request) is not ComputeTerminalProbabilityStackRequestV2
+            or type(probability_request.publication) is not PublicPublicationHandleV1
+            or type(execution_host) is not EvidenceHostBindingV1
+            or type(execution_store) is not SQLiteReferenceAdapterV1
+            or type(execution_authorization) is not EvidenceSignedMessageV1
+            or type(matched_case) is not bool
+        ):
+            raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISMATCH, "LP06 original source handles required")
+        with self._terminal_probability_bind_lock_v2:
+            if getattr(self, "_portfolio_economics_binding_v1", None) is not None:
+                raise InputAuthorityError(ReasonCode.INPUT_VALUE_CONFLICT, "LP06 original sources already bound")
+            self._portfolio_economics_binding_v1 = (
+                self, probability_request, execution_host, execution_store, execution_authorization, matched_case,
+            )
 
     def bind_evidence_conformance_source_v1(self, *, host_binding, original_rights):
         """Explicit synthetic-owner setup; no values enter through read requests."""
@@ -10012,6 +10040,10 @@ def _lp05_execution_episode_payload_v1(*, store_id: str, capture_cutoff_wall_ns:
 
 
 def _lp05_expected_execution_fixture_payload_v1(payload):
+    if _is_lp06_portfolio_fixture_payload_v1(payload):
+        return _lp06_portfolio_fixture_payload_v1(
+            store_id=payload.store_id, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns,
+        )
     return _lp05_execution_episode_payload_v1(
         store_id=payload.store_id, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns,
         lifecycle=_is_lp05_lifecycle_payload_v1(payload),
@@ -10019,6 +10051,8 @@ def _lp05_expected_execution_fixture_payload_v1(payload):
 
 
 def _lp05_execution_fixture_tape_v1(payload) -> bytes:
+    if _is_lp06_portfolio_fixture_payload_v1(payload):
+        return _build_lp06_portfolio_fixture_tape_v1(payload.capture_cutoff_wall_ns)
     if _is_lp05_lifecycle_payload_v1(payload):
         return _build_lp05_synthetic_execution_lifecycle_tape_v1(payload.capture_cutoff_wall_ns)
     return _build_lp05_synthetic_execution_episode_tape_v1(payload.capture_cutoff_wall_ns)
@@ -10050,6 +10084,8 @@ def _publish_lp05_execution_episode_conformance_v1(*, host_binding, store, signe
     _native_require(type(host_binding) is EvidenceHostBindingV1 and type(store) is SQLiteReferenceAdapterV1,
                     "LP05_ORIGINAL_HOST_STORE_REQUIRED")
     with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        _, payload = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        _native_require(not _is_lp06_portfolio_fixture_payload_v1(payload), "LP05_ORIGINAL_FIXTURE_PUBLICATION_REQUIRED")
         SQLiteReferenceAdapterV1._write_lp05_execution_episode_tape_v1(store, host_binding, signed_message)
 
 
@@ -11217,3 +11253,1207 @@ def _resolve_lp05_execution_episode_conformance_v1(*, host_binding, store, signe
         current = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
         _native_require(current == (message, payload), "LP05_SOURCE_FENCE_CHANGED_BEFORE_RETURN")
         return result
+
+
+def _is_lp06_portfolio_fixture_payload_v1(payload) -> bool:
+    from .models import _LP06_PORTFOLIO_FIXTURE_EVENT_COUNT_V1, _LP06_PORTFOLIO_FIXTURE_REF_V1
+
+    return (payload.episode_ids == (_LP06_PORTFOLIO_FIXTURE_REF_V1,)
+            and payload.event_count == _LP06_PORTFOLIO_FIXTURE_EVENT_COUNT_V1)
+
+
+def _lp06_portfolio_fixture_payload_v1(*, store_id: str, capture_cutoff_wall_ns: int):
+    from hashlib import sha256
+    from .models import (
+        ExecutionEpisodeConformancePayloadV1, _LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        _LP06_PORTFOLIO_FIXTURE_EVENT_COUNT_V1, _LP06_PORTFOLIO_FIXTURE_INSTRUMENT_V1,
+        _LP06_PORTFOLIO_FIXTURE_REF_V1, _LP06_PORTFOLIO_FIXTURE_SLEEVE_V1,
+    )
+
+    tape = _build_lp06_portfolio_fixture_tape_v1(capture_cutoff_wall_ns)
+    return ExecutionEpisodeConformancePayloadV1(
+        store_id=store_id, tape_record_id=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        tape_sha256=sha256(tape).hexdigest(), tape_byte_count=len(tape),
+        episode_ids=(_LP06_PORTFOLIO_FIXTURE_REF_V1,), event_count=_LP06_PORTFOLIO_FIXTURE_EVENT_COUNT_V1,
+        capture_cutoff_wall_ns=capture_cutoff_wall_ns, support_quantum_text="1", support_quanta=(0, 5),
+        horizons_ns=(3_600_000_000_000,), maximum_work=100,
+        sleeve_id=_LP06_PORTFOLIO_FIXTURE_SLEEVE_V1, instrument_id=_LP06_PORTFOLIO_FIXTURE_INSTRUMENT_V1,
+        time_in_force="IOC", post_only=False,
+    )
+
+
+_LP06_EXACT_TERMINAL_MODEL_GROUP_V1 = "ROLE-07::TERMINAL_VALID_YES::EXACT_COMPARATOR"
+
+
+def _build_lp06_portfolio_fixture_tape_v1(capture_cutoff_wall_ns: int) -> bytes:
+    """Pin one original synthetic source cut and its conditional branch inputs."""
+    from .context import _public_counter_v1
+    from .models import (
+        _LP05_EXECUTION_EPISODE_SUBJECT_V1, _LP06_PORTFOLIO_FIXTURE_INSTRUMENT_V1,
+        _LP06_PORTFOLIO_FIXTURE_REF_V1, _LP06_PORTFOLIO_FIXTURE_SLEEVE_V1,
+    )
+    from .serialization import deterministic_json
+
+    profile = "KALSHI_US_DCM_DIRECT"
+    case_ref = _LP06_PORTFOLIO_FIXTURE_REF_V1
+    instrument = _LP06_PORTFOLIO_FIXTURE_INSTRUMENT_V1
+    decision = 1_788_091_201_000_000_000
+    settle = decision + 3_600_000_000_000
+    expiry = decision + 5_000_000_000
+    _native_require(_public_counter_v1(capture_cutoff_wall_ns) >= decision,
+                    "LP06_FIXTURE_CAPTURE_PRECEDES_ORIGINAL_DECISION")
+    epoch, version = "SYN::SCALAR_SOURCE_EPOCH", "SYN::SCALAR_VERSION"
+    terms, terms_version = "PR123_ACCEPTED_PACKET_D33D238A1220AD7B215C34B3", "SYN::LP04_BINARY_TERMS_V1"
+    publication = deterministic_json((
+        "PUBLIC_NATIVE_PUBLICATION_V1", profile, "SYN::LP04_TERMINAL::EARLY", 2,
+        "SYN::SCALAR_SESSION", epoch, version, instrument, 2,
+    ))
+    scope = dict(
+        profile_id=profile, sleeve_id=_LP06_PORTFOLIO_FIXTURE_SLEEVE_V1,
+        market_id="SYNTHETIC::MARKET_ID", event_id="SYNTHETIC-EVENT", series_id="SYNTHETIC-SERIES",
+        instrument_id=instrument, source_epoch_id=epoch, input_version=version,
+        source_rights_ref="RIGHTS-RECEIPT::KALSHI_US_DCM_DIRECT",
+        source_version_ref="SOURCE-CONTRACT::KALSHI_US_DCM_DIRECT::V1",
+        terms_ref=terms, terms_version=terms_version, book_publication_ref=publication,
+        schedule_publication_ref=publication,
+        no_void_proof_ref=deterministic_json(("PUBLIC_CONTRACTUAL_NO_VOID_V1", terms, instrument, terms_version)),
+        lead_bucket="LEAD_1H", decision_ns=decision, settlement_ns=settle,
+        book_available_ns=decision, schedule_available_ns=decision, source_use_expiry_ns=expiry,
+        yes_bid="0.45", yes_ask="0.47", bid_contracts="30", ask_contracts="10", tick="0.01", payout="1",
+    )
+    execution = dict(
+        order_ref=case_ref + "::ENTRY", quote_ref=publication, fee_ref=case_ref + "::FEE_SCHEDULE",
+        capability_ref=case_ref + "::OFFLINE_DIRECT_BINARY_IOC", quantity_quanta=5, price_ticks=47,
+        quote_depth_quanta=10, fee_per_quantum_minor=1, decision_ns=decision, arrival_ns=decision + 25_000_000,
+        quote_available_ns=decision, quote_expiry_ns=expiry, side="BUY", order_type="LIMIT", time_in_force="IOC",
+    )
+    cash = dict(
+        cash_ref=case_ref + "::RECONCILED_OPENING_CASH", partition_ref=case_ref + "::USD_PARTITION",
+        currency="USD", ledger_basis="LP06::LOCAL_TEST::USD_CASH",
+        accepted_basis_minor=6500, available_minor=6000, reserve_floor_minor=5000, reserved_minor=0, pending_minor=500,
+        owner_protected_minor=0, quarantined_minor=0,
+        reserve_policy_ref=case_ref + "::DAY_1_CASH_FLOOR",
+        obligation_ref=case_ref + "::PENDING_SETTLEMENT", obligation_cash_minor=500, obligation_due_ns=settle,
+        obligation_market_ref="SYN::LP06::EXISTING_SETTLEMENT_MARKET",
+        evidence_available_ns=decision, exclusive_expiry_ns=expiry,
+    )
+    risk = dict(
+        risk_ref=case_ref + "::RISK_POLICY", constraint_evidence=tuple((kind, f"{case_ref}::LIMIT:{kind}") for kind in (
+            "CASH_TOTAL", "CASH_PARTITION_TIME_SCENARIO", "TRADE_WORST_LOSS", "CAMPAIGN_WORST_LOSS",
+            "EXPOSURE", "CAPACITY", "RATE", "MARKET_COUNT",
+        )),
+        trade_loss_max_minor=350, campaign_loss_max_minor=900, campaign_existing_loss_minor=400,
+        exposure_current_quanta=2, exposure_max_quanta=10, capacity_quanta=5, rate_current=1, rate_max=2,
+        market_count_current=1, market_count_max=2, minimum_incremental_cash_minor=10,
+        daily_realized_loss_minor=12, weekly_realized_loss_minor=12, daily_loss_max_minor=1900, weekly_loss_max_minor=4750,
+        hurdle_ref=case_ref + "::INCREMENTAL_CASH_HURDLE", scenario_law_ref=case_ref + "::CONDITIONAL_FILL_LAW",
+        stress_completeness_ref=case_ref + "::CLOSED_YES_NO_FILL_NONFILL_ROSTER",
+        evidence_available_ns=decision, exclusive_expiry_ns=expiry,
+    )
+    # The terminal marginal is read from the original LP04 owner. The fill
+    # and nonfill weights are separate, stipulated LOCAL_TEST inputs.
+    scenarios = tuple(dict(
+        scenario_ref=f"{case_ref}::{outcome}:{status}", outcome=outcome, filled_quanta=quantity,
+        exit_executable_quanta=2 if status == "FULL" else 0,
+        conditional_weight_numerator=weight, conditional_weight_denominator=5,
+        settlement_offset_ns=4_200_000_000_000 if (outcome, status) == ("NO", "NONFILL") else settle - decision,
+        settlement_ref=f"{case_ref}::{outcome}:{status}::CONDITIONAL_SETTLEMENT",
+        settlement_delay_ref=case_ref + "::HELD_LOT_DELAY_CUSTODY" if (outcome, status) == ("NO", "NONFILL") else None,
+    ) for outcome in ("YES", "NO") for status, quantity, weight in (("FULL", 5, 4), ("NONFILL", 0, 1)))
+    sensitivities = tuple(dict(arm_id=arm, variable=variable, value=value) for arm, variable, value in (
+        ("PRICE_CONDITIONAL", "ENTRY_PRICE_TICKS", 46),
+        ("FEE_CONDITIONAL", "FEE_PER_MATCHED_QUANTUM_MINOR", 20),
+        ("NONFILL_CONDITIONAL", "MAX_FILLED_QUANTA", 0),
+        ("RISK_CONDITIONAL", "TRADE_LOSS_MAX_MINOR", 200),
+    ))
+    return deterministic_json(dict(
+        schema_version="LP06_MATCHED_PORTFOLIO_FIXTURE_V1", record_id=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        case_ref=case_ref, origin="SOFTWARE_CONFORMANCE", use="LOCAL_TEST", clock_domain="UTC_NS",
+        capture_cutoff_wall_ns=capture_cutoff_wall_ns, scope=scope, execution=execution, cash=cash, risk=risk,
+        scenarios=scenarios, sensitivities=sensitivities,
+        **_lp06_fixed_held_lot_inputs_v1(case_ref, scope, execution, cash, risk),
+    )).encode("utf-8")
+
+
+def _lp06_fixed_held_lot_inputs_v1(case_ref, scope, execution, cash, risk):
+    decision = scope["decision_ns"]
+    lot_ref = case_ref + "::HELD_YES_LOT"
+    campaign = lot_ref + "::CAMPAIGN"
+    history = []
+    for sequence, (side, qty, price, fee, before, after, prior_basis, basis, seconds) in enumerate((
+        ("BUY", 4, 50, 4, 0, 4, 0, 204, 40),
+        ("SELL", 1, 40, 1, 4, 3, 204, 153, 30),
+        ("SELL", 1, 52, 1, 3, 2, 153, 102, 20),
+    ), 1):
+        child = f"{campaign}::CHILD:{sequence}"
+        effective = decision - seconds * 10**9
+        history.append(dict(
+            child_ref=child, economic_event_ref=f"{child}::ACCEPTED_FILL", journal_ref=f"{child}::POSTED_JOURNAL",
+            reconciliation_ref=f"{child}::RECONCILIATION", fee_charge_ref=f"{child}::MATCHED_FEE",
+            sequence=sequence, side=side, quantity_quanta=qty, price_ticks=price, fee_minor=fee,
+            effective_ns=effective, available_ns=effective + 1_000,
+            before_quanta=before, after_quanta=after, before_basis_minor=prior_basis, after_basis_minor=basis,
+        ))
+    known_at = decision - 10 * 10**9
+    position = dict(
+        lot_ref=lot_ref, parent_campaign_ref=campaign, market_ref=scope["market_id"], instrument_ref=scope["instrument_id"],
+        held_quanta=2, contract_quantum=1, reserve_per_contract_minor=51, total_carried_basis_minor=102,
+        opening_available_minor=6114, opening_pending_minor=cash["pending_minor"],
+        opening_funding_ref=lot_ref + "::OPENING_FUNDING", reconciliation_ref=lot_ref + "::CURRENT_RECONCILIATION",
+        known_at_ns=known_at, exclusive_expiry_ns=scope["source_use_expiry_ns"], obligation_refs=(cash["obligation_ref"],),
+        history=tuple(history), exit=dict(
+            quote_ref=scope["book_publication_ref"], fee_ref=lot_ref + "::MATCHED_SELL_FEE_SCHEDULE",
+            price_ticks=45, quote_depth_quanta=30, fee_per_quantum_minor=1, arrival_ns=execution["arrival_ns"],
+            quote_available_ns=scope["book_available_ns"], quote_expiry_ns=scope["source_use_expiry_ns"],
+            settlement_ns=scope["settlement_ns"],
+        ),
+        held_actions=tuple(dict(
+            action_id=lot_ref + "::" + kind, kind=kind, quantity_quanta=quantity,
+            policy_ref=lot_ref + "::FORWARD_DISPOSITION_POLICY",
+        ) for kind, quantity in (("HOLD", 2), ("REDUCE", 1), ("EXIT", 2), ("SETTLE", 2))),
+        reentry=dict(
+            closed_child_ref=history[-1]["child_ref"], closed_available_ns=history[-1]["available_ns"],
+            minimum_cooldown_ns=5 * 10**9, denial_ref=lot_ref + "::ORIGINAL_FRESH_EDGE_UNAVAILABLE",
+            state="UNAVAILABLE_DISTINCT_FRESH_EDGE", requested_quanta=1,
+            action_id=lot_ref + "::REENTER", capability_ref=lot_ref + "::REENTRY_POLICY",
+        ),
+    )
+    concentration = tuple(dict(
+        dimension=dimension, group_ref=group_ref, incumbent_quanta=risk["exposure_current_quanta"],
+        candidate_quanta=execution["quantity_quanta"], limit_quanta=limit, stress_limit_quanta=stress,
+        evidence_ref=f"{case_ref}::CONCENTRATION_POLICY:{dimension}", available_ns=decision,
+        exclusive_expiry_ns=scope["source_use_expiry_ns"],
+    ) for dimension, group_ref, limit, stress in (
+        ("EVENT", scope["event_id"], 7, 6),
+        ("MODEL", _LP06_EXACT_TERMINAL_MODEL_GROUP_V1, 8, 8),
+        ("SOURCE", scope["source_rights_ref"], 9, 9),
+        ("SETTLEMENT", f"UTC_NS::{scope['settlement_ns']}", 10, 10),
+    ))
+    return dict(position=position, concentration=concentration)
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureScopeV1:
+    profile_id: str
+    sleeve_id: str
+    market_id: str
+    event_id: str
+    series_id: str
+    instrument_id: str
+    source_epoch_id: str
+    input_version: str
+    source_rights_ref: str
+    source_version_ref: str
+    terms_ref: str
+    terms_version: str
+    book_publication_ref: str
+    schedule_publication_ref: str
+    no_void_proof_ref: str
+    lead_bucket: str
+    decision_ns: int
+    settlement_ns: int
+    book_available_ns: int
+    schedule_available_ns: int
+    source_use_expiry_ns: int
+    yes_bid: str
+    yes_ask: str
+    bid_contracts: str
+    ask_contracts: str
+    tick: str
+    payout: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureExecutionV1:
+    order_ref: str
+    quote_ref: str
+    fee_ref: str
+    capability_ref: str
+    quantity_quanta: int
+    price_ticks: int
+    quote_depth_quanta: int
+    fee_per_quantum_minor: int
+    decision_ns: int
+    arrival_ns: int
+    quote_available_ns: int
+    quote_expiry_ns: int
+    side: str
+    order_type: str
+    time_in_force: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureCashV1:
+    cash_ref: str
+    partition_ref: str
+    currency: str
+    ledger_basis: str
+    accepted_basis_minor: int
+    available_minor: int
+    reserve_floor_minor: int
+    reserved_minor: int
+    pending_minor: int
+    owner_protected_minor: int
+    quarantined_minor: int
+    reserve_policy_ref: str
+    obligation_ref: str
+    obligation_cash_minor: int
+    obligation_due_ns: int
+    obligation_market_ref: str
+    evidence_available_ns: int
+    exclusive_expiry_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureRiskV1:
+    risk_ref: str
+    constraint_evidence: tuple[tuple[str, str], ...]
+    trade_loss_max_minor: int
+    campaign_loss_max_minor: int
+    campaign_existing_loss_minor: int
+    exposure_current_quanta: int
+    exposure_max_quanta: int
+    capacity_quanta: int
+    rate_current: int
+    rate_max: int
+    market_count_current: int
+    market_count_max: int
+    minimum_incremental_cash_minor: int
+    daily_realized_loss_minor: int
+    weekly_realized_loss_minor: int
+    daily_loss_max_minor: int
+    weekly_loss_max_minor: int
+    hurdle_ref: str
+    scenario_law_ref: str
+    stress_completeness_ref: str
+    evidence_available_ns: int
+    exclusive_expiry_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureScenarioV1:
+    scenario_ref: str
+    outcome: str
+    filled_quanta: int
+    exit_executable_quanta: int
+    conditional_weight_numerator: int
+    conditional_weight_denominator: int
+    settlement_offset_ns: int
+    settlement_ref: str
+    settlement_delay_ref: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureSensitivityV1:
+    arm_id: str
+    variable: str
+    value: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureLotEventV1:
+    child_ref: str
+    economic_event_ref: str
+    journal_ref: str
+    reconciliation_ref: str
+    fee_charge_ref: str
+    sequence: int
+    side: str
+    quantity_quanta: int
+    price_ticks: int
+    fee_minor: int
+    effective_ns: int
+    available_ns: int
+    before_quanta: int
+    after_quanta: int
+    before_basis_minor: int
+    after_basis_minor: int
+    realized_net_minor: int | None
+    cash_delta_minor: int
+    position_event: object
+    journal_transaction: object
+    postings: tuple
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureExitV1:
+    quote_ref: str
+    fee_ref: str
+    price_ticks: int
+    quote_depth_quanta: int
+    fee_per_quantum_minor: int
+    arrival_ns: int
+    quote_available_ns: int
+    quote_expiry_ns: int
+    settlement_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureHeldActionV1:
+    action_id: str
+    kind: str
+    quantity_quanta: int
+    policy_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureReentryV1:
+    closed_child_ref: str
+    closed_available_ns: int
+    minimum_cooldown_ns: int
+    denial_ref: str
+    state: str
+    requested_quanta: int
+    action_id: str
+    capability_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureLotV1:
+    lot_ref: str
+    parent_campaign_ref: str
+    market_ref: str
+    instrument_ref: str
+    held_quanta: int
+    contract_quantum: int
+    reserve_per_contract_minor: int
+    total_carried_basis_minor: int
+    opening_available_minor: int
+    opening_pending_minor: int
+    opening_funding_ref: str
+    reconciliation_ref: str
+    known_at_ns: int
+    exclusive_expiry_ns: int
+    obligation_refs: tuple[str, ...]
+    history: tuple[_LP06FixtureLotEventV1, ...]
+    exit: _LP06FixtureExitV1
+    held_actions: tuple[_LP06FixtureHeldActionV1, ...]
+    reentry: _LP06FixtureReentryV1
+    native_position: object
+    journal_accounts: tuple
+    settled_cash_account_ids: tuple[str, ...]
+    fee_account_ids: tuple[str, ...]
+
+    @property
+    def cash_account_id(self) -> str:
+        return self.settled_cash_account_ids[0]
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06FixtureConcentrationV1:
+    dimension: str
+    group_ref: str
+    incumbent_quanta: int
+    candidate_quanta: int
+    limit_quanta: int
+    stress_limit_quanta: int
+    evidence_ref: str
+    available_ns: int
+    exclusive_expiry_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06OriginalPortfolioFixtureV1:
+    case_ref: str
+    scope: _LP06FixtureScopeV1
+    execution: _LP06FixtureExecutionV1
+    cash: _LP06FixtureCashV1
+    risk: _LP06FixtureRiskV1
+    scenarios: tuple[_LP06FixtureScenarioV1, ...]
+    sensitivities: tuple[_LP06FixtureSensitivityV1, ...]
+    position: _LP06FixtureLotV1
+    concentration: tuple[_LP06FixtureConcentrationV1, ...]
+    transaction_ref: str
+    tape_sha256: str
+    deployment_id: str
+    store_id: str
+    expiry_wall_ns: int
+    no_effect_flags: object = field(default=NO_EFFECTS_V1, init=False)
+
+
+def _read_lp06_portfolio_fixture_tape_v1(tape_bytes, payload):
+    from hashlib import sha256
+    from .serialization import _evidence_canonical_object_v1
+
+    _native_require(_is_lp06_portfolio_fixture_payload_v1(payload) and type(tape_bytes) is bytes
+                    and len(tape_bytes) == payload.tape_byte_count and sha256(tape_bytes).hexdigest() == payload.tape_sha256
+                    and tape_bytes == _build_lp06_portfolio_fixture_tape_v1(payload.capture_cutoff_wall_ns),
+                    "LP06_ORIGINAL_MATCHED_FIXTURE_TAPE_REQUIRED")
+    return _evidence_canonical_object_v1(tape_bytes)
+
+
+def _project_lp06_held_lot_v1(raw, scope, entry, cash) -> _LP06FixtureLotV1:
+    from .accounting import (
+        AccountingAndTCAServiceV1, EntrySideV1, JournalAccountV1, JournalPostingV1, JournalTransactionV1,
+        NormalBalanceV1, PositionEventClassV1, PositionEventV1, project_position_v1,
+    )
+    from .execution_science import ExecutionDepthSnapshotV1, walk_execution_depth_v1
+    from .serialization import deterministic_json
+
+    lot_ref = raw["lot_ref"]
+    cash_id, position_id, fees_id, proceeds_id, released_id = (
+        f"{lot_ref}::ACCOUNT:{name}" for name in ("AVAILABLE", "POSITION_BASIS", "EXPLICIT_FEE", "SALE_PROCEEDS", "RELEASED_BASIS")
+    )
+    accounts = {
+        account_id: JournalAccountV1(account_id, role, normal, "CURRENCY", cash.currency, cash.ledger_basis, "ACTIVE")
+        for account_id, role, normal in (
+            (cash_id, "AVAILABLE_CASH", NormalBalanceV1.DEBIT), (position_id, "POSITION_BASIS", NormalBalanceV1.DEBIT),
+            (fees_id, "FEE_EXPENSE", NormalBalanceV1.DEBIT), (proceeds_id, "SALE_PROCEEDS", NormalBalanceV1.CREDIT),
+            (released_id, "RELEASED_BASIS", NormalBalanceV1.DEBIT),
+        )
+    }
+    history, positions = [], []
+    available_minor = raw["opening_available_minor"]
+    previous_quanta = previous_basis = previous_clock = 0
+    for expected, row in enumerate(raw["history"], 1):
+        event, journal_ref, fee_ref = (row[key] for key in ("economic_event_ref", "journal_ref", "fee_charge_ref"))
+        quantity, price, fee = (row[key] for key in ("quantity_quanta", "price_ticks", "fee_minor"))
+        effective, available = row["effective_ns"], row["available_ns"]
+        buying = row["side"] == "BUY"
+        gross = quantity * price
+        basis_delta = row["after_basis_minor"] - row["before_basis_minor"]
+        quantity_delta = quantity if buying else -quantity
+        expected_basis_delta = gross + fee if buying else -quantity * raw["reserve_per_contract_minor"]
+        _native_require(row["sequence"] == expected and row["side"] in ("BUY", "SELL")
+                        and buying is (expected == 1) and quantity > 0 and fee > 0
+                        and row["before_quanta"] == previous_quanta and row["before_basis_minor"] == previous_basis
+                        and row["after_quanta"] == previous_quanta + quantity_delta >= 0
+                        and basis_delta == expected_basis_delta and row["after_basis_minor"] >= 0
+                        and previous_clock < effective < available <= raw["known_at_ns"] < scope.decision_ns,
+                        "LP06_ORIGINAL_HELD_LOT_BASIS_OR_SEQUENCE_MISMATCH")
+        _admit_lp05_lifecycle_clock_v1(event, effective, available, available, PointInTimeFieldClassV1.EVENT_OUTCOME)
+        settled_delta = -gross - fee if buying else gross - fee
+        native_position = PositionEventV1(
+            event, row["child_ref"], PositionEventClassV1.ACCEPTED_FILL, expected, str(quantity_delta),
+            ("-" if basis_delta < 0 else "") + _lp05_lifecycle_money_v1(abs(basis_delta)),
+            _lp05_lifecycle_utc_v1(effective), _lp05_lifecycle_utc_v1(available), deterministic_json(row),
+        )
+        if buying:
+            transfers = ((cash_id, position_id, gross, event), (cash_id, position_id, fee, fee_ref))
+        else:
+            transfers = ((proceeds_id, cash_id, gross, event), (cash_id, fees_id, fee, fee_ref),
+                         (position_id, released_id, -basis_delta, event))
+        postings = tuple(JournalPostingV1(
+            f"{journal_ref}::{index}:{side.value}", journal_ref, account_id, side, _lp05_lifecycle_money_v1(amount),
+            "CURRENCY", cash.currency, cash.ledger_basis, 2, native_position.effective_at, native_position.recorded_at, ref,
+        ) for index, (credit, debit, amount, ref) in enumerate(transfers, 1)
+            for account_id, side in ((credit, EntrySideV1.CREDIT), (debit, EntrySideV1.DEBIT)))
+        journal = JournalTransactionV1(
+            journal_ref, "FIXTURE_LOT_OPEN" if buying else "FIXTURE_REALIZED_EXIT", (event, fee_ref),
+            tuple(posting.posting_id for posting in postings), native_position.effective_at, native_position.recorded_at,
+            "POSTED_ORIGINAL_FIXTURE_FILL", "DETERMINISTIC_FIXTURE_ONLY",
+        )
+        AccountingAndTCAServiceV1.validate_journal(journal, postings, accounts)
+        _native_require(
+            sum(posting.signed_conservation_value for posting in postings if posting.account_id == cash_id)
+            == Decimal(settled_delta).scaleb(-2)
+            and sum(posting.signed_conservation_value for posting in postings if posting.account_id == position_id)
+            == Decimal(basis_delta).scaleb(-2),
+            "LP06_ORIGINAL_HELD_LOT_POSTING_DELTA_MISMATCH",
+        )
+        available_minor += settled_delta
+        _native_require(available_minor >= 0, "LP06_ORIGINAL_HELD_LOT_UNFUNDED")
+        history.append(_LP06FixtureLotEventV1(
+            **row, realized_net_minor=None if buying else settled_delta + basis_delta, cash_delta_minor=settled_delta,
+            position_event=native_position, journal_transaction=journal, postings=postings,
+        ))
+        positions.append(native_position)
+        previous_quanta, previous_basis, previous_clock = row["after_quanta"], row["after_basis_minor"], available
+
+    current = project_position_v1(
+        position_id=lot_ref, venue_ref=scope.profile_id, market_ref=raw["market_ref"], contract_ref=raw["instrument_ref"],
+        outcome_or_side="YES", events=positions,
+    )
+    exit = _LP06FixtureExitV1(**raw["exit"])
+    _native_require(
+        len(history) == 3 and (raw["market_ref"], raw["instrument_ref"]) == (scope.market_id, scope.instrument_id)
+        and previous_quanta == raw["held_quanta"] == int(current.quantity_text)
+        and previous_basis == raw["total_carried_basis_minor"] == Decimal(current.cost_basis_text) * 100
+        and raw["held_quanta"] * raw["reserve_per_contract_minor"] == raw["total_carried_basis_minor"]
+        and available_minor == cash.available_minor and raw["opening_pending_minor"] == cash.pending_minor
+        and tuple(raw["obligation_refs"]) == (cash.obligation_ref,) and current.position_state == "OPEN"
+        and raw["exclusive_expiry_ns"] == scope.source_use_expiry_ns and raw["contract_quantum"] == 1
+        and raw["reentry"]["closed_child_ref"] == history[-1].child_ref
+        and raw["reentry"]["closed_available_ns"] == history[-1].available_ns
+        and raw["reentry"]["state"] == "UNAVAILABLE_DISTINCT_FRESH_EDGE",
+        "LP06_ORIGINAL_HELD_LOT_RECONCILIATION_MISMATCH",
+    )
+    price = Decimal(_lp05_lifecycle_money_v1(exit.price_ticks))
+    _native_require(exit.quote_ref == scope.book_publication_ref and price == Decimal(scope.yes_bid)
+                    and exit.quote_depth_quanta == Decimal(scope.bid_contracts)
+                    and exit.quote_available_ns == scope.book_available_ns and exit.quote_expiry_ns == scope.source_use_expiry_ns
+                    and exit.arrival_ns == entry.arrival_ns and exit.settlement_ns == scope.settlement_ns
+                    and exit.fee_per_quantum_minor > 0, "LP06_ORIGINAL_HELD_EXIT_QUOTE_NOT_JOINED")
+    walk = walk_execution_depth_v1(
+        side="SELL", requested_quanta=raw["held_quanta"], quantity_quantum=Decimal(raw["contract_quantum"]), limit_price=price,
+        arrival_ns=exit.arrival_ns, snapshot=ExecutionDepthSnapshotV1(
+            "BID", ((price, exit.quote_depth_quanta),), exit.quote_available_ns, exit.quote_available_ns, exit.quote_expiry_ns,
+        ),
+    )
+    actions = tuple(_LP06FixtureHeldActionV1(**row) for row in raw["held_actions"])
+    _native_require(walk.filled_quanta == raw["held_quanta"]
+                    and tuple((row.kind, row.quantity_quanta) for row in actions)
+                    == (("HOLD", raw["held_quanta"]), ("REDUCE", 1), ("EXIT", raw["held_quanta"]), ("SETTLE", raw["held_quanta"])),
+                    "LP06_ORIGINAL_HELD_FORWARD_ACTION_COVERAGE_INCOMPLETE")
+    return _LP06FixtureLotV1(**{
+        **raw, "history": tuple(history), "exit": exit, "obligation_refs": tuple(raw["obligation_refs"]),
+        "held_actions": actions, "reentry": _LP06FixtureReentryV1(**raw["reentry"]), "native_position": current,
+        "journal_accounts": tuple(accounts.values()), "settled_cash_account_ids": (cash_id,), "fee_account_ids": (fees_id,),
+    })
+
+
+def _project_lp06_concentration_v1(rows, scope, position, entry):
+    concentration = tuple(_LP06FixtureConcentrationV1(**row) for row in rows)
+    _native_require(tuple((row.dimension, row.group_ref) for row in concentration) == (
+        ("EVENT", scope.event_id), ("MODEL", _LP06_EXACT_TERMINAL_MODEL_GROUP_V1),
+        ("SOURCE", scope.source_rights_ref), ("SETTLEMENT", f"UTC_NS::{scope.settlement_ns}"),
+    ) and len({row.evidence_ref for row in concentration}) == len(concentration)
+        and all(row.incumbent_quanta == position.held_quanta and row.candidate_quanta == entry.quantity_quanta
+                and 0 <= row.stress_limit_quanta <= row.limit_quanta and row.available_ns == scope.decision_ns
+                < entry.arrival_ns < row.exclusive_expiry_ns == scope.source_use_expiry_ns
+                for row in concentration), "LP06_ORIGINAL_CONCENTRATION_SCOPE_MISMATCH")
+    return concentration
+
+
+def _project_lp06_portfolio_fixture_v1(message, payload, transaction_ref, tape):
+    from .accounting import AccountingAmountV1, AccountingAndTCAServiceV1
+    from .execution_science import ExecutionDepthSnapshotV1, walk_execution_depth_v1
+
+    scope = _LP06FixtureScopeV1(**tape["scope"])
+    execution = _LP06FixtureExecutionV1(**tape["execution"])
+    cash = _LP06FixtureCashV1(**tape["cash"])
+    risk = _LP06FixtureRiskV1(**{
+        **tape["risk"], "constraint_evidence": tuple(map(tuple, tape["risk"]["constraint_evidence"])),
+    })
+    scenarios = tuple(_LP06FixtureScenarioV1(**row) for row in tape["scenarios"])
+    sensitivities = tuple(_LP06FixtureSensitivityV1(**row) for row in tape["sensitivities"])
+    _native_require(
+        (scope.profile_id, scope.sleeve_id, scope.instrument_id) == (payload.profile_id, payload.sleeve_id, payload.instrument_id)
+        and tape["case_ref"] == payload.episode_ids[0]
+        and (execution.order_type, execution.time_in_force) == (payload.order_type, payload.time_in_force)
+        and execution.quote_ref == scope.book_publication_ref
+        and execution.quote_available_ns == scope.book_available_ns
+        and execution.quote_expiry_ns == scope.source_use_expiry_ns
+        and execution.decision_ns == scope.decision_ns
+        and scope.book_available_ns == scope.schedule_available_ns == scope.decision_ns
+        < execution.arrival_ns < scope.source_use_expiry_ns < scope.settlement_ns
+        and scope.settlement_ns - scope.decision_ns == payload.horizons_ns[0]
+        and execution.quantity_quanta == risk.capacity_quanta == payload.support_quanta[-1]
+        and execution.quote_depth_quanta == exact_decimal(scope.ask_contracts, field_name="synthetic quote depth"),
+        "LP06_ORIGINAL_FIXTURE_EXECUTION_SCOPE_MISMATCH",
+    )
+    _admit_lp05_lifecycle_clock_v1(
+        execution.quote_ref, scope.book_available_ns, execution.quote_available_ns, execution.arrival_ns,
+        PointInTimeFieldClassV1.OBSERVATION,
+    )
+    price = Decimal(_lp05_lifecycle_money_v1(execution.price_ticks))
+    _native_require(price == Decimal(scope.yes_ask) and Decimal(scope.tick) == Decimal("0.01"),
+                    "LP06_ORIGINAL_FIXTURE_ASK_GRID_MISMATCH")
+    walk = walk_execution_depth_v1(
+        side=execution.side, requested_quanta=execution.quantity_quanta,
+        quantity_quantum=Decimal(payload.support_quantum_text), limit_price=price, arrival_ns=execution.arrival_ns,
+        snapshot=ExecutionDepthSnapshotV1(
+            "ASK", ((price, execution.quote_depth_quanta),), scope.book_available_ns,
+            execution.quote_available_ns, execution.quote_expiry_ns,
+        ),
+    )
+    _native_require(walk.filled_quanta == execution.quantity_quanta and walk.residual_quanta == 0,
+                    "LP06_ORIGINAL_FIXTURE_INSUFFICIENT_QUOTED_DEPTH")
+    position = _project_lp06_held_lot_v1(tape["position"], scope, execution, cash)
+    concentration = _project_lp06_concentration_v1(tape["concentration"], scope, position, execution)
+    posted_loss = max(0, -sum(row.realized_net_minor or 0 for row in position.history))
+    _native_require(risk.daily_realized_loss_minor == risk.weekly_realized_loss_minor == posted_loss,
+                    "LP06_ORIGINAL_REALIZED_LOSS_RISK_MISMATCH")
+    _native_require(len(scenarios) == 4 and len(sensitivities) == 4
+                    and tuple(row.exit_executable_quanta for row in scenarios) == (position.held_quanta, 0) * 2
+                    and payload.event_count == (7 + len(scenarios) + len(sensitivities) + len(position.history)
+                                                + len(position.held_actions) + len(concentration))
+                    and all(row.settlement_offset_ns >= payload.horizons_ns[0]
+                            and (row.settlement_offset_ns > payload.horizons_ns[0]) is (row.settlement_delay_ref is not None)
+                            and (row.settlement_delay_ref is None or (row.outcome, row.filled_quanta) == ("NO", 0))
+                            for row in scenarios)
+                    and tuple((row.outcome, row.filled_quanta) for row in scenarios) == (
+                        ("YES", walk.filled_quanta), ("YES", 0), ("NO", walk.filled_quanta), ("NO", 0),
+                    )
+                    and len({row.scenario_ref for row in scenarios}) == len(scenarios)
+                    and all(row.conditional_weight_numerator > 0 and row.conditional_weight_denominator > 0 for row in scenarios)
+                    and all(sum(Fraction(row.conditional_weight_numerator, row.conditional_weight_denominator)
+                                for row in scenarios if row.outcome == outcome) == 1 for outcome in ("YES", "NO")),
+                    "LP06_ORIGINAL_FIXTURE_SCENARIO_LAW_INCOMPLETE")
+    _native_require(cash.obligation_cash_minor == cash.pending_minor > 0
+                    and cash.reserve_floor_minor == 5000 and cash.reserved_minor == 0
+                    and cash.reserve_floor_minor <= cash.available_minor
+                    and cash.obligation_market_ref != scope.market_id and cash.obligation_due_ns == scope.settlement_ns
+                    and cash.evidence_available_ns == risk.evidence_available_ns == scope.decision_ns
+                    and cash.exclusive_expiry_ns == risk.exclusive_expiry_ns == scope.source_use_expiry_ns,
+                    "LP06_ORIGINAL_FIXTURE_CASH_RISK_OBLIGATION_SCOPE_MISMATCH")
+    amounts = tuple(AccountingAmountV1(
+        _lp05_lifecycle_money_v1(minor), cash.currency, "CURRENCY", cash.ledger_basis, 2, "EXACT_MINOR_UNIT",
+    ) for minor in (cash.available_minor, cash.reserved_minor, cash.pending_minor, cash.owner_protected_minor,
+                    cash.quarantined_minor, cash.accepted_basis_minor))
+    AccountingAndTCAServiceV1.validate_reserve_conservation(
+        available_cash=amounts[0], reserved_cash=amounts[1], pending_cash=amounts[2],
+        owner_protected_cash=amounts[3], quarantined_cash=amounts[4], accepted_cash_basis=amounts[5],
+    )
+    return _LP06OriginalPortfolioFixtureV1(
+        tape["case_ref"], scope, execution, cash, risk, scenarios, sensitivities, position, concentration, transaction_ref,
+        payload.tape_sha256, message.deployment_id, payload.store_id, message.exclusive_expiry_wall_ns,
+    )
+
+
+def _lp06_original_portfolio_fixture_fence_v1(host_binding):
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+
+    _native_require(type(host_binding) is EvidenceHostBindingV1, "LP06_ORIGINAL_FIXTURE_HOST_STORE_REQUIRED")
+    return EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding)
+
+
+def _publish_lp06_original_portfolio_fixture_v1(*, host_binding, store, signed_message) -> None:
+    from .sqlite_reference import SQLiteReferenceAdapterV1
+
+    _native_require(type(store) is SQLiteReferenceAdapterV1, "LP06_ORIGINAL_FIXTURE_HOST_STORE_REQUIRED")
+    with _lp06_original_portfolio_fixture_fence_v1(host_binding):
+        _, payload = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        _native_require(_is_lp06_portfolio_fixture_payload_v1(payload), "LP06_SIGNED_MATCHED_FIXTURE_REQUIRED")
+        SQLiteReferenceAdapterV1._write_lp05_execution_episode_tape_v1(store, host_binding, signed_message)
+
+
+def _resolve_lp06_original_portfolio_fixture_v1(*, host_binding, store, signed_message) -> _LP06OriginalPortfolioFixtureV1:
+    """Read a current, committed matching fixture under its independently scoped local key."""
+    from .sqlite_reference import SQLiteReferenceAdapterV1
+
+    _native_require(type(store) is SQLiteReferenceAdapterV1, "LP06_ORIGINAL_FIXTURE_HOST_STORE_REQUIRED")
+    with _lp06_original_portfolio_fixture_fence_v1(host_binding):
+        message, payload = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        _native_require(_is_lp06_portfolio_fixture_payload_v1(payload), "LP06_SIGNED_MATCHED_FIXTURE_REQUIRED")
+        first = SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(store, host_binding, signed_message)
+    transaction_ref, tape_bytes = first
+    fixture = _project_lp06_portfolio_fixture_v1(
+        message, payload, transaction_ref, _read_lp06_portfolio_fixture_tape_v1(tape_bytes, payload),
+    )
+    with _lp06_original_portfolio_fixture_fence_v1(host_binding):
+        _native_require(SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(
+            store, host_binding, signed_message,
+        ) == first and _verify_lp05_execution_episode_message_v1(host_binding, signed_message) == (message, payload),
+                        "LP06_ORIGINAL_FIXTURE_CHANGED_BEFORE_RETURN")
+        return fixture
+
+
+def _require_current_lp06_original_portfolio_fixture_v1(*, host_binding, store, signed_message, original) -> None:
+    """Bind the consumer's exact projection to a fresh original read before release."""
+    _native_require(type(original) is _LP06OriginalPortfolioFixtureV1
+                    and _resolve_lp06_original_portfolio_fixture_v1(
+        host_binding=host_binding, store=store, signed_message=signed_message,
+    ) == original, "LP06_ORIGINAL_FIXTURE_PROJECTION_CHANGED_BEFORE_RETURN")
+
+
+@dataclass(frozen=True, slots=True)
+class _PortfolioEconomicsOwnerReadV1:
+    input_lock_id: str
+    receipt_refs: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    blocker: ReasonCode | None
+    blocker_ref: str
+    execution_read: tuple | None = field(repr=False)
+    probability_read: tuple | None = field(repr=False)
+    projection: JointDecisionPolynomialProjectionV36 | None = field(default=None, repr=False)
+    matched_execution_read: tuple | None = field(default=None, repr=False)
+    sensitivity_projections: tuple[tuple[str, str, JointDecisionPolynomialProjectionV36], ...] = ()
+
+    def require_current_before_release(self) -> None:
+        from .sqlite_reference import SQLiteReferenceAdapterV1
+
+        if self.execution_read is not None:
+            host, store, signed, original_tape, original_message = self.execution_read
+            if (
+                SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(store, host, signed) != original_tape
+                or _verify_lp05_execution_episode_message_v1(host, signed) != original_message
+            ):
+                raise InputAuthorityError(ReasonCode.INPUT_PACKET_MISMATCH, "LP06 original execution custody changed")
+        if self.matched_execution_read is not None:
+            host, store, signed, matched_original = self.matched_execution_read
+            _require_current_lp06_original_portfolio_fixture_v1(
+                host_binding=host, store=store, signed_message=signed, original=matched_original,
+            )
+        if self.probability_read is not None:
+            model, probability, probability_request = self.probability_read
+            model.require_current_public_result_v2(probability, probability_request)
+
+
+def _join_lp06_original_portfolio_sources_v1(
+    *, request, admission, probability_request, source, model, probability, fixture, host, store, signed,
+):
+    from hashlib import sha256
+    from .models import (
+        ProbabilityComparatorResultV2, TerminalProbabilityEstimandV2, TerminalProbabilityTaskV2,
+    )
+    from .portfolio_economics import PortfolioEconomicsContextV2
+    from .serialization import deterministic_json
+
+    scope = fixture.scope
+    if model is None:
+        raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISSING, "LP06 matching case needs original ROLE-07 output")
+    model_group, = (row.group_ref for row in fixture.concentration if row.dimension == "MODEL")
+    exact_comparator = model._comparators.get("EXACT_SCOPE")
+    if (
+        type(probability) is not ProbabilityComparatorResultV2
+        or probability.fallback_scope != "EXACT_SCOPE"
+        or exact_comparator is None
+        or probability.comparator_receipt_ref != exact_comparator.receipt_id
+        or model_group != _LP06_EXACT_TERMINAL_MODEL_GROUP_V1
+        or probability_request.task is not TerminalProbabilityTaskV2.SETTLEMENT_YES
+        or probability_request.estimand is not TerminalProbabilityEstimandV2.YES_GIVEN_VALID
+        or probability.use_limit_ref != "US-01::LP04::SYNTHETIC_CONFORMANCE_ONLY"
+        or probability.market_benchmark.book_publication_ref != source.book_publication_ref
+        or source.provenance != "SYNTHETIC_CONFORMANCE_ONLY"
+        or source.no_void_proof_ref is None
+        or (scope.profile_id, scope.sleeve_id) != (request.context.scope.venue_scope_id, model._scope.sleeve_id)
+        or (scope.decision_ns, scope.settlement_ns, scope.source_use_expiry_ns)
+        != (source.decision_anchor_ns, source.scheduled_resolution_ns, source.expires_at_ns)
+        or any(getattr(scope, name) != getattr(source, name) for name in (
+            "market_id", "event_id", "series_id", "instrument_id", "source_epoch_id", "input_version",
+            "source_rights_ref", "source_version_ref", "terms_ref", "terms_version",
+            "book_publication_ref", "schedule_publication_ref", "no_void_proof_ref", "lead_bucket",
+            "book_available_ns", "schedule_available_ns", "yes_bid", "yes_ask", "bid_contracts", "ask_contracts",
+            "tick", "payout",
+        ))
+        or (request.trade_plan_candidate_id, request.no_trade_candidate_id)
+        != ("LP06::LOCAL_TEST::ENTER", "LP06::LOCAL_TEST::NO_TRADE")
+    ):
+        raise InputAuthorityError(ReasonCode.INPUT_SCOPE_MISMATCH, "LP06 exact original source scope or candidate differs")
+
+    execution, cash, risk, position = fixture.execution, fixture.cash, fixture.risk, fixture.position
+    exit_quote = position.exit
+    if (
+        Fraction(source.yes_ask) != execution.price_ticks * Fraction(source.tick)
+        or Fraction(source.ask_contracts) != execution.quote_depth_quanta
+        or Fraction(source.yes_bid) != exit_quote.price_ticks * Fraction(source.tick)
+        or Fraction(source.bid_contracts) != exit_quote.quote_depth_quanta
+        or (scope.decision_ns, scope.book_available_ns) != (execution.decision_ns, execution.quote_available_ns)
+        or not scope.decision_ns <= execution.arrival_ns < min(execution.quote_expiry_ns, source.expires_at_ns)
+        or not all(row.evidence_available_ns <= scope.decision_ns < row.exclusive_expiry_ns for row in (cash, risk))
+        or not (scope.decision_ns < cash.obligation_due_ns == scope.settlement_ns)
+        or cash.obligation_market_ref == scope.market_id
+        or not position.known_at_ns <= scope.decision_ns < position.exclusive_expiry_ns
+        or not scope.decision_ns <= exit_quote.arrival_ns < min(exit_quote.quote_expiry_ns, source.expires_at_ns)
+        or (exit_quote.quote_available_ns, exit_quote.settlement_ns) != (scope.book_available_ns, scope.settlement_ns)
+        or (position.market_ref, position.instrument_ref) != (scope.market_id, scope.instrument_id)
+        or (position.held_quanta, position.total_carried_basis_minor)
+        != (risk.exposure_current_quanta, position.held_quanta * position.reserve_per_contract_minor)
+        or (Fraction(position.native_position.quantity_text), Fraction(position.native_position.cost_basis_text))
+        != (position.held_quanta, Fraction(position.total_carried_basis_minor, 100))
+    ):
+        raise InputAuthorityError(ReasonCode.INPUT_SCOPE_MISMATCH, "LP06 execution and cash are outside the accepted cut")
+
+    receipt_refs = [source.book_publication_ref, source.schedule_publication_ref, fixture.transaction_ref]
+    evidence_refs = [
+        source.terms_ref, source.source_rights_ref, source.schedule_observation_ref, source.no_void_proof_ref,
+        probability.request_input_lock_id, fixture.case_ref, execution.order_ref, execution.quote_ref, execution.fee_ref,
+        execution.capability_ref, cash.cash_ref, cash.partition_ref, cash.reserve_policy_ref, cash.obligation_ref,
+        risk.risk_ref, risk.hurdle_ref,
+        risk.scenario_law_ref, risk.stress_completeness_ref, *(ref for _, ref in risk.constraint_evidence),
+        *(fixture.case_ref + "::" + arm.arm_id for arm in fixture.sensitivities),
+        fixture.case_ref + "::CONCENTRATION_CONDITIONAL",
+        position.lot_ref, position.parent_campaign_ref, position.opening_funding_ref, position.reconciliation_ref,
+        exit_quote.quote_ref, exit_quote.fee_ref, position.reentry.denial_ref, position.reentry.capability_ref,
+        *(action.policy_ref for action in position.held_actions),
+        *(row.evidence_ref for row in fixture.concentration),
+        *(ref for event in position.history for ref in (
+            event.child_ref, event.economic_event_ref, event.journal_ref, event.fee_charge_ref, event.reconciliation_ref,
+        )),
+        *(ref for row in fixture.scenarios for ref in (row.settlement_ref, row.settlement_delay_ref) if ref is not None),
+    ]
+    receipt_refs.append(probability.comparator_receipt_ref)
+    probability_yes = Fraction(probability.probability_yes_given_valid)
+    receipt_refs = tuple(dict.fromkeys(receipt_refs))
+    evidence_refs = tuple(dict.fromkeys(evidence_refs))
+    input_lock_id = "LP06::MATCHED_INPUT_LOCK::" + sha256(deterministic_json((
+        "LP06_MATCHED_G0_SYNTHETIC_V1", request.context, request.requested_at,
+        request.trade_plan_candidate_id, request.no_trade_candidate_id, admission.policy_version, source,
+        probability_request.task, probability_request.estimand, model._scope, probability,
+        scope, fixture.case_ref, fixture.tape_sha256, fixture.transaction_ref, fixture.deployment_id,
+        fixture.store_id, fixture.expiry_wall_ns,
+    )).encode("utf-8")).hexdigest()
+    context = PortfolioEconomicsContextV2(
+        request.context.context_id, input_lock_id, scope.profile_id, cash.currency, cash.ledger_basis,
+        scope.settlement_ns - scope.decision_ns, evidence_refs, evaluated_at_ns=scope.decision_ns,
+    )
+    available = _derive_lp06_fixture_available_cash_v1(cash)
+    projection = _compile_lp06_conditional_portfolio_v1(request, fixture, context, probability_yes, available)
+    sensitivities = tuple(
+        (arm.arm_id, fixture.case_ref + "::" + arm.arm_id,
+         _compile_lp06_conditional_portfolio_v1(request, fixture, context, probability_yes, available, arm=arm))
+        for arm in fixture.sensitivities
+    )
+    sensitivities += ((
+        "CONCENTRATION_CONDITIONAL", fixture.case_ref + "::CONCENTRATION_CONDITIONAL",
+        _compile_lp06_conditional_portfolio_v1(request, fixture, context, probability_yes, available,
+                                               concentration_stress=True),
+    ),)
+    return _PortfolioEconomicsOwnerReadV1(
+        input_lock_id, receipt_refs, evidence_refs, None, "", None, (model, probability, probability_request),
+        projection=projection, matched_execution_read=(host, store, signed, fixture),
+        sensitivity_projections=sensitivities,
+    )
+
+
+def _derive_lp06_fixture_available_cash_v1(cash):
+    from .accounting import AccountingAmountV1, ReconciliationStateV1
+    from .portfolio_economics import derive_portfolio_deployable_cash_v1
+
+    def amount(minor):
+        return AccountingAmountV1(
+            _lp05_lifecycle_money_v1(minor), cash.currency, "CURRENCY", cash.ledger_basis, 2, "EXACT_MINOR_UNIT",
+        )
+
+    return derive_portfolio_deployable_cash_v1(
+        settled_spendable=amount(cash.available_minor), reserve_floor=amount(cash.reserve_floor_minor),
+        owner_protected=amount(cash.owner_protected_minor), quarantined=amount(cash.quarantined_minor),
+        reconciliation=ReconciliationStateV1.RECONCILED, reservations=(),
+    )
+
+
+def _compile_lp06_forward_position_v1(fixture, context, baseline_id):
+    from .portfolio_economics import (
+        ForwardExitFillV1, ForwardExitPlanV1, ForwardExitScenarioV1, ForwardHoldingScenarioV1, HeldPortfolioLotV1,
+        PortfolioActionKindV1, compile_forward_lot_cashflows_v1,
+    )
+
+    position = fixture.position
+    quote = position.exit
+    lot = HeldPortfolioLotV1(
+        position.lot_ref, position.held_quanta, Fraction(position.contract_quantum),
+        Fraction(position.reserve_per_contract_minor, 100), (*position.obligation_refs, position.lot_ref),
+        position.reconciliation_ref,
+    )
+    holdings = tuple(ForwardHoldingScenarioV1(
+        row.scenario_ref, Fraction(fixture.scope.payout) if row.outcome == "YES" else Fraction(0),
+        row.settlement_offset_ns, fixture.scope.no_void_proof_ref, row.settlement_delay_ref or row.settlement_ref,
+    ) for row in fixture.scenarios)
+    actions = {action.kind: action for action in position.held_actions}
+    exits = tuple(ForwardExitPlanV1(
+        action.action_id, action.quantity_quanta, action.policy_ref,
+        quote.quote_available_ns, quote.quote_expiry_ns,
+        tuple(ForwardExitScenarioV1(
+            row.scenario_ref,
+            (ForwardExitFillV1(
+                action.action_id + "::" + row.scenario_ref, min(action.quantity_quanta, row.exit_executable_quanta),
+                quote.price_ticks * Fraction(fixture.scope.tick),
+                Fraction(quote.fee_per_quantum_minor * min(action.quantity_quanta, row.exit_executable_quanta), 100),
+                quote.arrival_ns - fixture.scope.decision_ns, quote.quote_ref, quote.fee_ref,
+            ),) if row.exit_executable_quanta else (),
+        ) for row in fixture.scenarios),
+    ) for action in (actions["REDUCE"], actions["EXIT"]))
+    alternatives = {}
+    for row in compile_forward_lot_cashflows_v1(context=context, lot=lot, scenarios=holdings, exits=exits):
+        action = row.action
+        if action.action_kind is PortfolioActionKindV1.NO_TRADE:
+            action = replace(action, action_id=baseline_id)
+        elif action.action_kind in (PortfolioActionKindV1.HOLD, PortfolioActionKindV1.SETTLE):
+            original = actions[action.action_kind.value]
+            action = replace(action, action_id=original.action_id, quantity_quanta=original.quantity_quanta,
+                             native_capability_refs=(original.policy_ref,))
+        alternatives[action] = row.scenarios
+    return alternatives
+
+
+def _compile_lp06_reconciled_campaign_v1(position):
+    from .portfolio_economics import (
+        CampaignChildOutcomeV1, CampaignHistoryV1, CampaignLotExposureHistoryV1,
+        PortfolioDecisionStateV1, PostedCampaignRealizationV1,
+    )
+
+    opening, *posted_exits = position.history
+    cash_account_id, = position.settled_cash_account_ids
+    cash_account = next(account for account in position.journal_accounts if account.account_id == cash_account_id)
+    children = []
+    for event in posted_exits:
+        before_basis = Fraction(event.before_basis_minor, 100)
+        after_basis = Fraction(event.after_basis_minor, 100)
+        basis_released = before_basis - after_basis
+        children.append(CampaignChildOutcomeV1(
+            event.child_ref, PortfolioDecisionStateV1.POSTED_EXIT_RECONCILED, event.available_ns, (), event.quantity_quanta,
+            basis_released, basis_released * Fraction(event.effective_ns - opening.effective_ns, 1_000_000_000),
+            position.parent_campaign_ref,
+            posted_realizations=(PostedCampaignRealizationV1(
+                position.lot_ref, event.journal_transaction, event.postings, position.journal_accounts,
+                cash_account_id, position.fee_account_ids, event.position_event,
+                Fraction(event.before_quanta), Fraction(event.after_quanta),
+                before_basis, after_basis, event.reconciliation_ref,
+            ),),
+        ))
+    return CampaignHistoryV1(
+        position.parent_campaign_ref, tuple(child.child_ref for child in children), tuple(children),
+        realized_ledger_basis=cash_account.basis,
+        lot_exposure_histories=(CampaignLotExposureHistoryV1(
+            position.lot_ref, tuple(event.position_event for event in position.history),
+        ),),
+    )
+
+
+def _compile_lp06_conditional_portfolio_v1(request, fixture, context, probability_yes, available, *, arm=None,
+                                         concentration_stress=False):
+    from .portfolio_economics import (
+        ActionScenarioInputV1, CapitalLockKnotV1, EconomicComponentClassV1, EconomicComponentLineV2,
+        JointDecisionPolynomialProjectionV36, JointScenarioV1, PortfolioActionKindV1, PortfolioActionV1,
+        PortfolioChoiceInputV1, PortfolioConstraintKindV1, PortfolioConstraintV1,
+    )
+
+    execution, cash, risk, position = fixture.execution, fixture.cash, fixture.risk, fixture.position
+    quantity = execution.quantity_quanta
+    tick = Fraction(fixture.scope.tick)
+    price_ticks = execution.price_ticks
+    fee_minor = execution.fee_per_quantum_minor
+    maximum_fill = quantity
+    loss_limit = risk.trade_loss_max_minor
+    if arm is not None:
+        if arm.variable == "ENTRY_PRICE_TICKS":
+            price_ticks = arm.value
+        elif arm.variable == "FEE_PER_MATCHED_QUANTUM_MINOR":
+            fee_minor = arm.value
+        elif arm.variable == "MAX_FILLED_QUANTA":
+            maximum_fill = arm.value
+        elif arm.variable == "TRADE_LOSS_MAX_MINOR":
+            loss_limit = arm.value
+        else:
+            raise InputAuthorityError(ReasonCode.INPUT_SCHEMA_MISMATCH, "LP06 signed sensitivity variable unavailable")
+    price = price_ticks * tick
+    fee_per_quantum = Fraction(fee_minor, 100)
+    payout = Fraction(fixture.scope.payout)
+    hurdle = max(2 * tick * quantity, Fraction(risk.minimum_incremental_cash_minor, 100))
+    horizon = context.horizon_ns
+    reserved = Fraction(cash.reserved_minor, 100)
+    carried = Fraction(position.total_carried_basis_minor, 100)
+    funded_cash = available + reserved + carried
+    obligations = (*position.obligation_refs, position.lot_ref)
+    arrival_offset = position.exit.arrival_ns - fixture.scope.decision_ns
+    offsets = (0, arrival_offset, horizon)
+
+    # The fixed case signs fill mass conditional on each terminal outcome.
+    # ROLE-07 supplies only the payout-side marginal for the no-void contract.
+    scenarios = tuple(JointScenarioV1(
+        row.scenario_ref, (probability_yes if row.outcome == "YES" else 1 - probability_yes)
+        * Fraction(row.conditional_weight_numerator, row.conditional_weight_denominator),
+    ) for row in fixture.scenarios)
+    types = PortfolioConstraintKindV1
+    constraint_refs = dict(risk.constraint_evidence)
+    cash_total = types.CASH_TOTAL
+    partition = types.CASH_PARTITION_TIME_SCENARIO
+
+    def resource(kind, scope, unit, upper):
+        return PortfolioConstraintV1(
+            f"{kind.value}::{scope}", kind, scope, unit, Fraction(0), Fraction(upper), constraint_refs[kind.value],
+        )
+
+    resources = (
+        resource(cash_total, cash.partition_ref, "USD", min(Fraction(950), funded_cash)),
+        *(resource(partition, f"{cash.partition_ref}::{scenario.scenario_id}::{offset}", "USD", funded_cash)
+          for scenario in scenarios for offset in offsets),
+        resource(types.TRADE_WORST_LOSS, execution.order_ref, "USD", Fraction(loss_limit, 100)),
+        resource(types.CAMPAIGN_WORST_LOSS, risk.risk_ref, "USD", Fraction(risk.campaign_loss_max_minor, 100)),
+        resource(types.EXPOSURE, fixture.scope.instrument_id, "CONTRACTS", risk.exposure_max_quanta),
+        resource(types.CAPACITY, fixture.scope.instrument_id, "CONTRACTS", risk.capacity_quanta),
+        resource(types.RATE, risk.risk_ref, "OPERATIONS", risk.rate_max),
+        resource(types.MARKET_COUNT, cash.partition_ref, "MARKETS", risk.market_count_max),
+        *(PortfolioConstraintV1(
+            f"EXPOSURE::{row.dimension}::{row.group_ref}", types.EXPOSURE, row.group_ref, "CONTRACTS", Fraction(0),
+            Fraction(row.stress_limit_quanta if concentration_stress else row.limit_quanta), row.evidence_ref,
+        ) for row in fixture.concentration),
+    )
+    incumbent_cash = EconomicComponentLineV2(
+        cash.obligation_ref, EconomicComponentClassV1.SETTLEMENT, Fraction(cash.obligation_cash_minor, 100),
+        (cash.cash_ref, cash.obligation_ref),
+    )
+    baseline_id, candidate_id = request.no_trade_candidate_id, request.trade_plan_candidate_id
+    alternatives = _compile_lp06_forward_position_v1(fixture, context, baseline_id)
+    baseline = next(action for action in alternatives if action.action_id == baseline_id)
+    candidate = PortfolioActionV1(
+        candidate_id, PortfolioActionKindV1.ENTER, quantity, True, execution.order_ref,
+        native_capability_refs=(execution.capability_ref,),
+    )
+    reentry = PortfolioActionV1(
+        position.reentry.action_id, PortfolioActionKindV1.REENTER, position.reentry.requested_quanta,
+        True, position.reentry.capability_ref,
+        hard_failures=(position.reentry.state,),
+    )
+    alternatives[candidate] = alternatives[baseline]
+    alternatives[reentry] = alternatives[baseline]
+    axes = (tuple(sorted(alternatives, key=lambda action: action.action_id)),)
+
+    def choice(action):
+        enters = action is candidate
+        command = action.command_ref is not None
+        branches = []
+        peak_quantity = 0
+        worst_loss = Fraction(0)
+        partition_usage = []
+        for row, held in zip(fixture.scenarios, alternatives[action], strict=True):
+            filled = min(row.filled_quanta, maximum_fill) if enters else 0
+            entry_cash = filled * price
+            entry_fee = filled * fee_per_quantum
+            settlement = filled * payout if row.outcome == "YES" else Fraction(0)
+            components = (incumbent_cash, *held.branch.components)
+            if filled:
+                components += (
+                    EconomicComponentLineV2(
+                        execution.order_ref, EconomicComponentClassV1.ENTRY, -entry_cash, (execution.quote_ref,),
+                    ),
+                    EconomicComponentLineV2(
+                        execution.order_ref, EconomicComponentClassV1.DIRECT, entry_fee, (execution.fee_ref,),
+                    ),
+                    EconomicComponentLineV2(
+                        execution.order_ref, EconomicComponentClassV1.SETTLEMENT, settlement,
+                        (fixture.scope.no_void_proof_ref, risk.scenario_law_ref),
+                    ),
+                )
+            knots = tuple(CapitalLockKnotV1(
+                offset, next(knot.locked_cash for knot in reversed(held.branch.capital_lock) if knot.offset_ns <= offset)
+                + (reserved + entry_cash + entry_fee if offset < horizon else Fraction(0)),
+            ) for offset in offsets)
+            branches.append(ActionScenarioInputV1(row.scenario_ref, components, knots, held.branch.obligation_refs))
+            partition_usage.extend(knot.locked_cash for knot in knots)
+            peak_quantity = max(peak_quantity, filled)
+            worst_loss = max(worst_loss, entry_cash + entry_fee - settlement)
+        usage = (
+            max(partition_usage), *partition_usage, worst_loss,
+            Fraction(risk.campaign_existing_loss_minor, 100) + worst_loss,
+            Fraction(risk.exposure_current_quanta + peak_quantity), Fraction(action.quantity_quanta if command else 0),
+            Fraction(risk.rate_current + int(command)), Fraction(risk.market_count_current),
+            *(Fraction(row.incumbent_quanta + min(row.candidate_quanta, peak_quantity)) for row in fixture.concentration),
+        )
+        return PortfolioChoiceInputV1(
+            (action.action_id,), tuple(branches),
+            tuple((resource.constraint_id, value) for resource, value in zip(resources, usage, strict=True)),
+        )
+
+    return JointDecisionPolynomialProjectionV36(
+        context, scenarios, axes, tuple(choice(action) for action in axes[0]), resources, (baseline_id,),
+        obligations, True, True, True, hurdle, len(axes[0]), 1024, exact_distribution_ref=risk.scenario_law_ref,
+        campaign=_compile_lp06_reconciled_campaign_v1(position),
+        daily_realized_loss=Fraction(risk.daily_realized_loss_minor, 100),
+        weekly_realized_loss=Fraction(risk.weekly_realized_loss_minor, 100),
+        daily_loss_cap=Fraction(risk.daily_loss_max_minor, 100),
+        weekly_loss_cap=Fraction(risk.weekly_loss_max_minor, 100),
+    )
+
+
+@contextmanager
+def _read_portfolio_economics_sources_v1(*, registry, request, admission):
+    """Resolve the original offline predecessor roots and hold release custody."""
+    from hashlib import sha256
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .agent_policy import AgentCapabilityDecisionStateV1, AgentCapabilityDecisionV1
+    from .model_risk import require_selected_probability_capability_v2
+    from .models import CompareWithNoTradeRequestV1, STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1
+    from .serialization import deterministic_json
+    from .sqlite_reference import SQLiteReferenceAdapterV1
+
+    if (
+        type(registry) is not CanonicalOwnerPacketRegistryV1
+        or type(request) is not CompareWithNoTradeRequestV1
+        or request.comparison_basis != STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1
+        or type(admission) is not AgentCapabilityDecisionV1
+        or admission.decision_state is not AgentCapabilityDecisionStateV1.ELIGIBLE_FOR_NO_EFFECT_QKU_REQUEST
+        or (admission.request_id, admission.operation_id, admission.principal_id, admission.idempotency_key)
+        != (request.request_id, request.operation_name, request.principal_id, request.idempotency_key)
+    ):
+        raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISMATCH, "LP06 exact admitted request required")
+    binding = getattr(registry, "_portfolio_economics_binding_v1", None)
+    if binding is None:
+        raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISSING, "LP06 original predecessor owners unavailable")
+    owner_registry, probability_request, host, store, signed, matched_case = binding
+    if owner_registry is not registry or probability_request.context != request.context:
+        raise InputAuthorityError(ReasonCode.INPUT_SCOPE_MISMATCH, "LP06 predecessor binding is outside this request")
+
+    probability_request = replace(probability_request, requested_at=request.requested_at)
+    with ExitStack() as fences:
+        if matched_case:
+            fences.enter_context(_lp06_original_portfolio_fixture_fence_v1(host))
+            matched_original = _resolve_lp06_original_portfolio_fixture_v1(
+                host_binding=host, store=store, signed_message=signed,
+            )
+        else:
+            fences.enter_context(EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host))
+            original_message = _verify_lp05_execution_episode_message_v1(host, signed)
+            original_tape = SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(store, host, signed)
+            execution = _resolve_lp05_execution_lifecycle_v1(host_binding=host, store=store, signed_message=signed)
+            execution_pack = _compile_lp05_original_lifecycle_pack_v1(execution)
+
+        require_selected_probability_capability_v2(
+            profile_id=request.context.scope.venue_scope_id, task_id=probability_request.task,
+        )
+        source = resolve_public_terminal_feature_input_v1(
+            publication=probability_request.publication,
+            schedule_publication=probability_request.schedule_publication,
+            context=request.context,
+            lead_bucket=probability_request.lead_bucket.value,
+        )
+        model = registry.terminal_probability_owner_v2()
+        probability = None
+        if model is not None:
+            fences.enter_context(model._lock)
+            fences.enter_context(model._evidence_owner._probability_review_v2()[3])
+            probability = model.resolve_terminal_probability_v2(request=probability_request, source=source)
+            model.require_current_public_result_v2(probability, probability_request)
+        if matched_case:
+            yield _join_lp06_original_portfolio_sources_v1(
+                request=request, admission=admission, probability_request=probability_request, source=source,
+                model=model, probability=probability, fixture=matched_original, host=host, store=store, signed=signed,
+            )
+            return
+
+        execution_source = execution.context
+        payload = execution_source.payload
+        if (
+            payload.profile_id != request.context.scope.venue_scope_id
+            or payload.instrument_id != source.instrument_id
+            or execution_pack.context.decision_ns != source.decision_anchor_ns
+            or execution_source.source_rights_ref != source.source_rights_ref
+            or model is not None and payload.sleeve_id != model._scope.sleeve_id
+        ):
+            blocker = ReasonCode.INPUT_SCOPE_MISMATCH
+            blocker_ref = "LP06::COMMON_SOURCE_SCOPE_UNAVAILABLE"
+        else:
+            # Original LP04/LP05 producer roots do not supply the independent
+            # common scenario, funding, risk, custody or comparison family.
+            blocker = ReasonCode.INPUT_OWNER_MISSING
+            blocker_ref = "LP06::COMMON_ECONOMIC_INPUT_OWNERS_UNAVAILABLE"
+
+        # Keep the original positive-balance reservation, live orders and
+        # pending settlement evidence. These historical local obligations do
+        # not become the separate probability source's current cash state.
+        obligation_refs = tuple(
+            frame.event_id for frame in execution.frames
+            if frame.cash.reserved_minor or frame.cash.pending_minor
+            or (frame.order_or_none is not None and frame.order_or_none.live_quanta)
+        )
+        receipt_refs = [source.book_publication_ref, source.schedule_publication_ref, execution_source.transaction_ref]
+        evidence_refs = [source.source_rights_ref, source.terms_ref, source.schedule_observation_ref,
+                         execution_source.source_rights_ref, execution_source.parameter_ref, *obligation_refs]
+        if source.no_void_proof_ref is not None:
+            evidence_refs.append(source.no_void_proof_ref)
+        if probability is not None:
+            score = getattr(probability, "probability", probability)
+            evidence_refs.append(score.request_input_lock_id)
+            if getattr(score, "prediction_receipt_ref", None) is not None:
+                receipt_refs.extend((score.prediction_receipt_ref, score.calibration_receipt_ref))
+                evidence_refs.append(score.uncertainty_packet_ref)
+            else:
+                receipt_refs.append(score.comparator_receipt_ref)
+
+        # The signed tape digest covers all observed execution inputs, fees,
+        # fill/capacity policy, accounting and obligations, including raw clocks.
+        # No absent joint input is repaired by interpreting an owner label.
+        input_lock_id = "LP06::PREDECESSOR_INPUT_LOCK::" + sha256(deterministic_json((
+            "LP06_G0_PREDECESSORS_V1", request.context, request.requested_at,
+            request.trade_plan_candidate_id, request.no_trade_candidate_id, admission.policy_version,
+            source, probability_request.task, probability_request.estimand,
+            model._scope if model is not None else "PROBABILITY_SCORE_OWNER_ABSENT", probability,
+            execution_source, execution_pack.context, execution_pack.abstention.disposition,
+            blocker_ref, ("COMMON_SCENARIOS_ABSENT", "RISK_AND_FUNDING_ABSENT", "JOINED_CUSTODY_ABSENT"),
+        )).encode("utf-8")).hexdigest()
+        yield _PortfolioEconomicsOwnerReadV1(
+            input_lock_id, tuple(dict.fromkeys(receipt_refs)), tuple(dict.fromkeys(evidence_refs)), blocker, blocker_ref,
+            (host, store, signed, original_tape, original_message),
+            None if model is None else (model, probability, probability_request),
+        )

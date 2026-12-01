@@ -18,6 +18,7 @@ from .errors import ContractValidationError, ReasonCode
 
 if TYPE_CHECKING:
     from ..orderbook_event_state_snapshot.handoff import PublicPublicationHandleV1
+    from .portfolio_economics import NetCashLCBAndNoTradePackV1
 
 
 def _required(value: str, field_name: str) -> None:
@@ -3393,6 +3394,9 @@ class ComputeTerminalProbabilityStackRequestV2(ComputeStackRequestV1):
             )
 
 
+STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1 = "STAGE1_PORTFOLIO_ECONOMICS_V1"
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CompareWithNoTradeRequestV1(OperationRequestEnvelopeV1):
     trade_plan_candidate_id: str
@@ -3816,6 +3820,27 @@ class TerminalProbabilityStackResultV2(StackResultV1):
 class NoTradeComparisonV1(_TypedOperationResultV1):
     comparison_basis: str = ""
     downstream_blocker_ref: str = ""
+    economic_comparison: NetCashLCBAndNoTradePackV1 | None = None
+
+    def __post_init__(self) -> None:
+        _TypedOperationResultV1.__post_init__(self)
+        if self.economic_comparison is not None:
+            from .portfolio_economics import NetCashLCBAndNoTradePackV1, PortfolioDecisionStateV1, PortfolioEconomicsContextV2
+
+            if (
+                type(self.economic_comparison) is not NetCashLCBAndNoTradePackV1
+                or type(self.economic_comparison.context) is not PortfolioEconomicsContextV2
+                or type(self.economic_comparison.state) is not PortfolioDecisionStateV1
+                or self.comparison_basis != STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1
+                or self.downstream_blocker_ref
+                or self.economic_comparison.context.input_lock_id not in self.evidence_refs
+                or not set(self.economic_comparison.context.source_refs) <= set(self.evidence_refs)
+                or self.terminal_route != self.economic_comparison.state.value
+            ):
+                raise ContractValidationError(
+                    ReasonCode.INVALID_CONTRACT,
+                    "economic comparison requires the selected typed no-effect result",
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -4036,6 +4061,15 @@ class CompareWithNoTradeResponseV1(OperationResponseEnvelopeV1):
             NoTradeComparisonV1,
             "comparison",
         )
+        economics = self.comparison.economic_comparison
+        if economics is not None and (
+            self.status is not OperationStatusV1.SUCCEEDED
+            or type(self.context) is not ComputationExecutionContextV1
+            or (economics.context.context_id, economics.context.profile_id)
+            != (self.context.context_id, self.context.scope.venue_scope_id)
+            or not set(self.receipt_refs) <= set(self.comparison.evidence_refs)
+        ):
+            raise ContractValidationError(ReasonCode.INPUT_SCOPE_MISMATCH, "economic comparison context mismatch")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -5342,6 +5376,11 @@ _LP05_EXECUTION_EPISODE_ISSUER_V1 = "LP05::LOCAL_TEST::ISSUER"
 _LP05_EXECUTION_EPISODE_DEPLOYMENT_PREFIX_V1 = "LP05::LOCAL_TEST::"
 _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1 = 300_000_000_000
 
+_LP06_PORTFOLIO_FIXTURE_REF_V1 = "LP06::LOCAL_TEST::MATCHED_TERMINAL_OPPORTUNITY::V1"
+_LP06_PORTFOLIO_FIXTURE_EVENT_COUNT_V1 = 26
+_LP06_PORTFOLIO_FIXTURE_INSTRUMENT_V1 = "SYNTHETIC-TICKER"
+_LP06_PORTFOLIO_FIXTURE_SLEEVE_V1 = "SLEEVE_TEMPORARY_LIQUIDITY_DISLOCATION"
+
 
 def _evidence_signature_domain_v1(kind: EvidenceMessageKindV1) -> bytes:
     if kind is EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE:
@@ -5351,7 +5390,7 @@ def _evidence_signature_domain_v1(kind: EvidenceMessageKindV1) -> bytes:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExecutionEpisodeConformancePayloadV1:
-    """The one local execution-tape binding. It grants no operational use."""
+    """An exact local execution-tape binding with no operational use."""
 
     store_id: str
     tape_record_id: str
@@ -5380,17 +5419,22 @@ class ExecutionEpisodeConformancePayloadV1:
         from .context import _native_retail_decimal_string_v1, _native_retail_finite_decimal_text_v1
 
         _native_ident(self.store_id)
+        cell = (self.sleeve_id, self.instrument_id, self.side, self.order_type, self.time_in_force)
+        prior = (cell == ("SLEEVE_QUEUE_AWARE_MAKER_LIQUIDITY", "LP05::SYNTHETIC_KALSHI_INSTRUMENT",
+                          "YES_BID", "LIMIT", "GTC") and self.post_only is True)
+        matched = (
+            cell == (_LP06_PORTFOLIO_FIXTURE_SLEEVE_V1, _LP06_PORTFOLIO_FIXTURE_INSTRUMENT_V1, "YES_BID", "LIMIT", "IOC")
+            and self.post_only is False
+            and self.episode_ids == (_LP06_PORTFOLIO_FIXTURE_REF_V1,)
+            and self.event_count == _LP06_PORTFOLIO_FIXTURE_EVENT_COUNT_V1
+        )
         _native_require(all(type(value) is str for value in (
                             self.tape_record_id, self.schema_version, self.use, self.profile_id, self.sleeve_id,
                             self.instrument_id, self.side, self.order_type, self.time_in_force, self.clock_domain,
                         )) and self.tape_record_id == _LP05_EXECUTION_EPISODE_SUBJECT_V1
                         and self.schema_version == "1.0" and self.use == "LOCAL_TEST"
-                        and self.profile_id == "KALSHI_US_DCM_DIRECT"
-                        and self.sleeve_id == "SLEEVE_QUEUE_AWARE_MAKER_LIQUIDITY"
-                        and self.instrument_id == "LP05::SYNTHETIC_KALSHI_INSTRUMENT"
-                        and (self.side, self.order_type, self.time_in_force) == ("YES_BID", "LIMIT", "GTC")
-                        and self.post_only is True and self.clock_domain == "UTC_NS",
-                        "LP05_CONFORMANCE_FIXED_CELL")
+                        and self.profile_id == "KALSHI_US_DCM_DIRECT" and self.clock_domain == "UTC_NS"
+                        and (prior or matched), "LP05_CONFORMANCE_FIXED_CELL")
         _native_require(type(self.tape_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", self.tape_sha256) is not None,
                         "LP05_CONFORMANCE_TAPE_SHA256")
         _public_refs_v1(self.episode_ids)

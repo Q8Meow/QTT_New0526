@@ -22,9 +22,37 @@ from tools.ci_branch_context import (
     S1_LP03_EVIDENCE_PLATFORM_RESTART_BRANCH,
     S1_LP04_PROBABILITY_MODEL_BRANCH,
     S1_LP05_EXECUTION_SCIENCE_BRANCH,
+    S1_LP06_PORTFOLIO_ECONOMICS_BRANCH,
     S1_LAUNCH_GRAPH_IMPLEMENTATION_BRANCH,
     S1_PIT_DATA_PHASE_A_01_IMPLEMENTATION_BRANCH,
     S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH,
+)
+
+
+S1_LP06_PORTFOLIO_ECONOMICS_PATH = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/portfolio_economics.py"
+S1_LP06_PORTFOLIO_ECONOMICS_ALLOWED_EXACT_PATHS = frozenset(
+    {
+        S1_LP06_PORTFOLIO_ECONOMICS_PATH,
+        "docs/master_plan/generated/PR152_GrandGlobalDebugLogicalConsistencyAuditEntireQTTRepo.report.json",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/input_resolver.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/models.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/serialization.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/service.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/sqlite_reference.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/accounting/test_contract_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/architecture/test_repository_file_closure.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/test_integration_snapshot_matrix.py",
+        "tests/tools/test_changed_area_validation_router.py",
+        "tests/tools/test_ci_branch_context.py",
+        "tests/tools/test_validation_inventory.py",
+        "tests/tools/test_validation_scope_registry.py",
+        "tools/changed_area_validation_router.py",
+        "tools/ci_branch_context.py",
+        "tools/independent_validate_qku_computation_control_plane_accounting.py",
+        "tools/independent_validate_qku_computation_control_plane_architecture.py",
+        "tools/validation_inventory.py",
+        "tools/validation_scope_registry.py",
+    }
 )
 
 
@@ -3348,6 +3376,16 @@ def explain_pr_scope_decision(branch: str, path: str) -> dict[str, object]:
             "pr_id": None,
             "matched_rule": forbidden_reason,
             "reason": "forbidden_path",
+        }
+    if normalize_branch_context(branch_name) == S1_LP06_PORTFOLIO_ECONOMICS_BRANCH:
+        allowed = normalized in S1_LP06_PORTFOLIO_ECONOMICS_ALLOWED_EXACT_PATHS
+        return {
+            "allowed": allowed,
+            "branch": S1_LP06_PORTFOLIO_ECONOMICS_BRANCH,
+            "normalized_path": normalized,
+            "pr_id": "S1-PORTFOLIO-ECONOMICS-PHASE-A-01",
+            "matched_rule": f"exact:{normalized}" if allowed else "no_s1_lp06_exact_scope_rule",
+            "reason": "registered_exact_path" if allowed else "path_not_registered_for_pr_scope",
         }
     if normalize_branch_context(branch_name) == S1_LP05_EXECUTION_SCIENCE_BRANCH:
         allowed = normalized in S1_LP05_EXECUTION_SCIENCE_ALLOWED_EXACT_PATHS

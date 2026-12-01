@@ -1249,6 +1249,335 @@ def _check_lp05_fixed_lifecycle_owner(tmp_path, monkeypatch) -> None:
         store.close()
 
 
+def _check_lp06_original_portfolio_sources_and_no_trade(tmp_path, monkeypatch) -> None:
+    from functools import partial
+    from fractions import Fraction
+    from importlib.util import find_spec
+    import os
+    from tempfile import TemporaryDirectory
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import input_resolver, portfolio_economics, service
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.evidence import (
+        ComputationEvidenceServiceV1, sign_probability_lifecycle_review_v2,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.model_risk import CalibratedProbabilityModelOwnerV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.models import (
+        CompareWithNoTradeRequestV1, OperationBlockerCodeV1, OperationStatusV1,
+        STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import SQLiteReferenceAdapterV1
+    from tests.source_evidence import test_s1_pit_data_phase_a_01 as pit_source
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_b.test_service_operations import (
+        _common, _lp04_request, _lp04_scope_for_source, provision_lp04_review_hosts_v2,
+    )
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_e import (
+        TEST_BUNDLE_ID, TEST_PRINCIPAL_ID, make_resolver,
+    )
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_f.test_model_risk_llm_matrix import (
+        _lp04_fixture_scope,
+    )
+
+    if os.name != "nt" or find_spec("cryptography") is None:
+        return
+
+    verifier, reviewer, valid_from_ns, valid_until_ns = provision_lp04_review_hosts_v2(
+        candidate_ref="SYN::LP06_ORIGINAL_PREDECESSOR_COMPARISON",
+    )
+
+    class CountingAdmission:
+        def __init__(self, request):
+            self.calls = 0
+            self.owner = make_resolver(
+                operation_id=request.operation_name,
+                envelope_overrides={"context_ref": request.context.context_id, "idempotency_key": request.idempotency_key},
+            )
+
+        def admit_operation(self, request):
+            self.calls += 1
+            return self.owner.admit_operation(request)
+
+    host, store, signed = SQLiteReferenceAdapterV1._open_lp05_execution_episode_owner_v1(
+        tmp_path, validity_ns=60_000_000_000, lifecycle=True,
+    )
+    matched_host, matched_store, matched_signed = SQLiteReferenceAdapterV1._open_lp06_portfolio_fixture_owner_v1(
+        tmp_path, validity_ns=60_000_000_000,
+    )
+    execution_args = dict(host_binding=host, store=store, signed_message=signed)
+    input_resolver._publish_lp05_execution_episode_conformance_v1(**execution_args)
+    matched_args = dict(host_binding=matched_host, store=matched_store, signed_message=matched_signed)
+    input_resolver._publish_lp06_original_portfolio_fixture_v1(**matched_args)
+    signed_case = input_resolver._resolve_lp06_original_portfolio_fixture_v1(**matched_args)
+    assert (
+        signed_case.position.opening_available_minor, signed_case.cash.available_minor,
+        signed_case.cash.reserve_floor_minor, signed_case.cash.pending_minor, signed_case.cash.accepted_basis_minor,
+    ) == (6114, 6000, 5000, 500, 6500)
+    assert input_resolver._derive_lp06_fixture_available_cash_v1(signed_case.cash) == Fraction(10)
+    assert tuple((row.side, row.cash_delta_minor, row.realized_net_minor, row.after_basis_minor)
+                 for row in signed_case.position.history) == (
+        ("BUY", -204, None, 204), ("SELL", 39, -12, 153), ("SELL", 51, 0, 102),
+    )
+    lifecycle = input_resolver._resolve_lp05_execution_lifecycle_v1(**execution_args)
+    pending, = (frame for frame in lifecycle.frames if frame.kind == "SETTLEMENT_DELAY")
+    assert pending.cash.pending_minor == 500
+    def exercise(publication, context):
+        registry = input_resolver.CanonicalOwnerPacketRegistryV1()
+        lp04 = _lp04_request(publication, context, request_case="LP06_PAIRED_G0")
+        request = CompareWithNoTradeRequestV1(
+            **dict(_common("compare_with_no_trade", context=context), requested_at=context.as_of,
+                   principal_id=TEST_PRINCIPAL_ID, capability_bundle_id=TEST_BUNDLE_ID),
+            trade_plan_candidate_id="SYN::LP06::PLAN", no_trade_candidate_id="SYN::LP06::NO_TRADE",
+            comparison_basis=STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1,
+        )
+        authorization = CountingAdmission(request)
+        plane = service.QKUComputationControlPlaneV1(owner_registry=registry, agent_capability_resolver=authorization)
+        missing = plane.compare_with_no_trade(request)
+        assert missing.blocker_codes == (OperationBlockerCodeV1.INPUT_OWNER_MISSING,)
+        assert missing.receipt_refs == () and authorization.calls == 1
+        assert authorization.owner.last_decision.eligible
+        assert authorization.owner.last_decision.runtime_effect_authorized is False
+
+        source = input_resolver.resolve_public_terminal_feature_input_v1(publication=publication, context=context)
+        scope = _lp04_scope_for_source(_lp04_fixture_scope(), source)
+        owner_key, reviewer_key = object(), object()
+        evidence = ComputationEvidenceServiceV1.bind_probability_research_v2(
+            reviewer_id=reviewer.public_configuration.service_principal,
+            review_context=reviewer_key, verifier_host=verifier,
+        )
+        model = CalibratedProbabilityModelOwnerV1(
+            scope=scope, evidence_owner=evidence, owner_context=owner_key, artifact_directory=tmp_path,
+        )
+        proof_ref = "SYN::LP06::JEFFREYS_DATA_ONLY_SUPPORT"
+        comparator_review = sign_probability_lifecycle_review_v2(
+            reviewer_host=reviewer, issuer_principal=verifier.public_configuration.service_principal,
+            action="EXACT_COMPARATOR", root_evidence_ref=proof_ref,
+            record=(scope, scope.scope_id, scope.profile_id, 60, 99, proof_ref, None,
+                    context.as_of, scope.valid_until_utc),
+            valid_from_wall_ns=valid_from_ns, valid_until_wall_ns=valid_until_ns,
+        )
+        signed_comparator = evidence.issue_probability_comparator_v2(
+            review_context=reviewer_key, target_scope=scope, fit_profile_id=scope.profile_id,
+            fit_scope_id=scope.scope_id, positive_clusters=60, fit_clusters=99, proof_ref=proof_ref,
+            valid_from=context.as_of, valid_until=scope.valid_until_utc, signed_review=comparator_review,
+        )
+        model.install_comparator_v2(owner_context=owner_key, receipt=signed_comparator)
+        registry.bind_terminal_probability_owner_v2(model, owner_context=owner_key)
+        expected_score = model.resolve_terminal_probability_v2(request=lp04, source=source)
+        assert expected_score.probability_yes_given_valid == Decimal("0.605")
+        matched_registry = input_resolver.CanonicalOwnerPacketRegistryV1()
+        matched_registry.bind_terminal_probability_owner_v2(model, owner_context=owner_key)
+        matched_registry._bind_portfolio_economics_local_sources_v1(
+            probability_request=lp04, execution_host=matched_host, execution_store=matched_store,
+            execution_authorization=matched_signed, matched_case=True,
+        )
+        matched_request = replace(
+            request, trade_plan_candidate_id="LP06::LOCAL_TEST::ENTER", no_trade_candidate_id="LP06::LOCAL_TEST::NO_TRADE",
+        )
+        matched_admission = CountingAdmission(matched_request)
+        matched_plane = service.QKUComputationControlPlaneV1(
+            owner_registry=matched_registry, agent_capability_resolver=matched_admission,
+        )
+        kernels = []
+        evaluate = portfolio_economics.evaluate_portfolio_economics_v1
+
+        def observe_kernel(projection):
+            kernel = evaluate(projection)
+            kernels.append(kernel)
+            return kernel
+
+        with monkeypatch.context() as observed:
+            observed.setattr(portfolio_economics, "evaluate_portfolio_economics_v1", observe_kernel)
+            decision = matched_plane.compare_with_no_trade(matched_request)
+        assert decision.status is OperationStatusV1.SUCCEEDED, decision
+        assert matched_admission.calls == 1 and matched_admission.owner.last_decision.eligible
+        assert len(kernels) == 6
+        kernel = kernels[0]
+        comparison = decision.comparison.economic_comparison
+        assert comparison.context is kernel.context and kernel.no_effect_flags is NO_EFFECTS_V1
+        assert comparison.context.input_lock_id.startswith("LP06::MATCHED_INPUT_LOCK::")
+        assert {source.no_void_proof_ref, expected_score.request_input_lock_id} <= set(comparison.context.source_refs)
+        states = portfolio_economics.PortfolioDecisionStateV1
+        assert comparison.state is states.CANDIDATE_NO_EFFECT
+        assert comparison.comparison_basis is portfolio_economics.ComparisonBasisV1.FINITE_SCENARIO_EXPECTATION
+        candidate_choice, baseline_choice = (matched_request.trade_plan_candidate_id,), (matched_request.no_trade_candidate_id,)
+        assert comparison.selected_choice == candidate_choice and comparison.baseline_choice == baseline_choice
+        pair, = (item for item in comparison.comparisons if item.left == candidate_choice and item.right == baseline_choice)
+        assert pair.lower == pair.upper == Fraction(1, 2)
+        branches = dict(kernel.cashflows.branches_by_choice)
+        assert tuple(branch.projected_net_cash for branch in branches[candidate_choice]) == (
+            Fraction(48, 5), Fraction(7), Fraction(13, 5), Fraction(5),
+        )
+        assert tuple(branch.projected_net_cash for branch in branches[baseline_choice]) == (
+            Fraction(7), Fraction(7), Fraction(5), Fraction(5),
+        )
+        assert kernel.exposure.current_obligation_refs
+        assert all(set(branch.obligation_refs) == set(kernel.exposure.current_obligation_refs)
+                   for branch in branches[baseline_choice])
+        assert branches[baseline_choice][-1].capital_lock[-1].locked_cash == Fraction(51, 50)
+        assert branches[baseline_choice][0].capital_lock[-1].locked_cash == 0
+        actions = {action.action_kind.value: action for action in kernel.forward_values.axes[0]}
+        reduce_choice, exit_choice = (actions["REDUCE"].action_id,), (actions["EXIT"].action_id,)
+        assert actions["REDUCE"].quantity_quanta == 1 and actions["EXIT"].quantity_quanta == 2
+        assert tuple(branch.projected_net_cash for branch in branches[reduce_choice]) == (
+            Fraction(161, 25), Fraction(7), Fraction(136, 25), Fraction(5),
+        )
+        assert tuple(branch.projected_net_cash for branch in branches[exit_choice]) == (
+            Fraction(147, 25), Fraction(7), Fraction(147, 25), Fraction(5),
+        )
+        assert branches[reduce_choice][0].capital_lock[1].locked_cash == Fraction(51, 100)
+        assert branches[exit_choice][0].capital_lock[1].locked_cash == 0
+        assert branches[exit_choice][-1].capital_lock[-1].locked_cash == Fraction(51, 50)
+        expected_by_choice = {row.choice: row.expected_net_cash for row in kernel.forward_values.values}
+        assert {choice: expected_by_choice[choice] for choice in (baseline_choice, reduce_choice, exit_choice)} == {
+            baseline_choice: Fraction(621, 100), reduce_choice: Fraction(3039, 500), exit_choice: Fraction(2973, 500),
+        }
+        assert {tuple((actions[name].action_id,)) for name in ("NO_TRADE", "HOLD", "SETTLE")} in (
+            set(group) for group in comparison.equivalent_choices
+        )
+        reentry_choice = (actions["REENTER"].action_id,)
+        reentry, = (row for row in kernel.exposure.choices if row.choice == reentry_choice)
+        assert "FRESH_REENTRY_EVIDENCE_UNAVAILABLE" in reentry.failures
+        campaign = kernel.forward_values.campaign
+        assert campaign.realized_net_cash == Fraction(-3, 25)
+        assert campaign.posted_net_cash == Fraction(9, 10)
+        assert campaign.gross_costs == Fraction(1, 50)
+        assert campaign.peak_exposure_upper_cash == Fraction(51, 25)
+        assert campaign.capital_time_cash_seconds == Fraction(561, 10)
+        assert len(campaign.child_refs) == 2
+        assert len(campaign.remaining_lot_balances) == 1
+        assert campaign.remaining_lot_balances[0][1:] == (Fraction(2), Fraction(51, 50))
+        concentration = {
+            resource.constraint.constraint_id.split("::")[1]: resource.usage
+            for choice in kernel.exposure.choices if choice.choice == candidate_choice
+            for resource in choice.constraints
+            if resource.constraint.constraint_id.split("::")[1] in {"EVENT", "MODEL", "SOURCE", "SETTLEMENT"}
+        }
+        assert concentration == dict.fromkeys(("EVENT", "MODEL", "SOURCE", "SETTLEMENT"), Fraction(7))
+        candidate_constraints = next(row.constraints for row in kernel.exposure.choices if row.choice == candidate_choice)
+        funding, = (row for row in candidate_constraints if row.constraint.kind.value == "CASH_TOTAL")
+        assert funding.constraint.upper == Fraction(551, 50)
+        assert signed_case.cash.reserve_policy_ref in comparison.context.source_refs
+        arms = {row.arm_id: row for row in comparison.conditional_sensitivities}
+        for arm_id, expected_state, expected_cash in (
+            ("PRICE_CONDITIONAL", states.CANDIDATE_NO_EFFECT, Fraction(27, 50)),
+            ("FEE_CONDITIONAL", states.NO_TRADE, Fraction(-13, 50)),
+            ("NONFILL_CONDITIONAL", states.NO_TRADE, Fraction(0)),
+            ("RISK_CONDITIONAL", states.NO_TRADE, Fraction(1, 2)),
+            ("CONCENTRATION_CONDITIONAL", states.NO_TRADE, Fraction(1, 2)),
+        ):
+            arm = arms[arm_id]
+            assert (arm.state, arm.candidate_incremental_cash) == (expected_state, expected_cash)
+            assert arm.conditional_assumption_ref in comparison.context.source_refs
+        assert any(reason.startswith("TRADE_WORST_LOSS::") for reason in arms["RISK_CONDITIONAL"].reasons)
+        assert any(reason.startswith("EXPOSURE::EVENT::") for reason in arms["CONCENTRATION_CONDITIONAL"].reasons)
+        wire = json.loads(deterministic_json(decision))["comparison"]["economic_comparison"]
+        assert wire["hurdle_cash"] == {"numerator": "1", "denominator": "10"}
+        assert len(wire["conditional_sensitivities"]) == len(arms) == 5
+        assert all(result.context.input_lock_id == comparison.context.input_lock_id for result in kernels)
+
+        foreign = matched_plane.compare_with_no_trade(replace(matched_request, trade_plan_candidate_id="SYN::FOREIGN_PLAN"))
+        assert foreign.status is OperationStatusV1.BLOCKED
+        assert foreign.blocker_codes == (OperationBlockerCodeV1.INPUT_SCOPE_MISMATCH,)
+        assert foreign.receipt_refs == () and foreign.comparison.economic_comparison is None
+        broader_model = CalibratedProbabilityModelOwnerV1(
+            scope=scope, evidence_owner=evidence, owner_context=owner_key, artifact_directory=tmp_path,
+        )
+        broader_scope = "SYN::LP06::BROADER_ROLE07_SCOPE"
+        broader_authority = "SYN::LP06::BROADER_RESEARCH_AUTH"
+        broader_review = sign_probability_lifecycle_review_v2(
+            reviewer_host=reviewer, issuer_principal=verifier.public_configuration.service_principal,
+            action="BROADER_COMPARATOR", root_evidence_ref=proof_ref,
+            record=(scope, broader_scope, scope.profile_id, 60, 99, proof_ref, broader_authority,
+                    context.as_of, scope.valid_until_utc),
+            valid_from_wall_ns=valid_from_ns, valid_until_wall_ns=valid_until_ns,
+        )
+        broader = evidence.issue_probability_comparator_v2(
+            review_context=reviewer_key, target_scope=scope, fit_profile_id=scope.profile_id,
+            fit_scope_id=broader_scope, positive_clusters=60, fit_clusters=99, proof_ref=proof_ref,
+            broader_authority_ref=broader_authority, valid_from=context.as_of, valid_until=scope.valid_until_utc,
+            signed_review=broader_review,
+        )
+        broader_model.install_comparator_v2(owner_context=owner_key, receipt=broader)
+        assert broader_model.resolve_terminal_probability_v2(request=lp04, source=source).fallback_scope == "BROADER_RESEARCH_SCOPE"
+        broader_registry = input_resolver.CanonicalOwnerPacketRegistryV1()
+        broader_registry.bind_terminal_probability_owner_v2(broader_model, owner_context=owner_key)
+        broader_registry._bind_portfolio_economics_local_sources_v1(
+            probability_request=lp04, execution_host=matched_host, execution_store=matched_store,
+            execution_authorization=matched_signed, matched_case=True,
+        )
+        broader_plane = service.QKUComputationControlPlaneV1(
+            owner_registry=broader_registry, agent_capability_resolver=CountingAdmission(matched_request),
+        )
+        wrong_model_group = broader_plane.compare_with_no_trade(matched_request)
+        assert wrong_model_group.status is OperationStatusV1.BLOCKED
+        assert wrong_model_group.blocker_codes == (OperationBlockerCodeV1.INPUT_SCOPE_MISMATCH,)
+        assert wrong_model_group.receipt_refs == () and wrong_model_group.comparison.economic_comparison is None
+        registry._bind_portfolio_economics_local_sources_v1(
+            probability_request=lp04, execution_host=host, execution_store=store, execution_authorization=signed,
+        )
+        primary = plane.compare_with_no_trade(request)
+        assert authorization.calls == 2
+        assert primary.status is OperationStatusV1.BLOCKED
+        assert primary.blocker_codes == (OperationBlockerCodeV1.INPUT_SCOPE_MISMATCH,)
+        assert primary.comparison.terminal_route == "NO_TRADE_KEEP_OBLIGATIONS"
+        assert primary.comparison.downstream_blocker_ref == "LP06::COMMON_SOURCE_SCOPE_UNAVAILABLE"
+        assert primary.comparison.economic_comparison is None
+        assert primary.context == request.context and primary.comparison.no_authority_flag is True
+        original_lock = primary.comparison.evidence_refs[0]
+        assert original_lock.startswith("LP06::PREDECESSOR_INPUT_LOCK::")
+        assert len(original_lock.rsplit("::", 1)[-1]) == 64
+
+        assert (source.instrument_id, lifecycle.context.payload.instrument_id) == (
+            "SYNTHETIC-TICKER", "LP05::SYNTHETIC_KALSHI_INSTRUMENT",
+        )
+        assert {source.book_publication_ref, source.no_void_proof_ref, lifecycle.context.transaction_ref,
+                pending.event_id} <= set(primary.comparison.evidence_refs)
+        assert primary.receipt_refs == tuple(dict.fromkeys((
+            source.book_publication_ref, source.schedule_publication_ref, lifecycle.context.transaction_ref,
+            signed_comparator.receipt_id,
+        )))
+        assert expected_score.request_input_lock_id in primary.comparison.evidence_refs
+        assert plane.compare_with_no_trade(request) == primary and authorization.calls == 3
+        changed = plane.compare_with_no_trade(replace(request, trade_plan_candidate_id="SYN::LP06::OTHER_PLAN"))
+        assert changed.blocker_codes == primary.blocker_codes and authorization.calls == 4
+        assert changed.comparison.evidence_refs[0] != original_lock
+        assert changed.comparison.evidence_refs[1:] == primary.comparison.evidence_refs[1:]
+
+        finalize = service._finalize_public_response_v1
+
+        def revoke_at_release(**kwargs):
+            response = finalize(**kwargs)
+            host._revoke_lp05_execution_episode_conformance_v1()
+            return response
+
+        with monkeypatch.context() as fault:
+            fault.setattr(service, "_finalize_public_response_v1", revoke_at_release)
+            changed = plane.compare_with_no_trade(request)
+        assert authorization.calls == 5
+        assert changed.status is OperationStatusV1.BLOCKED and changed.receipt_refs == ()
+        assert changed.comparison.downstream_blocker_ref == "LP06::ORIGINAL_OWNER_READ_UNAVAILABLE"
+        assert changed.comparison.economic_comparison is None
+
+        def revoke_matched_at_release(**kwargs):
+            response = finalize(**kwargs)
+            matched_host._revoke_lp05_execution_episode_conformance_v1()
+            return response
+
+        with monkeypatch.context() as fault:
+            fault.setattr(service, "_finalize_public_response_v1", revoke_matched_at_release)
+            rejected = matched_plane.compare_with_no_trade(matched_request)
+        assert rejected.status is OperationStatusV1.BLOCKED and rejected.receipt_refs == ()
+        assert rejected.comparison.economic_comparison is None
+
+    try:
+        with monkeypatch.context() as temporary:
+            temporary.setattr(pit_source, "TemporaryDirectory", partial(TemporaryDirectory, dir=tmp_path))
+            pit_source._exercise_lp04_kalshi_terminal_schedule(exercise, no_void=True)
+    finally:
+        store.close()
+        matched_store.close()
+
+
 def _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from fractions import Fraction
@@ -1480,6 +1809,7 @@ def test_receipt_spine_and_svc_projection_are_one_way_no_effect_views(
 ) -> None:
     _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch)
     _check_lp05_fixed_lifecycle_owner(tmp_path, monkeypatch)
+    _check_lp06_original_portfolio_sources_and_no_trade(tmp_path, monkeypatch)
     inputs = _inputs()
     result = evaluate_mode_snapshot_candidate(inputs)
     receipts = materialize_mode_snapshot_control_receipts(

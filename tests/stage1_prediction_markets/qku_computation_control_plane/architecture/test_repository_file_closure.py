@@ -33,6 +33,7 @@ EXPECTED_PRODUCTION_FILES = {
     "unit_conversion.py",
     "economic_math.py",
     "execution_science.py",
+    "portfolio_economics.py",
     "receipts.py",
     "persistence.py",
     "migrations.py",

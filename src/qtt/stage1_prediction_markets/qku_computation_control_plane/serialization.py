@@ -7,6 +7,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
+from fractions import Fraction
 import json
 import ntpath
 import re
@@ -260,6 +261,32 @@ def _json_value(
                 _check_key(field.name)
             result[field.name] = _json_value(getattr(value, field.name), location=(*location, field.name))
         return result
+    if type(value).__name__ == "NetCashLCBAndNoTradePackV1":
+        from .portfolio_economics import (
+            NetCashLCBAndNoTradePackV1, PairwiseCashBoundV1, PortfolioEconomicSensitivityV1,
+        )
+
+        _native_require(type(value) is NetCashLCBAndNoTradePackV1, "economic comparison wire type mismatch")
+
+        def rational(amount):
+            if type(amount) is not Fraction or max(amount.numerator.bit_length(), amount.denominator.bit_length()) > 8192:
+                raise SerializationSafetyError(ReasonCode.SERIALIZATION_UNSAFE, "economic cash amount is not a bounded rational")
+            return {"numerator": str(amount.numerator), "denominator": str(amount.denominator)}
+
+        if type(value.comparisons) is not tuple or not all(type(pair) is PairwiseCashBoundV1 for pair in value.comparisons):
+            raise SerializationSafetyError(ReasonCode.SERIALIZATION_UNSAFE, "economic cash interval type mismatch")
+        projection = {field.name: getattr(value, field.name) for field in fields(value)}
+        projection["hurdle_cash"] = rational(value.hurdle_cash)
+        projection["comparisons"] = tuple({
+            "left": pair.left, "right": pair.right, "lower": rational(pair.lower), "upper": rational(pair.upper),
+        } for pair in value.comparisons)
+        if not all(type(arm) is PortfolioEconomicSensitivityV1 for arm in value.conditional_sensitivities):
+            raise SerializationSafetyError(ReasonCode.SERIALIZATION_UNSAFE, "economic sensitivity wire type mismatch")
+        projection["conditional_sensitivities"] = tuple({
+            **{field.name: getattr(arm, field.name) for field in fields(arm)},
+            "candidate_incremental_cash": rational(arm.candidate_incremental_cash),
+        } for arm in value.conditional_sensitivities)
+        return _json_value(projection, location=location)
     if is_dataclass(value) and not isinstance(value, type):
         return _json_value(
             {

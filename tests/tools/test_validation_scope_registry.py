@@ -2542,6 +2542,39 @@ def test_s1_launch_graph_scope_is_exactly_owned_and_fail_closed() -> None:
         assert not pr152._is_allowed_pr152_changed_path_for_branch(path, lp05, tracked_report_write_allowed=True)
     for nearby_branch in (lp03, lp04, lp05.upper(), lp05 + "-copy", lp05 + "/"):
         assert not registry.is_pr_scoped_changed_path_allowed(nearby_branch, lp05_kernel)
+    lp06 = "s1-lp06-portfolio-economics"
+    portfolio = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/portfolio_economics.py"
+    assert registry.S1_LP06_PORTFOLIO_ECONOMICS_ALLOWED_EXACT_PATHS == {
+        portfolio,
+        report_path,
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/input_resolver.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/models.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/serialization.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/service.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/sqlite_reference.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/accounting/test_contract_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/architecture/test_repository_file_closure.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/test_integration_snapshot_matrix.py",
+        "tests/tools/test_changed_area_validation_router.py",
+        "tests/tools/test_ci_branch_context.py",
+        "tests/tools/test_validation_inventory.py",
+        "tests/tools/test_validation_scope_registry.py",
+        "tools/changed_area_validation_router.py",
+        "tools/ci_branch_context.py",
+        "tools/independent_validate_qku_computation_control_plane_accounting.py",
+        "tools/independent_validate_qku_computation_control_plane_architecture.py",
+        "tools/validation_inventory.py",
+        "tools/validation_scope_registry.py",
+    }
+    for path in registry.S1_LP06_PORTFOLIO_ECONOMICS_ALLOWED_EXACT_PATHS:
+        decision = registry.explain_pr_scope_decision("refs/heads/" + lp06, path)
+        assert decision["allowed"] and decision["pr_id"] == "S1-PORTFOLIO-ECONOMICS-PHASE-A-01"
+        assert decision["matched_rule"] == "exact:" + path
+        assert pr152._is_allowed_pr152_changed_path_for_branch(path, lp06, tracked_report_write_allowed=True)
+    for path in (portfolio + ".copy", lp05_kernel, ".github/workflows/qtt_validation.yml", "tools/run_validation_gates.py"):
+        assert not registry.is_pr_scoped_changed_path_allowed(lp06, path)
+    for branch in (lp05, lp06.upper(), lp06 + "-copy"):
+        assert not registry.is_pr_scoped_changed_path_allowed(branch, portfolio)
     allowed = registry.explain_pr_scope_decision(lp03, report_path)
     denied = registry.explain_pr_scope_decision(lp03, report_path + ".copy")
     assert allowed["allowed"] and not denied["allowed"]
