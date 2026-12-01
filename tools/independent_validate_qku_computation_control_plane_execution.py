@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import base64
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import (
@@ -18,6 +19,7 @@ from decimal import (
     Overflow,
     ROUND_HALF_EVEN,
 )
+from fractions import Fraction
 import json
 from pathlib import Path
 import sys
@@ -54,7 +56,7 @@ FORBIDDEN_METHODS = {"submit", "cancel", "amend", "sign", "dispatch", "send"}
 NEW_MODULES = (
     "economic_math.py", "receipts.py", "persistence.py", "migrations.py", "outbox.py",
     "transaction.py", "idempotency.py", "rollback.py", "accounting.py", "lifecycle.py",
-    "sqlite_reference.py",
+    "sqlite_reference.py", "execution_science.py",
     "cohort_compiler.py", "input_lock.py", "evidence.py", "model_risk.py",
     "quantum_benchmark.py", "llm_gateway.py",
 )
@@ -87,9 +89,28 @@ LP03_SQLITE_TOPOLOGY_V1 = MappingProxyType({
     ),
 })
 
+_LP05_SYNTHETIC_SQLITE_READBACK_V1 = (
+    ("SQLiteReferenceAdapterV1", "_read_lp05_execution_episode_committed_v1",
+     "5be2e21b0fbd84eaa57ff02e13e5e8bedc58743c0f5dc798b81f38962c188d72"),
+)
+
+
 def _lp03_sqlite_topology_nodes_v1(file_name: str, tree: ast.Module):
     """Match the selected original SQLite owners, including their guarded reads."""
-    profiles = LP03_SQLITE_TOPOLOGY_V1.get(file_name)
+    return _exact_sqlite_topology_nodes_v1(LP03_SQLITE_TOPOLOGY_V1.get(file_name), tree)
+
+
+def _lp05_synthetic_sqlite_readback_nodes_v1(file_name: str, tree: ast.Module):
+    """Enroll only the sealed independent readback for the original LP05 local tape."""
+    profile = _LP05_SYNTHETIC_SQLITE_READBACK_V1 if file_name == "sqlite_reference.py" else None
+    imports, calls = _exact_sqlite_topology_nodes_v1(profile, tree)
+    if (len(imports) == len(calls) == 1 and next(iter(imports)).names[0].name == "_sqlite3"
+            and _qualified_callable_name(next(iter(calls)).func) == "_sqlite3.connect"):
+        return imports, calls
+    return set(), set()
+
+
+def _exact_sqlite_topology_nodes_v1(profiles, tree: ast.Module):
     imports, calls = set(), set()
     if profiles is None:
         return imports, calls
@@ -2028,6 +2049,75 @@ def _lp02_public_execution_contract_failures_v1(trees):
     return failures
 
 
+def _lp05_execution_contract_failures_v1(tree: ast.Module) -> list[str]:
+    """Inspect the private entry points and reconstruct references without importing them."""
+    failures = []
+    functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    required = {
+        "fit_execution_fill_quantities_v1",
+        "replay_execution_fill_counts_v1",
+        "advance_execution_queue_interval_v1",
+        "walk_execution_depth_v1",
+        "project_execution_shortfall_v1",
+        "project_execution_markout_v1",
+        "evaluate_execution_capacity_v1",
+    }
+    if missing := sorted(required - functions):
+        failures.append(f"LP05 private execution computations missing: {missing}")
+
+    # Seconds relative to order rest. Each row contains the end of observation
+    # and exact event times with cumulative quantity and terminal status.
+    initial = (0, False)
+    episodes = (
+        (2, {1: (5, False), 2: (10, True)}),
+        (1, {1: (0, True)}),
+        (1, {}),
+        (2, {}),
+    )
+    masses = Counter({initial: Fraction(1)})
+    fill_summaries = []
+    for time in (1, 2):
+        risk_sets = Counter()
+        transitions = Counter()
+        for observed_until, events in episodes:
+            previous_time = max((event_time for event_time in events if event_time < time), default=0)
+            previous = events.get(previous_time, initial)
+            if observed_until >= time and not previous[1]:
+                risk_sets[previous] += 1
+                if time in events:
+                    transitions[previous, events[time]] += 1
+        updated = masses.copy()
+        for (origin, destination), count in transitions.items():
+            transfer = masses[origin] * Fraction(count, risk_sets[origin])
+            updated[origin] -= transfer
+            updated[destination] += transfer
+        masses = updated
+        pmf = Counter()
+        for (quantity, _terminal), mass in masses.items():
+            pmf[quantity] += mass
+        fill_summaries.append((
+            (pmf[0], pmf[5], pmf[10]), 1 - pmf[0], pmf[10],
+            sum(quantity * mass for quantity, mass in pmf.items()),
+        ))
+    if fill_summaries != [
+        ((Fraction(3, 4), Fraction(1, 4), 0), Fraction(1, 4), 0, Fraction(5, 4)),
+        ((Fraction(3, 4), 0, Fraction(1, 4)), Fraction(1, 4), Fraction(1, 4), Fraction(5, 2)),
+    ]:
+        failures.append("LP05 event-before-censor quantity PMF reference differs")
+
+    possible_queue_ahead = {ahead - canceled_ahead for ahead in range(100, 121) for canceled_ahead in range(21)}
+    if (min(possible_queue_ahead), max(possible_queue_ahead)) != (80, 120):
+        failures.append("LP05 unattributed queue-cancel interval reference differs")
+    for acquisition, liquidation, benchmark in ((55, 47, 50), (-45, -53, -50)):
+        if (10 * (acquisition - benchmark), 10 * (acquisition - liquidation)) != (50, 80):
+            failures.append("LP05 signed shortfall or executable markout reference differs")
+    native_grid = ((0, 0, 0), (10, 8, 10), (20, 14, 25), (30, 18, 60))
+    feasible = tuple(quantity for quantity, fill, cost in native_grid if fill >= 10 and cost <= 30)
+    if feasible != (20,):
+        failures.append("LP05 exhaustive capacity grid reference differs")
+    return failures
+
+
 def main() -> int:
     failures: list[str] = []
     receipt_rows: tuple[IndependentMathRowEvidenceV1, ...] = ()
@@ -2277,6 +2367,7 @@ def main() -> int:
     failures.extend(_f14_execution_contract_failures_v1(REPO_ROOT))
     failures.extend(_source_use_execution_contract_failures_v1(trees))
     failures.extend(_lp02_public_execution_contract_failures_v1(trees))
+    failures.extend(_lp05_execution_contract_failures_v1(trees["execution_science.py"]))
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1

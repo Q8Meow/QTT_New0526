@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -11,7 +11,7 @@ from fractions import Fraction
 import math
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from .bindings import (
     CURRENT_FORMULA_INPUT_AUTHORITY_BY_MATH_ID,
@@ -65,6 +65,9 @@ from .models import (
     ST12FEvidenceStateV1,
 )
 from .specification import FROZEN_FORMULA_REQUIREMENTS
+
+if TYPE_CHECKING:
+    from .execution_science import ExecutionFillFitV1, ExecutionScienceConformanceAssessmentV1
 
 
 def _freeze(value: object, *, _packet_facts=None) -> object:
@@ -9920,3 +9923,245 @@ class PrivateObservationPublisherV1:
                     slot['result'] = _f14_freeze_v1(_f14_plain_v1(observation))
                     slot['state'] = 'RESOLVED'
                 return _f14_freeze_v1(_f14_plain_v1(slot['result']))
+
+
+_LP05_SYNTHETIC_EPISODE_IDS_V1 = (
+    "LP05::SYNTHETIC::PARTIAL", "LP05::SYNTHETIC::CENSOR", "LP05::SYNTHETIC::FULL",
+)
+_LP05_SYNTHETIC_HORIZONS_NS_V1 = tuple(seconds * 10**9 for seconds in (1, 2, 5, 10, 30, 60, 120, 300))
+
+
+def _build_lp05_synthetic_execution_episode_tape_v1(capture_cutoff_wall_ns: int) -> bytes:
+    """Construct the only approved original tape, with no caller-supplied order histories."""
+    from .context import _public_counter_v1
+    from .models import _LP05_EXECUTION_EPISODE_SUBJECT_V1
+    from .serialization import deterministic_json
+
+    _public_counter_v1(capture_cutoff_wall_ns)
+    second = 10**9
+    _native_require(capture_cutoff_wall_ns >= 4 * second, "LP05_SYNTHETIC_CAPTURE_CUTOFF")
+    anchor = capture_cutoff_wall_ns - 3 * second
+    event_layouts = (
+        (("ACK", 0, 0, 10, 0), ("FILL", second, 5, 5, 0), ("TERMINAL_CANCEL", 2 * second, 5, 0, 5)),
+        (("ACK", 0, 0, 10, 0), ("COVERAGE_END", second, 0, 10, 0)),
+        (("ACK", 0, 0, 10, 0), ("TERMINAL_FILL", 2 * second, 10, 0, 0)),
+    )
+    episodes = []
+    for episode_id, layout in zip(_LP05_SYNTHETIC_EPISODE_IDS_V1, event_layouts, strict=True):
+        events = []
+        for sequence, (kind, offset, filled, live, unfilled) in enumerate(layout, 1):
+            observed = anchor + offset
+            events.append(dict(
+                event_id=f"{episode_id}::{sequence}", sequence=sequence, kind=kind,
+                observed_wall_ns=observed, available_wall_ns=observed + 1,
+                cumulative_filled_quanta=filled, live_quanta=live, terminal_unfilled_quanta=unfilled,
+            ))
+        episodes.append(dict(
+            episode_id=episode_id, cluster_id=episode_id + "::COMPONENT",
+            observed_from_wall_ns=anchor, observed_through_wall_ns=events[-1]["observed_wall_ns"], events=events,
+        ))
+    return deterministic_json(dict(
+        schema_version="1.0", record_id=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        origin="SOFTWARE_CONFORMANCE", use="LOCAL_TEST", clock_domain="UTC_NS",
+        source_rights_ref="LP05::LOCAL_TEST::FIXED_SYNTHETIC_TEMPLATE",
+        parameter_ref="LP05::LOCAL_TEST::FROZEN_EXECUTION_CELL",
+        capture_cutoff_wall_ns=capture_cutoff_wall_ns, episodes=episodes,
+    )).encode("utf-8")
+
+
+def _lp05_execution_episode_payload_v1(*, store_id: str, capture_cutoff_wall_ns: int):
+    from hashlib import sha256
+    from .models import ExecutionEpisodeConformancePayloadV1, _LP05_EXECUTION_EPISODE_SUBJECT_V1
+
+    tape = _build_lp05_synthetic_execution_episode_tape_v1(capture_cutoff_wall_ns)
+    return ExecutionEpisodeConformancePayloadV1(
+        store_id=store_id, tape_record_id=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        tape_sha256=sha256(tape).hexdigest(), tape_byte_count=len(tape),
+        episode_ids=_LP05_SYNTHETIC_EPISODE_IDS_V1, event_count=7,
+        capture_cutoff_wall_ns=capture_cutoff_wall_ns, support_quantum_text="1",
+        support_quanta=(0, 5, 10), horizons_ns=_LP05_SYNTHETIC_HORIZONS_NS_V1, maximum_work=10_000,
+    )
+
+
+def _verify_lp05_execution_episode_message_v1(host_binding, signed_message):
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .models import (
+        EvidenceMessageKindV1, _LP05_EXECUTION_EPISODE_AUDIENCE_V1,
+        _LP05_EXECUTION_EPISODE_ISSUER_V1, _LP05_EXECUTION_EPISODE_SUBJECT_V1,
+    )
+
+    _native_require(type(host_binding) is EvidenceHostBindingV1, "LP05_ORIGINAL_HOST_REQUIRED")
+    message, payload = EvidenceHostBindingV1._verify_message_v1(
+        host_binding, signed_message, expected_kind=EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE,
+        expected_issuer=_LP05_EXECUTION_EPISODE_ISSUER_V1, expected_subject=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        expected_audience=_LP05_EXECUTION_EPISODE_AUDIENCE_V1, expected_generation=1,
+    )
+    expected = _lp05_execution_episode_payload_v1(
+        store_id=payload.store_id, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns,
+    )
+    _native_require(payload == expected and payload.capture_cutoff_wall_ns <= message.valid_from_wall_ns,
+                    "LP05_SIGNED_FIXED_SYNTHETIC_TAPE_REQUIRED")
+    return message, payload
+
+
+def _publish_lp05_execution_episode_conformance_v1(*, host_binding, store, signed_message) -> None:
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .sqlite_reference import SQLiteReferenceAdapterV1
+
+    _native_require(type(host_binding) is EvidenceHostBindingV1 and type(store) is SQLiteReferenceAdapterV1,
+                    "LP05_ORIGINAL_HOST_STORE_REQUIRED")
+    with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        SQLiteReferenceAdapterV1._write_lp05_execution_episode_tape_v1(store, host_binding, signed_message)
+
+
+@dataclass(frozen=True, slots=True)
+class _LP05ExecutionEpisodeLocalEvidenceV1:
+    deployment_id: str
+    store_id: str
+    tape_record_id: str
+    tape_sha256: str
+    transaction_ref: str
+    message_nonce: str
+    key_id: str
+    generation: int
+    valid_from_wall_ns: int
+    exclusive_expiry_wall_ns: int
+    fit: ExecutionFillFitV1
+    assessment: ExecutionScienceConformanceAssessmentV1
+    use: str = field(default="LOCAL_TEST", init=False)
+
+    def __post_init__(self) -> None:
+        from .execution_science import ExecutionScienceConformanceAssessmentV1
+
+        _native_require(type(self.assessment) is ExecutionScienceConformanceAssessmentV1,
+                        "LP05_LOCAL_ASSESSMENT_REQUIRED")
+        context = self.assessment.context
+        _native_require(self.fit is self.assessment.fill_and_queue.local_fit and (
+            self.deployment_id, self.store_id, self.tape_record_id, self.tape_sha256, self.transaction_ref,
+            self.message_nonce, self.key_id, self.generation, self.valid_from_wall_ns, self.exclusive_expiry_wall_ns,
+        ) == (
+            context.deployment_id, context.payload.store_id, context.payload.tape_record_id, context.payload.tape_sha256,
+            context.transaction_ref, context.message_nonce, context.key_id, context.generation,
+            context.valid_from_wall_ns, context.exclusive_expiry_wall_ns,
+        ), "LP05_LOCAL_ASSESSMENT_SOURCE_MISMATCH")
+
+
+def _project_lp05_original_execution_episode_v1(original, *, capture_cutoff_wall_ns, requested_quanta):
+    """Conserve the local tape's acknowledged quanta before projecting fill events."""
+    from .execution_science import ExecutionFillEpisodeV1, ExecutionFillEventV1
+
+    anchor = original["observed_from_wall_ns"]
+    observed_through = original["observed_through_wall_ns"]
+    rows = original["events"]
+    _native_require(bool(rows) and type(anchor) is int and type(observed_through) is int
+                    and 0 <= anchor <= observed_through <= capture_cutoff_wall_ns,
+                    "LP05_ORIGINAL_EPISODE_COVERAGE")
+    acknowledged_quanta = rows[0]["live_quanta"]
+    _native_require(type(acknowledged_quanta) is int and 0 < acknowledged_quanta == requested_quanta,
+                    "LP05_ORIGINAL_EPISODE_ACK")
+    previous_time = anchor - 1
+    previous_filled = 0
+    updates = []
+    for sequence, row in enumerate(rows, 1):
+        observed = row["observed_wall_ns"]
+        available = row["available_wall_ns"]
+        _native_require(type(row["sequence"]) is int and row["sequence"] == sequence
+                        and type(observed) is int and type(available) is int
+                        and previous_time < observed <= observed_through
+                        and observed <= available <= capture_cutoff_wall_ns,
+                        "LP05_ORIGINAL_EPISODE_SEQUENCE_OR_CLOCK")
+        filled = row["cumulative_filled_quanta"]
+        live = row["live_quanta"]
+        unfilled = row["terminal_unfilled_quanta"]
+        _native_require(all(type(quanta) is int and quanta >= 0 for quanta in (filled, live, unfilled))
+                        and filled + live + unfilled == acknowledged_quanta,
+                        "LP05_ORIGINAL_EPISODE_QUANTITY_CONSERVATION")
+        kind = row["kind"]
+        if sequence == 1:
+            _native_require(kind == "ACK" and observed == anchor and filled == unfilled == 0,
+                            "LP05_ORIGINAL_EPISODE_ACK")
+        elif kind == "FILL":
+            _native_require(filled > previous_filled and live > 0 and unfilled == 0,
+                            "LP05_ORIGINAL_EPISODE_PARTIAL_FILL")
+            updates.append(ExecutionFillEventV1(observed - anchor, filled, False))
+        elif kind == "TERMINAL_CANCEL":
+            _native_require(filled == previous_filled and live == 0 and unfilled > 0,
+                            "LP05_ORIGINAL_EPISODE_TERMINAL_CANCEL")
+            updates.append(ExecutionFillEventV1(observed - anchor, filled, True))
+        elif kind == "TERMINAL_FILL":
+            _native_require(filled > previous_filled and live == unfilled == 0,
+                            "LP05_ORIGINAL_EPISODE_TERMINAL_FILL")
+            updates.append(ExecutionFillEventV1(observed - anchor, filled, True))
+        elif kind == "COVERAGE_END":
+            _native_require(filled == previous_filled and live > 0 and unfilled == 0,
+                            "LP05_ORIGINAL_EPISODE_CENSOR")
+        else:
+            _native_require(False, "LP05_ORIGINAL_EPISODE_UNSUPPORTED_EVENT")
+        closes_episode = kind in ("TERMINAL_CANCEL", "TERMINAL_FILL", "COVERAGE_END")
+        _native_require(closes_episode == (sequence == len(rows))
+                        and (not closes_episode or observed == observed_through),
+                        "LP05_ORIGINAL_EPISODE_COVERAGE")
+        previous_time, previous_filled = observed, filled
+    return ExecutionFillEpisodeV1(
+        original["episode_id"], original["cluster_id"], observed_through - anchor, tuple(updates),
+    )
+
+
+def _reduce_lp05_execution_episode_tape_v1(tape_bytes: bytes, payload):
+    from hashlib import sha256
+    from .serialization import _evidence_canonical_object_v1
+
+    _native_require(type(tape_bytes) is bytes and len(tape_bytes) == payload.tape_byte_count
+                    and sha256(tape_bytes).hexdigest() == payload.tape_sha256
+                    and tape_bytes == _build_lp05_synthetic_execution_episode_tape_v1(payload.capture_cutoff_wall_ns),
+                    "LP05_REFERENCE_TAPE_ORIGINAL_BYTES")
+    tape = _evidence_canonical_object_v1(tape_bytes)
+    samples = tuple(
+        _project_lp05_original_execution_episode_v1(
+            original, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns,
+            requested_quanta=payload.support_quanta[-1],
+        )
+        for original in tape["episodes"]
+    )
+    return samples, tape["source_rights_ref"], tape["parameter_ref"]
+
+
+def _resolve_lp05_execution_episode_conformance_v1(*, host_binding, store, signed_message):
+    """Return private local diagnostics and abstention after a second original committed read."""
+    from ...agents.pr169_agent_orch1_resolvers import EvidenceHostBindingV1
+    from .execution_science import (
+        ExecutionScienceConformanceContextV1, _assess_execution_science_conformance_v1,
+        fit_execution_fill_quantities_v1,
+    )
+    from .sqlite_reference import SQLiteReferenceAdapterV1
+
+    _native_require(type(host_binding) is EvidenceHostBindingV1 and type(store) is SQLiteReferenceAdapterV1,
+                    "LP05_ORIGINAL_HOST_STORE_REQUIRED")
+    with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        message, payload = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        first = SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(store, host_binding, signed_message)
+        transaction_ref, original_tape = first
+    episodes, source_rights_ref, parameter_ref = _reduce_lp05_execution_episode_tape_v1(original_tape, payload)
+    fit = fit_execution_fill_quantities_v1(
+        episodes=episodes,
+        support_quantum=Decimal(payload.support_quantum_text), support_quanta=payload.support_quanta,
+        horizons_ns=payload.horizons_ns, maximum_work=payload.maximum_work,
+    )
+    context = ExecutionScienceConformanceContextV1(
+        payload=payload, deployment_id=message.deployment_id, transaction_ref=transaction_ref,
+        message_nonce=message.nonce, key_id=message.key_id, generation=message.generation,
+        valid_from_wall_ns=message.valid_from_wall_ns, exclusive_expiry_wall_ns=message.exclusive_expiry_wall_ns,
+        source_rights_ref=source_rights_ref, parameter_ref=parameter_ref,
+    )
+    assessment = _assess_execution_science_conformance_v1(context, fit)
+    with EvidenceHostBindingV1._lp05_execution_episode_fence_v1(host_binding):
+        _native_require(SQLiteReferenceAdapterV1._read_lp05_execution_episode_tape_v1(
+            store, host_binding, signed_message,
+        ) == first, "LP05_ORIGINAL_TAPE_CHANGED_BEFORE_RETURN")
+        current = _verify_lp05_execution_episode_message_v1(host_binding, signed_message)
+        _native_require(current == (message, payload), "LP05_SOURCE_FENCE_CHANGED_BEFORE_RETURN")
+        return _LP05ExecutionEpisodeLocalEvidenceV1(
+            message.deployment_id, payload.store_id, payload.tape_record_id, payload.tape_sha256,
+            transaction_ref, message.nonce, message.key_id, message.generation,
+            message.valid_from_wall_ns, message.exclusive_expiry_wall_ns, fit, assessment,
+        )

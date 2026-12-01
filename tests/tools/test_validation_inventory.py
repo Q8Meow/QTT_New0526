@@ -183,6 +183,7 @@ def test_inventory_has_centralized_qku_validation_entries():
             *inventory.S1_PIT_DATA_PHASE_A_01_ALLOWED_EXACT_PATHS,
             *inventory.S1_PLUGIN_PACKAGE_CURRENTIZATION_ALLOWED_EXACT_PATHS,
             "src/qtt/stage1_prediction_markets/qku_computation_control_plane/probability_model.py",
+            "src/qtt/stage1_prediction_markets/qku_computation_control_plane/execution_science.py",
         )
     )
     assert expected <= set(entries)

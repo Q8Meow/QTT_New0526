@@ -869,9 +869,270 @@ def test_parameter_math_oracle_and_source_semantics_close_under_existing_owners(
     assert ReasonCode.DEPENDENCY_CLOSURE_FAILED.value in pin_mismatch.receipt_refs
 
 
+
+
+def _assert_lp05_original_quantity_lifecycle_v1(tape_bytes, payload) -> None:
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        _project_lp05_original_execution_episode_v1, _reduce_lp05_execution_episode_tape_v1,
+    )
+
+    samples, _, _ = _reduce_lp05_execution_episode_tape_v1(tape_bytes, payload)
+    assert tuple((sample.observed_until_ns, tuple(
+        (event.time_ns, event.cumulative_filled_quanta, event.terminal) for event in sample.events
+    )) for sample in samples) == (
+        (2_000_000_000, ((1_000_000_000, 5, False), (2_000_000_000, 5, True))),
+        (1_000_000_000, ()),
+        (2_000_000_000, ((2_000_000_000, 10, True),)),
+    )
+
+    # Exercise the quantity checks directly without treating altered bytes as an original.
+    for episode_index, row_index, changes, failure in (
+        (0, 0, {"live_quanta": 5}, "ACK"),
+        (0, 1, {"live_quanta": 6}, "QUANTITY_CONSERVATION"),
+        (0, 2, {"live_quanta": 5, "terminal_unfilled_quanta": 0}, "TERMINAL_CANCEL"),
+        (1, 1, {"live_quanta": 0, "terminal_unfilled_quanta": 10}, "CENSOR"),
+        (0, 2, {"kind": "CANCEL_ACK"}, "UNSUPPORTED_EVENT"),
+        (2, 1, {"available_wall_ns": payload.capture_cutoff_wall_ns + 1}, "SEQUENCE_OR_CLOCK"),
+    ):
+        altered = json.loads(tape_bytes)["episodes"][episode_index]
+        altered["events"][row_index].update(changes)
+        with pytest.raises(ContractValidationError, match=f"LP05_ORIGINAL_EPISODE_{failure}$"):
+            _project_lp05_original_execution_episode_v1(
+                altered, capture_cutoff_wall_ns=payload.capture_cutoff_wall_ns,
+                requested_quanta=payload.support_quanta[-1],
+            )
+
+
+def _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from fractions import Fraction
+    from importlib.util import find_spec
+    import os
+    import sqlite3
+    from time import sleep, time_ns
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import execution_science
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import PersistenceContractError
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import (
+        _publish_lp05_execution_episode_conformance_v1, _resolve_lp05_execution_episode_conformance_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import (
+        SQLiteReferenceAdapterV1,
+    )
+
+    open_owner = SQLiteReferenceAdapterV1._open_lp05_execution_episode_owner_v1
+    if os.name != "nt":
+        with pytest.raises(ComputationControlPlaneError, match="LP05_NATIVE_STORE_CONTAINMENT_UNAVAILABLE"):
+            open_owner(tmp_path, validity_ns=30_000_000_000)
+        return
+
+    if find_spec("cryptography") is None:
+        with pytest.raises(ComputationControlPlaneError) as unavailable:
+            open_owner(tmp_path, validity_ns=30_000_000_000)
+        assert unavailable.value.reason_code is ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE
+        return
+
+    def resolve(host, store, signed):
+        return _resolve_lp05_execution_episode_conformance_v1(host_binding=host, store=store, signed_message=signed)
+
+    def publish(host, store, signed):
+        _publish_lp05_execution_episode_conformance_v1(host_binding=host, store=store, signed_message=signed)
+
+    host, store, signed = open_owner(tmp_path, validity_ns=30_000_000_000)
+    try:
+        with pytest.raises(ComputationControlPlaneError, match="LP05_NEW_ORIGINAL_DISPOSABLE_STORE_REQUIRED"):
+            SQLiteReferenceAdapterV1.open_evidence_store_v1(
+                host_binding=host, store_binding=host.public_configuration.store_bindings[0],
+                owned_role_root=Path(store.database_path).parent, busy_timeout_ms=0, max_transaction_attempts=1,
+            )
+        with pytest.raises(ComputationControlPlaneError) as unpublished:
+            resolve(host, store, signed)
+        assert unpublished.value.reason_code is ReasonCode.EVIDENCE_PUBLICATION_UNPROVEN
+
+        def interrupted_readback(*args):
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "synthetic readback interruption")
+
+        with monkeypatch.context() as patch_read:
+            patch_read.setattr(SQLiteReferenceAdapterV1, "_read_lp05_execution_episode_committed_v1", interrupted_readback)
+            with pytest.raises(ComputationControlPlaneError, match="synthetic readback interruption"):
+                publish(host, store, signed)
+        with pytest.raises(ComputationControlPlaneError) as pending_readback:
+            resolve(host, store, signed)
+        assert pending_readback.value.reason_code is ReasonCode.EVIDENCE_PUBLICATION_UNPROVEN
+        publish(host, store, signed)
+        publish(host, store, signed)
+        assert store._connection.execute("SELECT count(*) FROM receipt_records").fetchone() == (1,)
+        output = resolve(host, store, signed)
+        assert output.use == "LOCAL_TEST" and output.fit.no_order_authority
+        assert output.store_id == host.public_configuration.store_bindings[0].store_id
+        assert output.transaction_ref.startswith(output.tape_record_id + "::")
+        assert output.fit.horizons[0].quantity_pmf == (
+            (0, Fraction(2, 3)), (5, Fraction(1, 3)), (10, Fraction(0)),
+        )
+        assert output.fit.horizons[-1].quantity_pmf == (
+            (0, Fraction(0)), (5, Fraction(1, 3)), (10, Fraction(2, 3)),
+        )
+        assessment = output.assessment
+        context = assessment.context
+        assert (context.payload.use, context.payload.profile_id, context.payload.instrument_id) == (
+            "LOCAL_TEST", "KALSHI_US_DCM_DIRECT", "LP05::SYNTHETIC_KALSHI_INSTRUMENT",
+        )
+        assert context.payload.tape_sha256 == output.tape_sha256
+        assert context.source_rights_ref == "LP05::LOCAL_TEST::FIXED_SYNTHETIC_TEMPLATE"
+        assert context.parameter_ref == "LP05::LOCAL_TEST::FROZEN_EXECUTION_CELL"
+        assert context.no_effect_flags is NO_EFFECTS_V1
+        with host._lp05_execution_episode_fence_v1():
+            _, tape_bytes = store._read_lp05_execution_episode_tape_v1(host, signed)
+        _assert_lp05_original_quantity_lifecycle_v1(tape_bytes, context.payload)
+        assert all(child.context is context for child in (
+            assessment.fill_and_queue, assessment.tca_and_markout, assessment.capacity_frontier,
+            assessment.abstention,
+        ))
+        assert assessment.fill_and_queue.local_fit is output.fit
+        assert assessment.fill_and_queue.unavailable_inputs == ("NATIVE_QUEUE_HISTORY", "ACCEPTED_MARKET_FILL_MODEL")
+        assert assessment.tca_and_markout.unavailable_inputs == (
+            "ORIGINAL_EXECUTION_PRICES", "ORIGINAL_EXECUTABLE_BENCHMARKS", "EFFECTIVE_FEES_AND_REBATES",
+            "ACCEPTED_IMPACT_SURFACE",
+        )
+        assert assessment.capacity_frontier.largest_feasible_quanta is None
+        assert assessment.capacity_frontier.executable_quantity_quanta == 0
+        assert assessment.capacity_frontier.unavailable_inputs == (
+            "ADMITTED_CAPACITY_GRID_AND_LIMITS", "ACCEPTED_FILL_COST_AND_FLOW_BOUNDS",
+        )
+        assert assessment.abstention.terminal_route == "ABSTAIN_SOURCE_INVALID"
+        assert assessment.abstention.blockers == (
+            "ABSTAIN_SOURCE_INVALID", "ABSTAIN_VENUE_SEMANTICS", "ABSTAIN_PIT_SEQUENCE", "ABSTAIN_FEATURE_INVALID",
+            "ABSTAIN_MODEL_INVALID", "ABSTAIN_INSUFFICIENT_EVIDENCE", "ABSTAIN_UNCERTAINTY", "ABSTAIN_RESOURCE",
+        )
+        checks = dict(assessment.abstention.market_use_checks)
+        assert checks["ABSTAIN_CALIBRATION_DRIFT"] == checks["NO_TRADE_ZERO_CAPACITY"] == "UNEVALUATED"
+        with pytest.raises(TypeError):
+            replace(output, use="MODEL_FIT")
+        with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_FIXED_CELL"):
+            replace(context.payload, profile_id="GEMINI_TITAN_DIRECT")
+        with pytest.raises(ComputationControlPlaneError, match="LP05 conformance context"):
+            replace(context, transaction_ref="LP05::DIFFERENT_TRANSACTION")
+        with pytest.raises(ComputationControlPlaneError, match="LP05 fit does not match"):
+            replace(assessment.fill_and_queue, local_fit=replace(output.fit, support_quanta=(0, 10)))
+        with pytest.raises(ComputationControlPlaneError, match="complete ordered precedence table"):
+            replace(assessment.abstention, market_use_checks=assessment.abstention.market_use_checks[::-1])
+
+        other_host, other_store, other_message = open_owner(tmp_path, validity_ns=30_000_000_000)
+        try:
+            with pytest.raises(ComputationControlPlaneError):
+                resolve(host, store, other_message)
+            with pytest.raises(ComputationControlPlaneError):
+                resolve(host, other_store, signed)
+            publish(other_host, other_store, other_message)
+            other_output = resolve(other_host, other_store, other_message)
+            with pytest.raises(ComputationControlPlaneError, match="same original context"):
+                replace(assessment, capacity_frontier=other_output.assessment.capacity_frontier)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_LOCAL_ASSESSMENT_SOURCE_MISMATCH"):
+                replace(output, assessment=other_output.assessment)
+        finally:
+            other_store.close()
+
+        real_fit = execution_science.fit_execution_fill_quantities_v1
+
+        def revoked_during_fit(**kwargs):
+            result = real_fit(**kwargs)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(host._revoke_lp05_execution_episode_conformance_v1).result(timeout=3)
+            return result
+
+        with monkeypatch.context() as patch_fit:
+            patch_fit.setattr(execution_science, "fit_execution_fill_quantities_v1", revoked_during_fit)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+                resolve(host, store, signed)
+        with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+            resolve(host, store, signed)
+    finally:
+        store.close()
+
+    for changed in (False, True):
+        copied_host, copied_store, copied_message = open_owner(tmp_path, validity_ns=30_000_000_000)
+        try:
+            with copied_host._lp05_execution_episode_fence_v1():
+                _, row, _ = copied_store._lp05_execution_episode_store_row_v1(copied_host, copied_message)
+                if changed:
+                    body = row[-1].replace("SYNTHETIC::FULL", "SYNTHETIC::FAKE", 1)
+                    assert body != row[-1] and len(body) == len(row[-1])
+                    row = (*row[:-1], body)
+                # Simulate externally preloaded bytes in this disposable store.
+                copied_store._connection.execute("BEGIN IMMEDIATE")
+                copied_store._connection.execute("INSERT INTO receipt_records VALUES(?,?,?,?,?)", row)
+                with pytest.raises(ComputationControlPlaneError, match="LP05_COMMITTED_READ_REQUIRES_IDLE_STORE"):
+                    resolve(copied_host, copied_store, copied_message)
+                copied_store._connection.execute("COMMIT")
+            with pytest.raises(ComputationControlPlaneError, match="LP05_ORIGINAL_SYNTHETIC_PUBLICATION_REQUIRED"):
+                resolve(copied_host, copied_store, copied_message)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_UNIQUE_SYNTHETIC_TAPE"):
+                publish(copied_host, copied_store, copied_message)
+        finally:
+            copied_store.close()
+
+    mutated_host, mutated_store, mutated_message = open_owner(tmp_path, validity_ns=30_000_000_000)
+    try:
+        publish(mutated_host, mutated_store, mutated_message)
+        original = resolve(mutated_host, mutated_store, mutated_message)
+
+        connection = mutated_store._connection
+        stored, = connection.execute(
+            "SELECT payload_json FROM receipt_records WHERE record_id=?", (original.tape_record_id,),
+        ).fetchone()
+        altered = stored.replace("SYNTHETIC::FULL", "SYNTHETIC::FAKE", 1)
+        assert altered != stored and len(altered.encode()) == len(stored.encode())
+        with pytest.raises(sqlite3.IntegrityError, match="append-only table"):
+            connection.execute("UPDATE receipt_records SET payload_json=? WHERE record_id=?",
+                               (altered, original.tape_record_id))
+
+        # Keep native guards in force. Inject equal-length changed bytes at the
+        # authenticated reader boundary after its genuine native read completes.
+        real_read = SQLiteReferenceAdapterV1._read_lp05_execution_episode_committed_v1
+        reads = []
+
+        def altered_readback(*args):
+            tape = real_read(*args)
+            reads.append(tape)
+            return tape if len(reads) == 1 else tape.replace(b"SYNTHETIC::FULL", b"SYNTHETIC::FAKE", 1)
+
+        with monkeypatch.context() as patch_read:
+            patch_read.setattr(SQLiteReferenceAdapterV1, "_read_lp05_execution_episode_committed_v1", altered_readback)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_ORIGINAL_TAPE_CHANGED_BEFORE_RETURN"):
+                resolve(mutated_host, mutated_store, mutated_message)
+        assert len(reads) == 2 and reads[0] == reads[1]
+        assert time_ns() < original.exclusive_expiry_wall_ns
+    finally:
+        mutated_store.close()
+
+
+    short_host, short_store, short_signed = open_owner(tmp_path, validity_ns=3_000_000_000)
+    try:
+        publish(short_host, short_store, short_signed)
+        expiry = short_host.public_configuration.verification_keys[0].exclusive_expiry_wall_ns
+        began = []
+
+        def expired_during_fit(**kwargs):
+            began.append(time_ns())
+            result = real_fit(**kwargs)
+            sleep(max(0, expiry - time_ns()) / 10**9 + 0.002)
+            return result
+
+        with monkeypatch.context() as patch_fit:
+            patch_fit.setattr(execution_science, "fit_execution_fill_quantities_v1", expired_during_fit)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+                resolve(short_host, short_store, short_signed)
+        assert len(began) == 1 and began[0] < expiry <= time_ns()
+        with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+            resolve(short_host, short_store, short_signed)
+    finally:
+        short_store.close()
+
+
 def test_receipt_spine_and_svc_projection_are_one_way_no_effect_views(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch)
     inputs = _inputs()
     result = evaluate_mode_snapshot_candidate(inputs)
     receipts = materialize_mode_snapshot_control_receipts(

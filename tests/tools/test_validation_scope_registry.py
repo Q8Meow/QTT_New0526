@@ -2494,6 +2494,54 @@ def test_s1_launch_graph_scope_is_exactly_owned_and_fail_closed() -> None:
     report_path = pr152.c.REPORT_PATH.as_posix()
     assert pr152._is_allowed_pr152_changed_path_for_branch(report_path, lp04, tracked_report_write_allowed=True)
     assert not registry.is_pr_scoped_changed_path_allowed(lp04, report_path + ".copy")
+    lp05 = "s1-lp05-execution-science"
+    lp05_kernel = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/execution_science.py"
+    lp05_paths = {
+        report_path,
+        lp05_kernel,
+        "src/qtt/agents/pr169_agent_orch1_resolvers.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/input_resolver.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/models.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/persistence.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/sqlite_reference.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/architecture/test_repository_file_closure.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/execution/test_contract_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/test_integration_snapshot_matrix.py",
+        "tests/tools/test_changed_area_validation_router.py",
+        "tests/tools/test_ci_branch_context.py",
+        "tests/tools/test_validation_inventory.py",
+        "tests/tools/test_validation_scope_registry.py",
+        "tools/changed_area_validation_router.py",
+        "tools/ci_branch_context.py",
+        "tools/independent_validate_qku_computation_control_plane_architecture.py",
+        "tools/independent_validate_qku_computation_control_plane_execution.py",
+        "tools/independent_validate_qku_computation_control_plane_operations.py",
+        "tools/validation_inventory.py",
+        "tools/validation_scope_registry.py",
+    }
+    assert registry.S1_LP05_EXECUTION_SCIENCE_ALLOWED_EXACT_PATHS == lp05_paths
+    for path in lp05_paths:
+        assert registry.explain_pr_scope_decision("refs/heads/" + lp05, path) == {
+            "allowed": True,
+            "branch": lp05,
+            "normalized_path": path,
+            "pr_id": "S1-EXECUTION-SCIENCE-PHASE-A-01",
+            "matched_rule": "exact:" + path,
+            "reason": "registered_exact_path",
+        }
+        assert pr152._is_allowed_pr152_changed_path_for_branch(path, lp05, tracked_report_write_allowed=True)
+    for path in (
+        kernel, lp05_kernel + ".copy", lp05_kernel.upper(), "/" + lp05_kernel,
+        "src/qtt/pretrade/execution_science.py", report_path + ".copy",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/input_resolver.py.copy",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/test_integration_snapshot_matrix.py.copy",
+        "tools/run_validation_gates.py", "tools/currentize_pr152_after_generated_artifacts.py",
+        ".github/workflows/qtt_validation.yml",
+    ):
+        assert not registry.is_pr_scoped_changed_path_allowed(lp05, path)
+        assert not pr152._is_allowed_pr152_changed_path_for_branch(path, lp05, tracked_report_write_allowed=True)
+    for nearby_branch in (lp03, lp04, lp05.upper(), lp05 + "-copy", lp05 + "/"):
+        assert not registry.is_pr_scoped_changed_path_allowed(nearby_branch, lp05_kernel)
     allowed = registry.explain_pr_scope_decision(lp03, report_path)
     denied = registry.explain_pr_scope_decision(lp03, report_path + ".copy")
     assert allowed["allowed"] and not denied["allowed"]

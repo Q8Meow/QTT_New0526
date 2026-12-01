@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -1216,7 +1217,7 @@ class _EvidenceRoleSigningCapabilityV1:
     def _sign_typed_v1(self, host, message):
         from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
         from ..stage1_prediction_markets.qku_computation_control_plane.models import (
-            EvidenceAuthorizationMessageV1, EvidenceSignedMessageV1,
+            EvidenceAuthorizationMessageV1, EvidenceKeyPurposeV1, EvidenceSignedMessageV1, _evidence_signature_domain_v1,
         )
         from ..stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
 
@@ -1226,8 +1227,10 @@ class _EvidenceRoleSigningCapabilityV1:
         key = self.__key_record
         _native_require((message.key_id, message.key_purpose, message.issuer, message.origin, message.deployment_id)
                         == (key.key_id, key.purpose, key.principal, key.origin, key.deployment_id), "LP03_SIGNING_SCOPE")
+        if key.purpose is EvidenceKeyPurposeV1.EXECUTION_EPISODE_CONFORMANCE:
+            EvidenceHostBindingV1._require_execution_episode_message_v1(host, message)
         raw = deterministic_json(message).encode("utf-8")
-        domain_message = b"QTT-LP03-EVIDENCE-AUTH-V1\0" + raw
+        domain_message = _evidence_signature_domain_v1(message.kind) + raw
         _native_require(len(domain_message) <= 65536, "LP03_SIGNING_BYTE_BOUND")
         signature = self.__native_sign(self.__key, domain_message)
         return EvidenceSignedMessageV1(raw.decode("utf-8"), signature.hex())
@@ -1242,7 +1245,8 @@ class EvidenceHostBindingV1:
     """
 
     __slots__ = ("__configuration", "__signing", "__process_id", "__getpid", "__wall_ns",
-                 "__nonce_bytes", "__lock", "__selected_key")
+                 "__nonce_bytes", "__lock", "__selected_key", "__execution_episode_scope",
+                 "__execution_episode_signed", "__execution_episode_revoked", "__execution_episode_deadline")
 
     def __init__(self):
         raise TypeError("use the explicit protected loader or software-conformance composition")
@@ -1270,7 +1274,7 @@ class EvidenceHostBindingV1:
         from types import BuiltinFunctionType
         from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
         from ..stage1_prediction_markets.qku_computation_control_plane.models import (
-            EvidenceHostPublicConfigurationV1, EvidenceOriginV1,
+            EvidenceHostPublicConfigurationV1, EvidenceKeyPurposeV1, EvidenceOriginV1,
         )
 
         _native_require(cls is EvidenceHostBindingV1 and type(configuration) is EvidenceHostPublicConfigurationV1,
@@ -1278,6 +1282,8 @@ class EvidenceHostBindingV1:
         EvidenceHostPublicConfigurationV1.__post_init__(configuration)
         _native_require(configuration.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE,
                         "LP03_SYNTHETIC_KEYS_NOT_OBSERVED_AUTHORITY")
+        _native_require(all(item.purpose is not EvidenceKeyPurposeV1.EXECUTION_EPISODE_CONFORMANCE
+                            for item in configuration.verification_keys), "LP05_CONFORMANCE_FACTORY_REQUIRED")
         _native_require(all(type(fn) is BuiltinFunctionType for fn in (getpid, urandom, time_ns)),
                         "LP03_NATIVE_HOST_OBSERVATIONS_REQUIRED")
         selected = next(item for item in configuration.verification_keys if item.key_id == configuration.signing_key_id)
@@ -1289,7 +1295,97 @@ class EvidenceHostBindingV1:
         result.__nonce_bytes = urandom
         result.__lock = RLock()
         result.__selected_key = selected
+        result.__execution_episode_scope = None
+        result.__execution_episode_signed = None
+        result.__execution_episode_revoked = False
+        result.__execution_episode_deadline = None
         result.__signing = _EvidenceRoleSigningCapabilityV1(key=role_signing_key, key_record=selected, host=result)
+        return result
+
+    @classmethod
+    def for_lp05_execution_episode_conformance_v1(
+        cls, store_binding, *, conformance_payload, valid_from_wall_ns, exclusive_expiry_wall_ns,
+    ):
+        """Create the one-use, local conformance host with a fresh in-memory key."""
+        import sys
+        import sysconfig
+        from _thread import RLock
+        from os import getpid, urandom
+        from time import monotonic_ns, time_ns
+        from types import BuiltinFunctionType
+
+        from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require, _public_counter_v1
+        from ..stage1_prediction_markets.qku_computation_control_plane.errors import AuthorityDeniedError, ReasonCode
+        from ..stage1_prediction_markets.qku_computation_control_plane.input_resolver import _lp05_execution_episode_payload_v1
+        from ..stage1_prediction_markets.qku_computation_control_plane.models import (
+            EvidenceAbsenceV1, EvidenceEnvironmentIdentityV1, EvidenceHostPublicConfigurationV1, EvidenceKeyPurposeV1,
+            EvidenceOriginV1, EvidenceStoreBindingV1, EvidenceVerificationKeyV1, ExecutionEpisodeConformancePayloadV1,
+            _LP05_EXECUTION_EPISODE_ISSUER_V1, _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1,
+            _LP05_EXECUTION_EPISODE_SUBJECT_V1,
+        )
+        from ..stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
+
+        _native_require(cls is EvidenceHostBindingV1 and type(store_binding) is EvidenceStoreBindingV1
+                        and type(conformance_payload) is ExecutionEpisodeConformancePayloadV1,
+                        "LP05_CONFORMANCE_FACTORY_TYPE")
+        EvidenceStoreBindingV1.__post_init__(store_binding)
+        ExecutionEpisodeConformancePayloadV1.__post_init__(conformance_payload)
+        _native_require(all(type(fn) is BuiltinFunctionType for fn in (getpid, urandom, monotonic_ns, time_ns)),
+                        "LP05_CONFORMANCE_NATIVE_HOST_REQUIRED")
+        _public_counter_v1(valid_from_wall_ns)
+        _public_counter_v1(exclusive_expiry_wall_ns)
+        declared_monotonic_ns = monotonic_ns()
+        declared_wall_ns = time_ns()
+        _native_require(conformance_payload.store_id == store_binding.store_id
+                        and conformance_payload.capture_cutoff_wall_ns <= valid_from_wall_ns <= declared_wall_ns < exclusive_expiry_wall_ns
+                        and exclusive_expiry_wall_ns - valid_from_wall_ns <= _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1,
+                        "LP05_CONFORMANCE_FACTORY_SCOPE")
+        _native_require(conformance_payload == _lp05_execution_episode_payload_v1(
+            store_id=store_binding.store_id, capture_cutoff_wall_ns=conformance_payload.capture_cutoff_wall_ns),
+            "LP05_CONFORMANCE_FIXED_CURRICULUM_REQUIRED")
+        try:
+            import cryptography
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+            role_signing_key = Ed25519PrivateKey.generate()
+            public_key_hex = role_signing_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        except (ImportError, AttributeError, TypeError, ValueError) as exc:
+            raise AuthorityDeniedError(ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE, "LP05_CONFORMANCE_KEY_UNAVAILABLE") from exc
+        suffix = urandom(16).hex()
+        key = EvidenceVerificationKeyV1(
+            key_id="LP05::LOCAL_TEST::KEY::" + suffix, purpose=EvidenceKeyPurposeV1.EXECUTION_EPISODE_CONFORMANCE,
+            principal=_LP05_EXECUTION_EPISODE_ISSUER_V1, origin=EvidenceOriginV1.SOFTWARE_CONFORMANCE,
+            deployment_id=store_binding.deployment_id, public_key_hex=public_key_hex,
+            valid_from_wall_ns=valid_from_wall_ns, exclusive_expiry_wall_ns=exclusive_expiry_wall_ns,
+            validity_record_ref=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+            revocation_record_ref_or_absence=EvidenceAbsenceV1("NO_REVOCATION_OBSERVED"),
+        )
+        configuration = EvidenceHostPublicConfigurationV1(
+            schema_version="1.0", deployment_id=store_binding.deployment_id,
+            host_identity="LP05::LOCAL_TEST::HOST::" + suffix, service_owner="QKU_COMPUTATION_CONTROL_PLANE",
+            service_principal=key.principal, signing_key_id=key.key_id, origin=key.origin, generation=1,
+            verification_keys=(key,), package_identity_ref=_LP05_EXECUTION_EPISODE_SUBJECT_V1,
+            environment_identity=EvidenceEnvironmentIdentityV1(
+                implementation=sys.implementation.name, complete_version=sys.version,
+                build=sys.version.split("\n", 1)[0], architecture=sysconfig.get_platform(),
+                package_versions=(("cryptography", cryptography.__version__),),
+            ),
+            store_bindings=(store_binding,), protected_configuration_ref="LP05::LOCAL_TEST::DISPOSABLE_CONFIGURATION",
+            native_qualification_ref_or_absence=EvidenceAbsenceV1("SOFTWARE_CONFORMANCE_ONLY"),
+        )
+        result = object.__new__(cls)
+        result.__configuration = configuration
+        result.__process_id, result.__getpid = getpid(), getpid
+        result.__wall_ns, result.__nonce_bytes = time_ns, urandom
+        result.__lock, result.__selected_key = RLock(), key
+        result.__execution_episode_scope = (deterministic_json(conformance_payload), valid_from_wall_ns, exclusive_expiry_wall_ns)
+        result.__execution_episode_signed = None
+        result.__execution_episode_revoked = False
+        result.__execution_episode_deadline = (monotonic_ns, declared_monotonic_ns + exclusive_expiry_wall_ns - declared_wall_ns)
+        result.__signing = _EvidenceRoleSigningCapabilityV1(key=role_signing_key, key_record=key, host=result)
+        with result.__lock:
+            EvidenceHostBindingV1._require_execution_episode_current_v1(result)
         return result
 
     @property
@@ -1323,6 +1419,43 @@ class EvidenceHostBindingV1:
                         and type(self.__signing) is _EvidenceRoleSigningCapabilityV1,
                         "LP03_HOST_PROCESS_CUSTODY")
 
+    def _require_execution_episode_current_v1(self) -> None:
+        from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+
+        EvidenceHostBindingV1._assert_local_binding_v1(self)
+        scope = self.__execution_episode_scope
+        _native_require(scope is not None and self.__lock._is_owned(), "LP05_CONFORMANCE_ORIGINAL_FENCE_REQUIRED")
+        monotonic_ns, deadline_ns = self.__execution_episode_deadline
+        _native_require(not self.__execution_episode_revoked and scope[1] <= self.__wall_ns() < scope[2]
+                        and monotonic_ns() < deadline_ns,
+                        "LP05_CONFORMANCE_EXPIRED_OR_REVOKED")
+
+    def _require_execution_episode_message_v1(self, message) -> None:
+        from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+        from ..stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
+
+        EvidenceHostBindingV1._require_execution_episode_current_v1(self)
+        _native_require((deterministic_json(message.payload), message.valid_from_wall_ns,
+                         message.exclusive_expiry_wall_ns) == self.__execution_episode_scope,
+                        "LP05_CONFORMANCE_ORIGINAL_MANIFEST_REQUIRED")
+
+    @contextmanager
+    def _lp05_execution_episode_fence_v1(self):
+        """Hold original local permission across source read and result return."""
+        EvidenceHostBindingV1._assert_local_binding_v1(self)
+        with self.__lock:
+            EvidenceHostBindingV1._require_execution_episode_current_v1(self)
+            yield
+            EvidenceHostBindingV1._require_execution_episode_current_v1(self)
+
+    def _revoke_lp05_execution_episode_conformance_v1(self) -> None:
+        from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+
+        EvidenceHostBindingV1._assert_local_binding_v1(self)
+        with self.__lock:
+            _native_require(self.__execution_episode_scope is not None, "LP05_CONFORMANCE_ORIGINAL_FENCE_REQUIRED")
+            self.__execution_episode_revoked = True
+
     def _nonce_ref_v1(self, prefix):
         from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_ident
         EvidenceHostBindingV1._assert_local_binding_v1(self)
@@ -1344,6 +1477,8 @@ class EvidenceHostBindingV1:
         cfg = self.__configuration
         _native_require(type(kind) is EvidenceMessageKindV1 and _EVIDENCE_MESSAGE_PURPOSE_V1[kind] is key.purpose,
                         "LP03_SIGNING_KIND_PURPOSE")
+        conformance = kind is EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE
+        _native_require(conformance == (self.__execution_episode_scope is not None), "LP05_CONFORMANCE_KEY_ISOLATION")
         _native_require(type(generation) is int and generation == cfg.generation, "LP03_SIGNING_GENERATION")
         message = EvidenceAuthorizationMessageV1(
             kind=kind, schema_version="1.0", key_purpose=key.purpose, key_id=key.key_id,
@@ -1359,7 +1494,14 @@ class EvidenceHostBindingV1:
                             and key.valid_from_wall_ns <= message.valid_from_wall_ns <= now
                             < message.exclusive_expiry_wall_ns <= key.exclusive_expiry_wall_ns,
                             "LP03_SIGNING_VALIDITY")
-            return _EvidenceRoleSigningCapabilityV1._sign_typed_v1(self.__signing, self, message)
+            if not conformance:
+                return _EvidenceRoleSigningCapabilityV1._sign_typed_v1(self.__signing, self, message)
+            EvidenceHostBindingV1._require_execution_episode_message_v1(self, message)
+            if self.__execution_episode_signed is None:
+                signed = _EvidenceRoleSigningCapabilityV1._sign_typed_v1(self.__signing, self, message)
+                EvidenceHostBindingV1._require_execution_episode_current_v1(self)
+                self.__execution_episode_signed = signed
+            return self.__execution_episode_signed
 
     def _verify_cold_historical_message_v1(
         self, signed, *, archive, kind, issuer, subject, audience, generation, original_wall_ns,
@@ -1377,6 +1519,7 @@ class EvidenceHostBindingV1:
         from ..stage1_prediction_markets.qku_computation_control_plane.serialization import _evidence_canonical_object_v1
 
         EvidenceHostBindingV1._assert_local_binding_v1(self)
+        _native_require(self.__execution_episode_scope is None, "LP05_CONFORMANCE_KEY_ISOLATION")
         _native_require(type(archive) is _EvidenceColdControlReadV1 and archive.issuer.host is self
             and archive.issuer.operation is archive and archive.issuer.lock._is_owned()
             and type(signed) is EvidenceSignedMessageV1 and type(kind) is EvidenceMessageKindV1
@@ -1435,6 +1578,7 @@ class EvidenceHostBindingV1:
         from ..stage1_prediction_markets.qku_computation_control_plane.models import (
             EvidenceAbsenceV1, EvidenceAuthorizationMessageV1, EvidenceMessageKindV1,
             EvidenceSignedMessageV1, _EVIDENCE_MESSAGE_PURPOSE_V1, _evidence_decode_authorization_payload_v1,
+            _evidence_signature_domain_v1,
         )
         from ..stage1_prediction_markets.qku_computation_control_plane.serialization import _evidence_canonical_object_v1
         from ..stage1_prediction_markets.qku_computation_control_plane.errors import AuthorityDeniedError, ReasonCode
@@ -1442,6 +1586,8 @@ class EvidenceHostBindingV1:
         EvidenceHostBindingV1._assert_local_binding_v1(self)
         _native_require(type(signed_message) is EvidenceSignedMessageV1
                         and type(expected_kind) is EvidenceMessageKindV1, "LP03_MESSAGE_VERIFICATION_TYPE")
+        conformance = expected_kind is EvidenceMessageKindV1.EXECUTION_EPISODE_CONFORMANCE
+        _native_require(conformance == (self.__execution_episode_scope is not None), "LP05_CONFORMANCE_KEY_ISOLATION")
         for value in (expected_issuer, expected_subject, expected_audience):
             _native_ident(value)
         _public_counter_v1(expected_generation, allow_zero=True)
@@ -1464,7 +1610,7 @@ class EvidenceHostBindingV1:
         _native_require(len(candidates) == 1, "LP03_VERIFICATION_KEY_UNAVAILABLE")
         key = candidates[0]
         payload = _evidence_decode_authorization_payload_v1(message)
-        domain_message = b"QTT-LP03-EVIDENCE-AUTH-V1\0" + raw
+        domain_message = _evidence_signature_domain_v1(message.kind) + raw
         _native_require(len(domain_message) <= 65536, "LP03_VERIFICATION_BYTE_BOUND")
         try:
             from cryptography.exceptions import InvalidSignature
@@ -1491,6 +1637,10 @@ class EvidenceHostBindingV1:
                 raise AuthorityDeniedError(ReasonCode.EVIDENCE_GENERATION_STALE, "LP03_VERIFICATION_MESSAGE_SCOPE")
             if message.origin is not cfg.origin:
                 raise AuthorityDeniedError(ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "LP03_VERIFICATION_MESSAGE_SCOPE")
+            if conformance:
+                EvidenceHostBindingV1._require_execution_episode_message_v1(self, message)
+                _native_require(signed_message == self.__execution_episode_signed,
+                                "LP05_CONFORMANCE_ORIGINAL_MANIFEST_REQUIRED")
         # This remains data. No grant handle or persistence permission is minted.
         return message, payload
 
