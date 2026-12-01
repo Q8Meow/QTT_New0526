@@ -302,7 +302,7 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
         return result
 
     @classmethod
-    def _open_lp05_execution_episode_owner_v1(cls, owned_scratch_root, *, validity_ns):
+    def _open_lp05_execution_episode_owner_v1(cls, owned_scratch_root, *, validity_ns, lifecycle=False):
         """Create the private test host and its newly owned file. No existing database is an input."""
         from tempfile import mkdtemp
         from uuid import uuid4
@@ -315,6 +315,7 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
             _LP05_EXECUTION_EPISODE_SUBJECT_V1,
         )
 
+        _native_require(type(lifecycle) is bool, "LP05_FIXED_FIXTURE_SELECTION_REQUIRED")
         _native_require(cls is SQLiteReferenceAdapterV1 and type(validity_ns) is int
                         and 0 < validity_ns <= _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1,
                         "LP05_EXPLICIT_TEST_VALIDITY_REQUIRED")
@@ -341,7 +342,9 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
             qualification_ref="LP05::LOCAL_TEST::NO_RUNTIME_QUALIFICATION",
         )
         start = time.time_ns()
-        payload = _lp05_execution_episode_payload_v1(store_id=store_binding.store_id, capture_cutoff_wall_ns=start)
+        payload = _lp05_execution_episode_payload_v1(
+            store_id=store_binding.store_id, capture_cutoff_wall_ns=start, lifecycle=lifecycle,
+        )
         host = EvidenceHostBindingV1.for_lp05_execution_episode_conformance_v1(
             store_binding, conformance_payload=payload, valid_from_wall_ns=start,
             exclusive_expiry_wall_ns=start + validity_ns,
@@ -427,7 +430,7 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
         """Bind one authenticated fixture record to the original configured SQLite owner."""
         from datetime import UTC, timedelta
         from .input_resolver import (
-            _build_lp05_synthetic_execution_episode_tape_v1, _verify_lp05_execution_episode_message_v1,
+            _lp05_execution_fixture_tape_v1, _verify_lp05_execution_episode_message_v1,
         )
         from .models import _ExecutionEpisodeConformanceStoreRoleV1
 
@@ -444,7 +447,7 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
                         "LP05_COMMITTED_READ_REQUIRES_IDLE_STORE")
 
         transaction_ref = payload.tape_record_id + "::" + message.nonce
-        tape_text = _build_lp05_synthetic_execution_episode_tape_v1(payload.capture_cutoff_wall_ns).decode("utf-8")
+        tape_text = _lp05_execution_fixture_tape_v1(payload).decode("utf-8")
         canonical = deterministic_json(dict(
             tape=tape_text, record_id=payload.tape_record_id, transaction_ref=transaction_ref,
             issuer=message.issuer, key_id=message.key_id, generation=message.generation,

@@ -1316,7 +1316,7 @@ class EvidenceHostBindingV1:
 
         from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require, _public_counter_v1
         from ..stage1_prediction_markets.qku_computation_control_plane.errors import AuthorityDeniedError, ReasonCode
-        from ..stage1_prediction_markets.qku_computation_control_plane.input_resolver import _lp05_execution_episode_payload_v1
+        from ..stage1_prediction_markets.qku_computation_control_plane.input_resolver import _lp05_expected_execution_fixture_payload_v1
         from ..stage1_prediction_markets.qku_computation_control_plane.models import (
             EvidenceAbsenceV1, EvidenceEnvironmentIdentityV1, EvidenceHostPublicConfigurationV1, EvidenceKeyPurposeV1,
             EvidenceOriginV1, EvidenceStoreBindingV1, EvidenceVerificationKeyV1, ExecutionEpisodeConformancePayloadV1,
@@ -1340,9 +1340,8 @@ class EvidenceHostBindingV1:
                         and conformance_payload.capture_cutoff_wall_ns <= valid_from_wall_ns <= declared_wall_ns < exclusive_expiry_wall_ns
                         and exclusive_expiry_wall_ns - valid_from_wall_ns <= _LP05_EXECUTION_EPISODE_MAX_VALIDITY_NS_V1,
                         "LP05_CONFORMANCE_FACTORY_SCOPE")
-        _native_require(conformance_payload == _lp05_execution_episode_payload_v1(
-            store_id=store_binding.store_id, capture_cutoff_wall_ns=conformance_payload.capture_cutoff_wall_ns),
-            "LP05_CONFORMANCE_FIXED_CURRICULUM_REQUIRED")
+        _native_require(conformance_payload == _lp05_expected_execution_fixture_payload_v1(conformance_payload),
+                        "LP05_CONFORMANCE_FIXED_CURRICULUM_REQUIRED")
         try:
             import cryptography
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
