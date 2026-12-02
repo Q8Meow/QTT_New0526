@@ -23,6 +23,8 @@ from src.qtt.stage1_prediction_markets.qku_computation_control_plane.llm_gateway
     CanonicalNumericEvidenceValueV1,
     GroundedLLMGatewayV1,
     LLMAdvisoryTaskV1,
+    LP07AdvisoryDispositionV1,
+    lp07_frozen_evaluation_corpus_v1,
     PreexistingAnnotationPacketV1,
     QuotedNumericFactV1,
 )
@@ -124,6 +126,28 @@ def _rejects(packet: PreexistingAnnotationPacketV1, resolver: object, reason: Re
     return False
 
 
+def _lp07_advisory_boundary() -> bool:
+    from src.qtt.service.pr169_svc1_resolvers import DashboardReadModelService
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.agent_policy import resolve_lp07_scout_binding_v1
+
+    scout = resolve_lp07_scout_binding_v1()
+    gateway = GroundedLLMGatewayV1.for_lp07_software_v1()
+    corpus = lp07_frozen_evaluation_corpus_v1()
+    task = corpus.cases[0].task
+    fallback = gateway.execute_lp07_v1(task, evaluated_at=task.decision_cutoff)
+    unrelated = replace(task.sources[0], redacted_sha256="00" * 32)
+    denied = gateway.execute_lp07_v1(replace(task, sources=(unrelated,)), evaluated_at=task.decision_cutoff)
+    empty_view = DashboardReadModelService().get_llm_research_view("UNBOUND", "UNBOUND", evaluated_at=NOW)
+    return all((
+        scout.source_agent_id == "AGENT_NL_06", scout.principal.current_principal_refs == ("research_agent",),
+        scout.escalation.source_agent_id == "AGENT_NL_05", scout.direct_network_calls == 0,
+        scout.production_slot_writes == 0, fallback.disposition is LP07AdvisoryDispositionV1.DETERMINISTIC_FALLBACK,
+        fallback.no_hotpath_proof.provider_calls == 0, fallback.no_hotpath_proof.release_critical_dependency is False,
+        denied.disposition is LP07AdvisoryDispositionV1.ABSTAIN, denied.reason is ReasonCode.EVIDENCE_ORIGIN_MISMATCH,
+        denied.annotation is None, not denied.grounded_citations, empty_view["state"] == "UNAVAILABLE",
+    ))
+
+
 def main() -> int:
     gateway = GroundedLLMGatewayV1(_IndependentResolverV1())
     normalized = gateway.validate_and_normalize(_packet(), evaluated_at=NOW)
@@ -216,7 +240,7 @@ def main() -> int:
         not hasattr(gateway, "infer"),
         not hasattr(packet.quoted_numeric_facts[0], "deterministic_evidence_value"),
     )
-    if not all(checks):
+    if not all(checks) or not _lp07_advisory_boundary():
         print("QKU_LLM_INDEPENDENT_VALIDATION_FAILED", file=sys.stderr)
         return 1
     print(

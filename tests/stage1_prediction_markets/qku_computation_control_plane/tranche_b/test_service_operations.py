@@ -3016,3 +3016,206 @@ def test_lp04_public_terminal_capability_and_fallback_gates(tmp_path):
         assert model.incumbent_artifact_id is None
 
     _exercise_lp04_kalshi_terminal_schedule(exercise)
+
+
+class TestLP07ModelIntelligence:
+    def test_authenticated_watch_and_owner_preview_survive_restart(self, tmp_path):
+        import sqlite3
+        from contextlib import closing
+
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from src.qtt.service.pr169_svc1_resolvers import DashboardReadModelService
+        from src.qtt.stage1_prediction_markets.qku_computation_control_plane.llm_gateway import (
+            LP07_EVALUATION_PROTOCOL_REF,
+            lp07_frozen_evaluation_corpus_v1,
+        )
+        from src.qtt.stage1_prediction_markets.qku_computation_control_plane import llm_model_intelligence as llm
+
+        now = datetime(2026, 12, 1, 12, tzinfo=UTC)
+        later = now + timedelta(minutes=1)
+        expires = now + timedelta(days=10)
+        slot = llm.LLMModelSlotV1.S1_CLUSTER_DEEP_REASONING_HOTSWAP
+        rights = "SYN:MODEL-QUARANTINE-RIGHTS"
+        domain = llm.LLMScoutDomainV1.MAJOR_LAB_RELEASES
+        scopes = {
+            llm.LLMModelEvidencePurposeV1.SCOUT: ("SYN:S1", "SYN:S2"),
+            llm.LLMModelEvidencePurposeV1.HOST: ("SYN:CLUSTER", "SYN:NEARLINE"),
+            llm.LLMModelEvidencePurposeV1.QUALIFICATION: (slot.value,),
+            llm.LLMModelEvidencePurposeV1.BENCHMARK: (slot.value,),
+        }
+        private_keys = {purpose: Ed25519PrivateKey.generate() for purpose in scopes}
+        keys = tuple(llm.LLMModelEvidenceKeyV1(
+            f"SYN:{purpose}", purpose, key_scopes, private_keys[purpose].public_key().public_bytes_raw().hex(),
+            now, expires,
+        ) for purpose, key_scopes in scopes.items())
+
+        def signed(payload, purpose, scope, known=now, end=expires):
+            unsigned = llm.LLMModelEvidenceEnvelopeV1(f"SYN:{purpose}", purpose, scope, known, end, "0" * 128)
+            signature = private_keys[purpose].sign(llm.llm_model_evidence_bytes_v1(payload, unsigned)).hex()
+            return replace(unsigned, signature_hex=signature)
+
+        sources = tuple(llm.LLMModelSourceV1(
+            source_id, f"https://models.example/{source_id[-1]}", llm.LLMSourceKindV1.OWNER_APPROVED,
+            tuple(sorted(llm.LLMScoutDomainV1)), "SYN:MODEL-SCOUT-RIGHTS", rights,
+        ) for source_id in scopes[llm.LLMModelEvidencePurposeV1.SCOUT])
+        binding = llm.LLMModelSlotBindingV1(
+            slot, ("SYN:CLUSTER", "SYN:NEARLINE"), ("SYN:CLUSTER",), "SYN:INCUMBENT", "SYN:ROLLBACK", "SYN:SLOT",
+            (("SYN:CLUSTER", 1_000_000_000), ("SYN:NEARLINE", 1_000_000_000)), 10_000_000_000,
+        )
+        utility_slot = llm.LLMModelSlotV1.S4_HOST_LIVE_01_RESIDENT_UTILITY_HELPER
+        utility_binding = replace(binding, slot=utility_slot, slot_memory_limit_bytes=9_000_000_000)
+        assert replace(utility_binding, slot_memory_limit_bytes=8_000_000_000).slot_memory_limit_bytes == 8_000_000_000
+        with pytest.raises(ContractValidationError, match="GV-10F maximum"):
+            replace(utility_binding, slot_memory_limit_bytes=9_000_000_001)
+        enrollment = llm.LLMModelIntelligenceAuthorityV1(
+            keys, sources, (binding,), LP07_EVALUATION_PROTOCOL_REF,
+            lp07_frozen_evaluation_corpus_v1().corpus_sha256, "SYN:NO-LLM",
+        )
+        database = tmp_path / "watch.sqlite3"
+        model = llm.LLMModelIntelligenceControlPlaneV1(database, enrollment)
+        assert len(model.slot_registry()) == 7
+        assert len(model.source_registry()) == 2
+        assert model.scout_due(sources[0].source_id, domain, evaluated_at=now).is_due
+
+        candidate = llm.LLMModelCandidateFactsV1(
+            "SYN", "CHALLENGER", "1", llm.LLMModelClassV1.DOWNLOADABLE_LOCAL_MODEL,
+            "a" * 64, "b" * 64, 8, rights, "SYN:LICENSE", "SYN:SUPPLY-CHAIN",
+        )
+        unlicensed = replace(candidate, model="WATCH-ONLY", quarantine_rights_ref=None, license_ref=None,
+                             supply_chain_review_ref=None)
+        superseded = replace(candidate, model="SOURCE-RENEWAL")
+        observed = llm.LLMScoutBatchV1(
+            "SYN:BATCH", sources[0].source_id, sources[0].uri, sources[0].rights_ref, domain, (candidate, unlicensed, superseded),
+        )
+        scout_purpose = llm.LLMModelEvidencePurposeV1.SCOUT
+        proof = signed(observed, scout_purpose, observed.source_id)
+        assert model.record_scout(observed, proof, evaluated_at=now) == tuple(sorted(
+            (candidate.candidate_id, unlicensed.candidate_id, superseded.candidate_id),
+        ))
+        assert model.record_scout(observed, proof, evaluated_at=later)
+        equivocation = replace(observed, candidates=(candidate,))
+        with pytest.raises(ContractValidationError, match="conflicting"):
+            model.record_scout(equivocation, signed(equivocation, scout_purpose, observed.source_id), evaluated_at=later)
+        with pytest.raises(ContractValidationError, match="signature rejected"):
+            forged = replace(observed, batch_id="SYN:FORGED")
+            model.record_scout(forged, proof, evaluated_at=later)
+        with pytest.raises(ContractValidationError, match="enrollment"):
+            model.record_scout(replace(observed, rights_ref="SYN:FORGED"), proof, evaluated_at=later)
+        due = model.scout_due(observed.source_id, domain, evaluated_at=later)
+        assert due.due_at == now + timedelta(hours=48)
+        assert not due.is_due and model.scout_due(observed.source_id, domain, evaluated_at=due.due_at).is_due
+        assert model.scout_due(observed.source_id, llm.LLMScoutDomainV1.EXISTING_MODEL_UPDATES_AND_CHECKPOINTS,
+                               evaluated_at=now).trigger == "EVENT_DRIVEN"
+        assert model.require_acquisition_candidate_v1(candidate.candidate_id, "1", "b" * 64,
+                                                      evaluated_at=later).facts.artifact_bytes == 8
+        with pytest.raises(ContractValidationError, match="artifact identity"):
+            model.require_acquisition_candidate_v1(unlicensed.candidate_id, "1", "b" * 64, evaluated_at=later)
+
+        qualified = llm.LLMReviewResultV1.QUALIFIED
+        review = llm.LLMModelQualificationV1(
+            candidate.candidate_id, slot, observed.batch_id, "a" * 64, "b" * 64, qualified, qualified, qualified,
+            qualified, llm.LLMReviewResultV1.UNKNOWN, "SYN:LICENSE", "SYN:SUPPLY-CHAIN", "SYN:RUNTIME",
+            "SYN:QUANTIZATION", "SYN:NO-PROVIDER",
+        )
+        qualification = review, signed(review, llm.LLMModelEvidencePurposeV1.QUALIFICATION, slot.value)
+        host_receipts = tuple(llm.LLMHostFitAndCapacityReceiptV1(
+            host, candidate.candidate_id, slot, f"SYN:MANIFEST:{host}", 80_000_000_000,
+            3_000_000_000, 1_000_000_000, qualified,
+        ) for host in binding.host_ids)
+        host_purpose = llm.LLMModelEvidencePurposeV1.HOST
+        hosts = tuple((receipt, signed(receipt, host_purpose, receipt.host_id)) for receipt in host_receipts)
+        blocked = model.preview(candidate.candidate_id, slot, evaluated_at=now, qualification=qualification, hosts=hosts[1:])
+        assert blocked.gate_a == "NO_CHANGE"
+        assert "CURRENT_HOST_EVIDENCE_UNAVAILABLE:SYN:CLUSTER" in blocked.reasons
+        at_floor = model.preview(candidate.candidate_id, slot, evaluated_at=later, qualification=qualification, hosts=hosts)
+        assert at_floor.gate_a == "OWNER_ACQUISITION_REVIEW_PREVIEW"
+        assert at_floor.quantum_headroom_bytes == (("SYN:CLUSTER", 76_000_000_000),)
+        assert at_floor.gate_b == "G1_PENDING" and not at_floor.artifact_acquisition_authorized
+        weak = replace(host_receipts[0], available_memory_bytes=79_999_999_999)
+        projected_at = later + timedelta(seconds=1)
+        below = model.preview(candidate.candidate_id, slot, evaluated_at=projected_at, qualification=qualification,
+                              hosts=((weak, signed(weak, host_purpose, weak.host_id)), hosts[1]))
+        assert "QUANTUM_RESERVE_INSUFFICIENT:SYN:CLUSTER" in below.reasons
+        assert below.gate_a == "NO_CHANGE"
+
+        reference_corpus = lp07_frozen_evaluation_corpus_v1()
+        recorded = llm.LLMModelBenchmarkEvidenceV1(
+            candidate.candidate_id, candidate.artifact_sha256, slot, reference_corpus.evaluation_protocol_ref,
+            reference_corpus.corpus_sha256, binding.incumbent_ref, enrollment.no_llm_comparator_ref,
+            "SYN:SOFTWARE-SUBMISSION", llm.LLMModelEvidenceScopeV1.SOFTWARE_ONLY,
+            len(reference_corpus.cases), 0, 0, len(reference_corpus.cases), 0,
+        )
+        benchmark = recorded, signed(recorded, llm.LLMModelEvidencePurposeV1.BENCHMARK, slot.value)
+        software_at = projected_at + timedelta(seconds=1)
+        software_review = model.preview(candidate.candidate_id, slot, evaluated_at=software_at,
+                                        qualification=qualification, hosts=hosts, benchmark=benchmark)
+        assert software_review.gate_b == "G1_PENDING"
+        assert "SOFTWARE_ONLY_EVIDENCE_CANNOT_SUPPORT_PROMOTION" in software_review.reasons
+        assert not software_review.promotion_authorized and not software_review.inference_authorized
+        phantom = replace(review, quarantine_integrity_ref="SYN:FORGED-SEAL", quarantine_host_id="SYN:NEARLINE",
+                          quarantine_store_id="e" * 64)
+        phantom_qualification = phantom, signed(phantom, llm.LLMModelEvidencePurposeV1.QUALIFICATION, slot.value)
+        isolated_research = replace(recorded, evidence_scope=llm.LLMModelEvidenceScopeV1.AUTHORIZED_ISOLATED_RESEARCH)
+        isolated_proof = isolated_research, signed(isolated_research, llm.LLMModelEvidencePurposeV1.BENCHMARK, slot.value)
+        missing_seal = model.preview(candidate.candidate_id, slot, evaluated_at=software_at + timedelta(seconds=1),
+                                     qualification=phantom_qualification, hosts=hosts, benchmark=isolated_proof)
+        assert missing_seal.gate_b == "G1_PENDING"
+        assert "CURRENT_SEALED_QUARANTINE_UNAVAILABLE" in missing_seal.reasons
+        assert "G1_INDEPENDENT_RESEARCH_AND_SLOT_UTILITY_UNAVAILABLE" in missing_seal.reasons
+        assert missing_seal.software_evaluation_state == "SOFTWARE_REFERENCE_VECTOR_ONLY"
+        reference = missing_seal.software_reference_comparison
+        assert reference.evidence_scope == "SOFTWARE_ONLY" and reference.candidate_id == candidate.candidate_id
+        assert reference.artifact_sha256 == candidate.artifact_sha256
+        assert reference.corpus_sha256 == reference_corpus.corpus_sha256
+        assert reference.evaluation_protocol_ref == reference_corpus.evaluation_protocol_ref
+        assert reference.recorded_cases_passed == 1 and reference.no_llm_cases_passed == 0
+        assert reference.corpus_cases == len(reference_corpus.cases)
+        assert reference.recorded_report_ref != reference.no_llm_report_ref
+        assert not missing_seal.promotion_authorized and not missing_seal.quarantine_verified
+
+        reopened = llm.LLMModelIntelligenceControlPlaneV1(database, enrollment)
+        assert reopened.custody_id == model.custody_id
+        with pytest.raises(ContractValidationError, match="cannot be replaced"):
+            llm.LLMModelIntelligenceControlPlaneV1(database, replace(enrollment, no_llm_comparator_ref="SYN:SUBSTITUTE"))
+        dashboard = DashboardReadModelService(llm_model_intelligence=reopened)
+        view = dashboard.get_llm_research_view(candidate.candidate_id, slot, evaluated_at=software_at + timedelta(seconds=1))
+        assert view.disposition == "NO_CHANGE" and view.latest_preview == missing_seal and not view.runtime_effect_authorized
+        assert view.incumbent_ref == "SYN:INCUMBENT" and view.fallback_ref == "SYN:NO-LLM"
+        assert dashboard.get_llm_research_view(candidate.candidate_id, slot, evaluated_at=expires).latest_preview is None
+
+        assert view.review_evidence_state == "REVERIFIED"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            raw = connection.execute(
+                "SELECT signed_inputs FROM lp07_candidate_slot_dispositions WHERE candidate_id = ?", (candidate.candidate_id,),
+            ).fetchone()[0]
+            inputs = json.loads(raw)
+            inputs["qualification"][1]["signature_hex"] = "0" * 128
+            connection.execute("UPDATE lp07_candidate_slot_dispositions SET signed_inputs = ? WHERE candidate_id = ?",
+                               (llm.deterministic_json(inputs), candidate.candidate_id))
+        corrupt_view = dashboard.get_llm_research_view(
+            candidate.candidate_id, slot, evaluated_at=software_at + timedelta(seconds=1),
+        )
+        assert corrupt_view.disposition == "NO_CHANGE"
+        assert corrupt_view.review_evidence_state == "RETAINED_EVIDENCE_UNAVAILABLE_OR_INVALID"
+        assert corrupt_view.latest_preview is None and not corrupt_view.runtime_effect_authorized
+
+        conflicting = replace(candidate, artifact_sha256="c" * 64)
+        second = replace(observed, batch_id="SYN:SECOND", source_id=sources[1].source_id, source_uri=sources[1].uri,
+                         candidates=(conflicting,))
+        reopened.record_scout(second, signed(second, scout_purpose, second.source_id, later), evaluated_at=projected_at)
+        assert reopened.candidate(candidate.candidate_id, evaluated_at=projected_at).source_conflict
+        assert candidate.candidate_id not in {card.candidate_id for card in reopened.shortlist(evaluated_at=projected_at)}
+        with pytest.raises(ContractValidationError, match="artifact identity"):
+            reopened.require_acquisition_candidate_v1(candidate.candidate_id, "1", "b" * 64, evaluated_at=projected_at)
+
+        newest_at = later + timedelta(seconds=10)
+        newest_end = newest_at + timedelta(seconds=1)
+        newest = replace(second, batch_id="SYN:NEWEST", candidates=(superseded,))
+        proof = signed(newest, scout_purpose, newest.source_id, newest_at, newest_end)
+        reopened.record_scout(newest, proof, evaluated_at=newest_at)
+        assert reopened.require_acquisition_candidate_v1(
+            superseded.candidate_id, "1", "b" * 64, evaluated_at=newest_at,
+        ).source_batch_ref == newest.batch_id
+        with pytest.raises(ContractValidationError, match="artifact identity"):
+            reopened.require_acquisition_candidate_v1(superseded.candidate_id, "1", "b" * 64, evaluated_at=newest_end)

@@ -2523,10 +2523,24 @@ class EvidenceProcessSupervisorV1:
 
 
 class DashboardReadModelService:
-    def __init__(self, base_dir: Path | str | None = None) -> None:
+    def __init__(self, base_dir: Path | str | None = None, *, llm_model_intelligence=None) -> None:
         root = _repo_root()
         self.base_dir = (Path(base_dir) if base_dir is not None else root / GENERATED_PREFIX).resolve()
         self._cache: dict[str, tuple[dict[str, Any], ...]] = {}
+        if llm_model_intelligence is not None:
+            from ..stage1_prediction_markets.qku_computation_control_plane.llm_model_intelligence import LLMModelIntelligenceControlPlaneV1
+
+            if type(llm_model_intelligence) is not LLMModelIntelligenceControlPlaneV1:
+                raise TypeError("SVC1 model research views require the canonical model intelligence store")
+        self._llm_model_intelligence = llm_model_intelligence
+
+    def get_llm_research_view(self, candidate_id: str, slot: str, *, evaluated_at):
+        """Read the current owner preview from the admitted store without issuing a command."""
+        if self._llm_model_intelligence is None:
+            return {"state": "UNAVAILABLE", "reason": "MODEL_INTELLIGENCE_STORE_UNBOUND"}
+        from ..stage1_prediction_markets.qku_computation_control_plane.llm_model_intelligence import LLMModelSlotV1
+
+        return self._llm_model_intelligence.read_owner_view_v1(candidate_id, LLMModelSlotV1(slot), evaluated_at=evaluated_at)
 
     def bind_evidence_receiver_v1(self, *, parent_resolver, host_binding, persistence_adapter):
         from ..stage1_prediction_markets.qku_computation_control_plane.persistence import _EvidenceReceiverContextV1

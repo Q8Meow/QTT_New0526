@@ -789,6 +789,7 @@ _PUBLIC_OPERATIONS_V1 = MappingProxyType({
     Stage1VenueProfileIdV1.GEMINI_TITAN_DIRECT: frozenset({"G_EVENT", "G_EVENTS", "G_WS"}),
 })
 PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1 = "PM-SETTLEMENT-YES-V2"
+PUBLIC_LP07_REDACTED_RESEARCH_CONSUMER_V1 = "QTT::LP07::REDACTED_ADVISORY_RESEARCH::V1"
 PUBLIC_TERMINAL_LEAD_NS_V1 = MappingProxyType({
     name: hours * 3_600_000_000_000 for name, hours in (
         ("LEAD_30D", 720), ("LEAD_7D", 168), ("LEAD_24H", 24), ("LEAD_6H", 6), ("LEAD_1H", 1),
@@ -796,6 +797,7 @@ PUBLIC_TERMINAL_LEAD_NS_V1 = MappingProxyType({
 })
 _PUBLIC_CONSUMERS_V1 = frozenset({
     PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1,
+    PUBLIC_LP07_REDACTED_RESEARCH_CONSUMER_V1,
 }) | frozenset(
     "FormulaExecutionContractV1::MATH-" + number
     for number in ("01", "03", "04", "05", "06", "07", "36", "39")

@@ -185,6 +185,8 @@ def test_inventory_has_centralized_qku_validation_entries():
             "src/qtt/stage1_prediction_markets/qku_computation_control_plane/probability_model.py",
             "src/qtt/stage1_prediction_markets/qku_computation_control_plane/execution_science.py",
             "src/qtt/stage1_prediction_markets/qku_computation_control_plane/portfolio_economics.py",
+            "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_model_intelligence.py",
+            "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_artifact_manager.py",
         )
     )
     assert expected <= set(entries)

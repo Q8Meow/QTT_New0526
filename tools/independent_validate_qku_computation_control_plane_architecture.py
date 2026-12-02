@@ -83,6 +83,8 @@ PRODUCTION_NAMES = (
     "probability_model.py",
     "quantum_benchmark.py",
     "llm_gateway.py",
+    "llm_model_intelligence.py",
+    "llm_artifact_manager.py",
     "existing_owner_projection.py",
     "stage1_launch_graph.py",
 )

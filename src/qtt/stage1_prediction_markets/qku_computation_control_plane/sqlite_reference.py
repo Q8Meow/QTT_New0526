@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 import os
 import sqlite3
@@ -204,6 +205,44 @@ class _SQLiteReferenceTransactionV1(PersistenceTransactionV1):
             self._adapter._active_transaction = None
 
 
+class _OfflineLLMStoreProfileV1(Enum):
+    WATCH_BOOTSTRAP = "watch-bootstrap"
+    WATCH_WRITE = "watch-write"
+    WATCH_READ = "watch-read"
+    ARTIFACT_WRITE = "artifact-write"
+    ARTIFACT_READ = "artifact-read"
+
+    @property
+    def read_only(self) -> bool:
+        return self in (self.WATCH_READ, self.ARTIFACT_READ)
+
+
+class _OfflineLLMStoreRowsV1:
+    __slots__ = ("__cursor",)
+
+    def __init__(self, cursor: sqlite3.Cursor) -> None:
+        self.__cursor = cursor
+
+    def fetchone(self):
+        return self.__cursor.fetchone()
+
+    def fetchall(self):
+        return self.__cursor.fetchall()
+
+    def __iter__(self):
+        yield from self.__cursor
+
+
+class _OfflineLLMStoreSessionV1:
+    __slots__ = ("__connection",)
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.__connection = connection
+
+    def execute(self, statement: str, parameters: tuple = ()) -> _OfflineLLMStoreRowsV1:
+        return _OfflineLLMStoreRowsV1(self.__connection.execute(statement, parameters))
+
+
 class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
     """File-backed or in-memory SQLite reference profile with append-only schema."""
 
@@ -225,8 +264,17 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
         self._availability = PersistenceAvailabilityV1.UNAVAILABLE
         try:
             retained = getattr(self, "_evidence_store_binding_v1", None)
+            offline = getattr(self, "_offline_llm_profile_v1", None)
+            options = {}
+            if offline is not None:
+                _native_require(retained is None and type(self) is SQLiteReferenceAdapterV1
+                                and type(offline) is _OfflineLLMStoreProfileV1,
+                                "LP07_OFFLINE_SQLITE_PROFILE_REQUIRED")
+                mode = "ro" if offline.read_only else "rw"
+                path_text = Path(path_text).as_uri() + "?mode=" + mode
+                options["uri"] = True
             connect = sqlite3.connect
-            if retained is not None:
+            if retained is not None or offline is not None:
                 import _sqlite3
                 from types import BuiltinFunctionType
                 connect = _sqlite3.connect
@@ -237,11 +285,15 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
                 isolation_level=None,
                 check_same_thread=True,
                 timeout=busy_timeout_ms / 1000,
+                **options,
             )
             if retained is not None:
                 _EvidenceBoundStoreV1._assert_opened_database_v1(retained, self)
-            self._install_and_verify_schema()
-            self._availability = self._ready_availability
+            if offline is None:
+                self._install_and_verify_schema()
+                self._availability = self._ready_availability
+            else:
+                self._configure_offline_llm_store_v1(offline)
         except PersistenceContractError:
             if hasattr(self, "_connection"):
                 self._connection.close()
@@ -253,6 +305,73 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
                 ReasonCode.PERSISTENCE_UNAVAILABLE,
                 "SQLite reference initialization failed",
             ) from exc
+
+    def _configure_offline_llm_store_v1(self, profile: _OfflineLLMStoreProfileV1) -> None:
+        connection = self._connection
+        connection.execute("PRAGMA trusted_schema=OFF")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        if profile.read_only:
+            connection.execute("PRAGMA query_only=ON")
+        else:
+            connection.execute("PRAGMA foreign_keys=ON")
+        if profile is _OfflineLLMStoreProfileV1.ARTIFACT_WRITE:
+            # The artifact path owner has already pinned the database and retained journal.
+            connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+            if connection.execute("PRAGMA journal_mode=TRUNCATE").fetchone() != ("truncate",):
+                raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                                               "quarantine journal was not retained")
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA secure_delete=ON")
+
+        def authorize(action, field, value, database, trigger):
+            if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+                return sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_PRAGMA:
+                if field not in ("query_only", "user_version") or (
+                    value is not None and (field != "user_version" or profile is not _OfflineLLMStoreProfileV1.ARTIFACT_WRITE)
+                ):
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+
+    @classmethod
+    @contextmanager
+    def _offline_llm_store_v1(cls, owner, profile: _OfflineLLMStoreProfileV1, *, pinned_identity=None):
+        """Use the original reference connection site for one bounded local store lease."""
+        from .llm_model_intelligence import LLMModelIntelligenceControlPlaneV1
+        from .persistence import _QuarantineStoragePinsV1
+
+        _native_require(cls is SQLiteReferenceAdapterV1 and type(profile) is _OfflineLLMStoreProfileV1,
+                        "LP07_EXACT_OFFLINE_SQLITE_STORE_REQUIRED")
+        artifact = profile in (_OfflineLLMStoreProfileV1.ARTIFACT_READ, _OfflineLLMStoreProfileV1.ARTIFACT_WRITE)
+        if artifact:
+            _native_require(type(owner) is _QuarantineStoragePinsV1 and type(pinned_identity) is tuple,
+                            "LP07_OFFLINE_ARTIFACT_PINS_REQUIRED")
+            database = owner.assert_pins_v1(pinned_identity)
+        else:
+            _native_require(type(owner) is LLMModelIntelligenceControlPlaneV1 and pinned_identity is None,
+                            "LP07_OFFLINE_WATCH_OWNER_REQUIRED")
+            database = owner._offline_watch_path_v1(profile)
+        _native_require(type(database) is type(Path()) and database.is_absolute(),
+                        "LP07_OFFLINE_SQLITE_ABSOLUTE_DATABASE_REQUIRED")
+        adapter = object.__new__(cls)
+        adapter._offline_llm_profile_v1 = profile
+        cls.__init__(adapter, database, busy_timeout_ms=10_000, max_transaction_attempts=1)
+        try:
+            yield _OfflineLLMStoreSessionV1(adapter._connection)
+            if artifact:
+                _native_require(owner.assert_pins_v1(pinned_identity) == database,
+                                "LP07_OFFLINE_ARTIFACT_DATABASE_CHANGED")
+            else:
+                _native_require(owner._offline_watch_path_v1(profile) == database,
+                                "LP07_OFFLINE_WATCH_DATABASE_CHANGED")
+            adapter._connection.commit()
+        except sqlite3.Error as exc:
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                                           "offline SQLite reference store operation failed") from exc
+        finally:
+            cls.close(adapter)
 
     @classmethod
     def open_evidence_store_v1(cls, *, host_binding, store_binding, owned_role_root,
