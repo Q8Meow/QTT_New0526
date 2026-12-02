@@ -89,6 +89,15 @@ LP03_SQLITE_TOPOLOGY_V1 = MappingProxyType({
     ),
 })
 
+_LP08_SQLITE_TOPOLOGY_V1 = (
+    ("SQLiteReferenceAdapterV1", "__init__",
+     "cc2baf516bb49f52fd3be137822a879e027c3eb253c92bf0dacb75ec8a3cfaa0"),
+    ("SQLiteReferenceAdapterV1", "_lp08_store_v1",
+     "5bbb1c08ecd73a26f219cfdf8d39651195a5b62f7d44849156104fd4ee719bea"),
+    ("SQLiteReferenceAdapterV1", "_configure_lp08_store_v1",
+     "0ca24bcbd3a80edc484e7aae30a7ec89d82de4e5b5ae8173688d53290478b716"),
+)
+
 _LP05_SYNTHETIC_SQLITE_READBACK_V1 = (
     ("SQLiteReferenceAdapterV1", "_read_lp05_execution_episode_committed_v1",
      "5be2e21b0fbd84eaa57ff02e13e5e8bedc58743c0f5dc798b81f38962c188d72"),
@@ -149,6 +158,11 @@ def _lp07_offline_sqlite_failures_v1(relpath: str, tree: ast.Module) -> tuple[st
         classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
         owners = [node for node in classes if node.name == owner_name]
         if file_name == "sqlite_reference.py":
+            topology = _reference_sqlite_topology_v1(tree)
+            if topology is None:
+                failures.append("LP08 SQLite lease layout changed")
+            else:
+                expected_methods = (*expected_methods[:-1], topology[0][1:])
             for type_name, expected_hash in _LP07_OFFLINE_SQLITE_TYPES_V1.items():
                 types = [node for node in classes if node.name == type_name]
                 if len(types) != 1 or hashlib.sha256(
@@ -189,7 +203,24 @@ def _lp07_offline_sqlite_failures_v1(relpath: str, tree: ast.Module) -> tuple[st
 
 def _lp03_sqlite_topology_nodes_v1(file_name: str, tree: ast.Module):
     """Match the selected original SQLite owners, including their guarded reads."""
-    return _exact_sqlite_topology_nodes_v1(LP03_SQLITE_TOPOLOGY_V1.get(file_name), tree)
+    profile = (_reference_sqlite_topology_v1(tree) if file_name == "sqlite_reference.py"
+               else LP03_SQLITE_TOPOLOGY_V1.get(file_name))
+    return _exact_sqlite_topology_nodes_v1(profile, tree)
+
+
+def _reference_sqlite_topology_v1(tree: ast.Module):
+    """Use the protected predecessor or the reviewed LP08 layout as a whole."""
+    lp08_present = any(
+        (isinstance(node, ast.FunctionDef) and node.name.startswith(("_lp08_", "_configure_lp08_")))
+        or (isinstance(node, ast.Attribute) and node.attr.startswith("_lp08_research_"))
+        or (isinstance(node, ast.Constant) and type(node.value) is str and node.value.startswith("_lp08_research_"))
+        for node in ast.walk(tree)
+    )
+    if not lp08_present:
+        return LP03_SQLITE_TOPOLOGY_V1["sqlite_reference.py"]
+    if all(_exact_sqlite_method_v1(tree, *row) is not None for row in _LP08_SQLITE_TOPOLOGY_V1):
+        return _LP08_SQLITE_TOPOLOGY_V1
+    return None
 
 
 def _lp05_synthetic_sqlite_readback_nodes_v1(file_name: str, tree: ast.Module):
@@ -207,14 +238,8 @@ def _exact_sqlite_topology_nodes_v1(profiles, tree: ast.Module):
     if profiles is None:
         return imports, calls
     for owner_name, method_name, expected in profiles:
-        owners = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner_name]
-        methods = [] if len(owners) != 1 else [node for node in owners[0].body
-            if isinstance(node, ast.FunctionDef) and node.name == method_name]
-        if len(methods) != 1:
-            continue
-        method = methods[0]
-        actual = hashlib.sha256(ast.dump(method, include_attributes=False).encode("utf-8")).hexdigest()
-        if actual != expected:
+        method = _exact_sqlite_method_v1(tree, owner_name, method_name, expected)
+        if method is None:
             continue
         for node in ast.walk(method):
             if (isinstance(node, ast.Import) and len(node.names) == 1
@@ -223,6 +248,17 @@ def _exact_sqlite_topology_nodes_v1(profiles, tree: ast.Module):
             if isinstance(node, ast.Call) and _qualified_callable_name(node.func) in ("_sqlite3.connect", "connect"):
                 calls.add(node)
     return imports, calls
+
+
+def _exact_sqlite_method_v1(tree: ast.Module, owner_name: str, method_name: str, expected: str):
+    owners = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner_name]
+    methods = [] if len(owners) != 1 else [node for node in owners[0].body
+        if isinstance(node, ast.FunctionDef) and node.name == method_name]
+    if len(methods) != 1:
+        return None
+    method = methods[0]
+    actual = hashlib.sha256(ast.dump(method, include_attributes=False).encode("utf-8")).hexdigest()
+    return method if actual == expected else None
 
 
 class _IndependentArtifactRejection(ValueError):
@@ -1937,14 +1973,12 @@ def _f14_execution_contract_failures_v1(repo_root):
     if len(positions) != 4:
         failures.append('F14 native import/construction roster is not exactly four positions')
     owner = repo_root / 'src/qtt/stage1_prediction_markets/qku_computation_control_plane'
-    tree = ast.parse((owner / 'receipts.py').read_text(encoding='utf-8'))
-    discriminator = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'EconomicRecordTypeV1')
-    values = {ast.literal_eval(n.value) for n in discriminator.body if isinstance(n, ast.Assign)}
-    if values != _F14_EXPECTED_DISCRIMINATORS:
-        failures.append('exact attributed-action/source-use discriminator roster changed')
+    trees = {name: ast.parse((owner / name).read_text(encoding='utf-8'))
+             for name in ('receipts.py', 'persistence.py', 'sqlite_reference.py')}
+    failures.extend(_f14_receipt_spine_failures_v1(trees["receipts.py"], trees["sqlite_reference.py"], trees["persistence.py"]))
     for name, cls in (('persistence.py', 'PersistenceAdapterV1'), ('persistence.py', 'InMemoryPersistenceAdapterV1'),
             ('sqlite_reference.py', 'SQLiteReferenceAdapterV1')):
-        tree = ast.parse((owner / name).read_text(encoding='utf-8'))
+        tree = trees[name]
         methods = set(_class_methods(tree, cls))
         inherited_denials = {'load_committed_source_action_v1', 'load_committed_source_action_head_v1',
             'load_source_action_for_update_v1', 'load_source_action_head_for_update_v1',
@@ -1981,6 +2015,78 @@ _F14_EXPECTED_METHODS = _F14_EXPECTED_METHODS | frozenset((
 
 # LP03 adds one typed discriminator to the existing storage owner.
 _F14_EXPECTED_DISCRIMINATORS = _F14_EXPECTED_DISCRIMINATORS | {"LP03_EVIDENCE_CONTROL_V1"}
+
+_F14_EVENT_SPINE_AST_V1 = (
+    ('bb09db153b9c75ec4ca27ba23fb5d6ccdac4815c7f1d5c1766d5b34065be6598',
+     '17feec6957ff11121b9f635ebc984ab9254e3eecb946cbf832e5034229a84d41'),
+    ('869cc450318c1971629f9902d44f51f8f6cbcfe71c8d4451a21444bb78f5a2db',
+     'cc91e0426c21351a6f30290c501d90362122a82607528c1ef756aeeb970dcde9'),
+)
+
+_LP08_F14_PRIVATE_SQLITE_METHODS_V1 = (
+    ("SQLiteReferenceAdapterV1", "insert_receipt_record", "3716a73d2a5fcf7f7cceaca2f7d85817302d3da42cdcba24838a9223a88f2885"),
+    ("SQLiteReferenceAdapterV1", "get_record", "6677df08fb0da2df0ac883dbdbd3618a0b51a3d8e13e542e7de0a9427fa9e2b6"),
+    ("SQLiteReferenceAdapterV1", "reconstruct_as_of", "f07370329244865c07f94bc444f2515e9cc531732eaaee0969728c891ad9fde1"),
+    ("SQLiteReferenceAdapterV1", "_lp08_read_row_v1", "1a00d7000f7daf53aa08b731158f06db9da255e7f48178d2f4e8cf1cd9e2a879"),
+)
+
+_LP08_F14_PRIVATE_MEMORY_METHODS_V1 = (
+    ("InMemoryPersistenceAdapterV1", "insert_receipt_record", "aa70af5dccf40c8eb0a64b8fe2a5a17b16cd6ccddf35756b3605acd9e37a25ca"),
+    ("InMemoryPersistenceAdapterV1", "get_record", "08c4780be9a3156433a7d5b5e99af5f70ba90a627dbd94892afc01ba1309e395"),
+    ("InMemoryPersistenceAdapterV1", "reconstruct_as_of", "e15eca2b257c20fe39a8760a4130b9e42831e8ce32e58b3d388ecb5c8022073c"),
+    ("LP08ResearchStoreV1", "_verify_spine_v1", "ee02c9dd979b86e29873e56c0f61215cfdccb16261a8e63df510e81060f7facd"),
+    ("LP08ResearchStoreV1", "_read_v1", "be418237e0d61f42c21c7c6fced5143f6e1faae4ae6342cad8682051364d4dbd"),
+)
+
+
+def _exact_f14_node_v1(nodes, expected):
+    return len(nodes) == 1 and hashlib.sha256(
+        ast.dump(nodes[0], include_attributes=False).encode("utf-8")
+    ).hexdigest() == expected
+
+
+def _f14_receipt_spine_failures_v1(receipt_tree, sqlite_tree, persistence_tree):
+    """Admit the protected spine or its exact LP08 purpose-only extension."""
+    failures = []
+    topology = _reference_sqlite_topology_v1(sqlite_tree)
+    if topology is None or _exact_sqlite_method_v1(sqlite_tree, *topology[0]) is None:
+        return ("F14 receipt spine has no exact recognized SQLite layout",)
+    lp08 = topology == _LP08_SQLITE_TOPOLOGY_V1
+    enum_hash, payload_hash = _F14_EVENT_SPINE_AST_V1[int(lp08)]
+    discriminators = [node for node in receipt_tree.body if isinstance(node, ast.ClassDef)
+                      and node.name == "EconomicRecordTypeV1"]
+    count = len(_F14_EXPECTED_DISCRIMINATORS) + int(lp08)
+    if (not _exact_f14_node_v1(discriminators, enum_hash)
+            or sum(isinstance(node, ast.Assign) for node in discriminators[0].body) != count):
+        failures.append("exact attributed-action/source-use discriminator roster changed")
+    bindings = [node for node in receipt_tree.body if isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name) and node.target.id == "ECONOMIC_RECORD_PAYLOAD_CLASS"]
+    if not _exact_f14_node_v1(bindings, payload_hash):
+        failures.append("F14 exact typed receipt payload roster changed")
+    interface = [node for node in persistence_tree.body if isinstance(node, ast.ClassDef)
+                 and node.name == "PersistenceAdapterV1"]
+    if (not _exact_f14_node_v1(interface, "a96e381efaec86e5bc81323234a2bd2f0c370bebe9be2ecc8a1d5b0c88d648ad")
+            or sum(isinstance(node, ast.FunctionDef) for node in interface[0].body) != 30):
+        failures.append("F14 protected 30-method persistence interface changed")
+    wrappers = [node for node in receipt_tree.body if isinstance(node, ast.ClassDef)
+                and node.name == "LP08ResearchControlReceiptRecordV1"]
+    reserved = [node for node in persistence_tree.body if isinstance(node, ast.FunctionDef)
+                and node.name == "_lp08_record_reserved_v1"]
+    if not lp08:
+        if wrappers or reserved:
+            failures.append("F14 predecessor SQLite layout mixed with LP08 storage")
+        return tuple(failures)
+    if not _exact_f14_node_v1(wrappers, "8f3713dd07de2d9de5970e8b60713db35fa1e255ad336265cd9040f130bb4252"):
+        failures.append("LP08 exact signed receipt wrapper changed")
+    if not _exact_f14_node_v1(reserved, "651126a640d22586ae2c5b12207ed981140c6ca2ae5510adaa90892655420c8b"):
+        failures.append("LP08 exact private namespace reservation changed")
+    for tree, rows in ((sqlite_tree, _LP08_F14_PRIVATE_SQLITE_METHODS_V1),
+                       (persistence_tree, _LP08_F14_PRIVATE_MEMORY_METHODS_V1)):
+        for owner, method, expected in rows:
+            if _exact_sqlite_method_v1(tree, owner, method, expected) is None:
+                failures.append("LP08 exact private receipt access or denial changed: " + owner + "." + method)
+    return tuple(failures)
+
 
 _REFERENCE_INSERT_PREFIXES = {
     "SQLiteReferenceAdapterV1": """

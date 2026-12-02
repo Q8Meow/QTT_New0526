@@ -262,9 +262,11 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
         self.max_transaction_attempts = max_transaction_attempts
         self._active_transaction: _SQLiteReferenceTransactionV1 | None = None
         self._availability = PersistenceAvailabilityV1.UNAVAILABLE
+        research_read_only = None
         try:
             retained = getattr(self, "_evidence_store_binding_v1", None)
             offline = getattr(self, "_offline_llm_profile_v1", None)
+            research_read_only = getattr(self, "_lp08_research_read_only_v1", None)
             options = {}
             if offline is not None:
                 _native_require(retained is None and type(self) is SQLiteReferenceAdapterV1
@@ -273,8 +275,17 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
                 mode = "ro" if offline.read_only else "rw"
                 path_text = Path(path_text).as_uri() + "?mode=" + mode
                 options["uri"] = True
+            if research_read_only is not None:
+                from .persistence import LP08ResearchStoreV1
+
+                _native_require(retained is None and offline is None and type(research_read_only) is bool
+                                and type(self) is SQLiteReferenceAdapterV1
+                                and type(getattr(self, "_lp08_research_owner_v1", None)) is LP08ResearchStoreV1,
+                                "LP08_EXACT_RESEARCH_SQLITE_PROFILE")
+                path_text = Path(path_text).as_uri() + ("?mode=ro" if research_read_only else "?mode=rw")
+                options["uri"] = True
             connect = sqlite3.connect
-            if retained is not None or offline is not None:
+            if retained is not None or offline is not None or research_read_only is not None:
                 import _sqlite3
                 from types import BuiltinFunctionType
                 connect = _sqlite3.connect
@@ -289,17 +300,19 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
             )
             if retained is not None:
                 _EvidenceBoundStoreV1._assert_opened_database_v1(retained, self)
-            if offline is None:
+            if research_read_only is not None:
+                self._configure_lp08_store_v1(Path(self.database_path), research_read_only)
+            elif offline is None:
                 self._install_and_verify_schema()
                 self._availability = self._ready_availability
             else:
                 self._configure_offline_llm_store_v1(offline)
         except PersistenceContractError:
-            if hasattr(self, "_connection"):
+            if research_read_only is None and hasattr(self, "_connection"):
                 self._connection.close()
             raise
         except sqlite3.Error as exc:
-            if hasattr(self, "_connection"):
+            if research_read_only is None and hasattr(self, "_connection"):
                 self._connection.close()
             raise PersistenceContractError(
                 ReasonCode.PERSISTENCE_UNAVAILABLE,
@@ -372,6 +385,83 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
                                            "offline SQLite reference store operation failed") from exc
         finally:
             cls.close(adapter)
+
+    @classmethod
+    @contextmanager
+    def _lp08_store_v1(cls, owner, *, read_only):
+        """Open one enrolled LP08 lease without installing schema on reopen."""
+        from .persistence import LP08ResearchStoreV1
+
+        _native_require(cls is SQLiteReferenceAdapterV1 and type(owner) is LP08ResearchStoreV1
+                        and type(read_only) is bool,
+                        "LP08_ORIGINAL_SQLITE_OWNER_REQUIRED")
+        with owner._pin_database_v1() as (database, check_identity):
+            adapter = object.__new__(cls)
+            adapter._lp08_research_owner_v1 = owner
+            adapter._lp08_research_read_only_v1 = read_only
+            adapter._lp08_check_identity_v1 = check_identity
+            refusal = None
+            try:
+                cls.__init__(adapter, database, busy_timeout_ms=0, max_transaction_attempts=1)
+                check_identity()
+                yield adapter
+                check_identity()
+            except sqlite3.Error as exc:
+                refusal = PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                                                    "LP08 original SQLite lease failed")
+                raise refusal from exc
+            except BaseException as exc:
+                refusal = exc
+                raise
+            finally:
+                try:
+                    cls.close(adapter)
+                except BaseException as cleanup:
+                    if refusal is None:
+                        raise
+                    refusal.add_note("LP08_SQLITE_CLOSE_UNPROVEN: " + type(cleanup).__name__)
+
+    def _configure_lp08_store_v1(self, database, read_only):
+        connection = self._connection
+        connection.execute("PRAGMA trusted_schema=OFF")
+        connection.execute("PRAGMA foreign_keys=ON")
+        if read_only:
+            connection.execute("PRAGMA query_only=ON")
+        else:
+            connection.execute("PRAGMA synchronous=EXTRA")
+        _native_require(connection.execute("PRAGMA database_list").fetchall() ==
+                        [(0, "main", str(database))], "LP08_ORIGINAL_SQLITE_DATABASE")
+        _native_require(connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+                        and connection.execute("SELECT schema_version FROM qku_schema_version WHERE singleton=1")
+                        .fetchone() == (REFERENCE_SCHEMA_VERSION_V1,), "LP08_REFERENCE_SCHEMA_VERSION")
+        for table in ("receipt_records", "idempotency_claims"):
+            columns = connection.execute(f"PRAGMA table_info({table})").fetchall()
+            _native_require(tuple(row[1] for row in columns) == REFERENCE_SCHEMA_COLUMNS_V1[table],
+                            "LP08_REFERENCE_SCHEMA_COLUMNS")
+            triggers = connection.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name=?",
+                                          (table,)).fetchall()
+            _native_require({row[0] for row in triggers} ==
+                            {table + "_reject_update", table + "_reject_delete"}, "LP08_APPEND_ONLY_SCHEMA")
+        connection.set_authorizer(lambda action, field, value, database_name, source:
+            sqlite3.SQLITE_DENY if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_PRAGMA)
+            else sqlite3.SQLITE_OK)
+        self._availability = PersistenceAvailabilityV1.READ_ONLY if read_only else self._ready_availability
+
+    def _lp08_read_row_v1(self, owner, record_ref, maximum_bytes, *, allow_missing=False):
+        _native_require(getattr(self, "_lp08_research_owner_v1", None) is owner
+                        and type(record_ref) is str and record_ref.startswith("LP08_RESEARCH::")
+                        and type(maximum_bytes) is int and 1 <= maximum_bytes <= 131072,
+                        "LP08_TYPED_RECEIPT_READ_SCOPE")
+        row = self._connection.execute(
+            "SELECT record_id,effective_at,recorded_at,aggregate_id,length(CAST(payload_json AS BLOB)),"
+            "substr(CAST(payload_json AS BLOB),1,?) FROM receipt_records WHERE record_id=?",
+            (maximum_bytes, record_ref),
+        ).fetchone()
+        if row is None and allow_missing is True:
+            return None
+        _native_require(row is not None and 0 < row[4] <= maximum_bytes,
+                        "LP08_ORIGINAL_RECEIPT_ABSENT_OR_TOO_LARGE")
+        return row
 
     @classmethod
     def open_evidence_store_v1(cls, *, host_binding, store_binding, owned_role_root,
@@ -3679,6 +3769,12 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
                                            "LP03_CONTROL_REQUIRES_ORIGINAL_ROLE_STORE")
         if _source_action_reserved_v1(record) or _public_record_reserved_v1(record):
             raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "attributed actions are ephemeral only")
+        if (record.record_type is EconomicRecordTypeV1.LP08_RESEARCH_CONTROL_V1
+                or record.record_id.startswith("LP08_RESEARCH::")):
+            from .persistence import LP08ResearchStoreV1
+            owner = getattr(self, "_lp08_research_owner_v1", None)
+            _native_require(type(owner) is LP08ResearchStoreV1, "LP08_RESEARCH_RECEIPT_PRIVATE_STORE")
+            owner._verify_spine_v1(record)
         self._transaction(transaction)
         payload = record.typed_payload
         if (record.record_type == EconomicRecordTypeV1.SOURCE_USE_CONTROL
@@ -4107,6 +4203,8 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
             return self.load_committed_source_use_record_v1(record_ref)
         if record_ref.startswith(("SOURCE_ACTION::", '["PUBLIC_')):
             raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "attributed actions are ephemeral only")
+        if record_ref.startswith("LP08_RESEARCH::"):
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "LP08 research requires its typed owner reader")
         for table in APPEND_ONLY_TABLES_V1:
             identity = REFERENCE_IDENTITY_COLUMN_BY_TABLE_V1[table]
             row = self._connection.execute(f"SELECT payload_json FROM {table} WHERE {identity}=?", (record_ref,)).fetchone()
@@ -4145,6 +4243,9 @@ class SQLiteReferenceAdapterV1(PersistenceAdapterV1):
                 params,
             ).fetchall()
             for aggregate, identity_value, recorded, payload_text in rows:
+                if identity_value.startswith("LP08_RESEARCH::"):
+                    raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                        "LP08 research requires its typed owner reader")
                 if identity_value.startswith('["PUBLIC_'):
                     raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
                         "public records require their purpose-specific owner")

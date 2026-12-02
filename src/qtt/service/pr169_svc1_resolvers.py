@@ -2523,7 +2523,8 @@ class EvidenceProcessSupervisorV1:
 
 
 class DashboardReadModelService:
-    def __init__(self, base_dir: Path | str | None = None, *, llm_model_intelligence=None) -> None:
+    def __init__(self, base_dir: Path | str | None = None, *, llm_model_intelligence=None,
+                 lp08_research_store=None, lp08_research_context=None) -> None:
         root = _repo_root()
         self.base_dir = (Path(base_dir) if base_dir is not None else root / GENERATED_PREFIX).resolve()
         self._cache: dict[str, tuple[dict[str, Any], ...]] = {}
@@ -2533,6 +2534,25 @@ class DashboardReadModelService:
             if type(llm_model_intelligence) is not LLMModelIntelligenceControlPlaneV1:
                 raise TypeError("SVC1 model research views require the canonical model intelligence store")
         self._llm_model_intelligence = llm_model_intelligence
+        self._lp08_research_store = lp08_research_store
+        if lp08_research_store is not None or lp08_research_context is not None:
+            from ..stage1_prediction_markets.qku_computation_control_plane.persistence import LP08ResearchStoreV1
+
+            if type(lp08_research_store) is not LP08ResearchStoreV1:
+                raise TypeError("SVC1 research requires its original enrolled store")
+            lp08_research_store._bind_svc_v1(self, lp08_research_context)
+
+    def receive_research_proposal_v1(self, delivery_ref, *, receiver_context):
+        """Accept an original committed proposal into the research-only queue."""
+        if self._lp08_research_store is None:
+            raise ContractValidationError(ReasonCode.INPUT_OWNER_MISSING, "SVC1 research receiver is unbound")
+        return self._lp08_research_store._receive_v1(self, delivery_ref, receiver_context)
+
+    def read_research_proposal_v1(self, item_ref, *, reader_context):
+        """Open committed SVC1 custody independently and resolve one typed item."""
+        if self._lp08_research_store is None:
+            raise ContractValidationError(ReasonCode.INPUT_OWNER_MISSING, "SVC1 research reader is unbound")
+        return self._lp08_research_store._read_accepted_v1(self, item_ref, reader_context)
 
     def get_llm_research_view(self, candidate_id: str, slot: str, *, evaluated_at):
         """Read the current owner preview from the admitted store without issuing a command."""

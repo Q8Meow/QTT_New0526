@@ -1159,6 +1159,179 @@ def compile_selected_venue_reality_binding_v1(*, source_binding, acceptance_resu
         unavailable_capabilities=tuple(sorted(unavailable)), no_order_authority=True, **sections, **common)
 
 
+def _lp08_original_venue_material_v1(publication):
+    """Resolve the published outcome-side quote and the selected contract terms."""
+    from ..orderbook_event_state_snapshot.handoff import (
+        _public_selected_metadata_sources_v1, _require_public_publication_handle_v1,
+    )
+    from .receipts import PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1, _PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1
+
+    entry = _require_public_publication_handle_v1(publication=publication)
+    allowed = {PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1, *_PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1,
+               "FormulaExecutionContractV1::MATH-04"}
+    _native_require(entry[12] is False and allowed <= set(entry[1]._scope.permitted_consumer_ids)
+                    and len(entry[4]) == len(entry[3]) == 1, "LP08_VENUE_ORIGINAL_SCOPE")
+    metadata, = entry[4]
+    state, = entry[3].values()
+    sources = _public_selected_metadata_sources_v1(publication=publication, metadata=(metadata,), known_as_of_ns=entry[8])
+    _native_require(bool(sources) and all(allowed <= set(row.permitted_consumer_ids) for row in sources),
+                    "LP08_VENUE_ORIGINAL_SOURCE_RIGHTS")
+    terms_fields = {row[2] for row in metadata.field_lineage}
+    _native_require({"payout_amount", "payout_basis", "quantity_increment_or_none"} <= terms_fields
+                    and any(row[1] == "/market/price_ranges" for row in metadata.field_lineage),
+                    "LP08_VENUE_ORIGINAL_TERMS_FIELD_ANCESTRY")
+    expected_units = {"yes_price": "USD_PER_CONTRACT", "no_price": "USD_PER_CONTRACT",
+                      "yes_quantity": "CONTRACTS", "no_quantity": "CONTRACTS"}
+    quote_fields = tuple(field for row in sources for field in row.field_bindings if field[0] in expected_units)
+    _native_require(len(quote_fields) == len(expected_units)
+                    and {row[0]: row[2] for row in quote_fields} == expected_units
+                    and all(row[1] == "DECIMAL_TEXT" for row in quote_fields),
+                    "LP08_VENUE_ORIGINAL_QUOTE_UNITS")
+    _native_require(state.profile_id is metadata.profile_id is Stage1VenueProfileIdV1.KALSHI_US_DCM_DIRECT
+                    and state.instrument_id == metadata.instrument_id and state.market_id == metadata.market_id
+                    and type(state.last_provider_sequence_end_or_none) is int
+                    and state.state_vector.lifecycle_state == "ADMISSIBLE"
+                    and state.state_vector.continuity_state.value == "CONTIGUOUS"
+                    and metadata.product_class == "BINARY" and metadata.price_orientation == "OUTCOME_SIDE"
+                    and metadata.payout_basis_or_none == "USD_PER_CONTRACT" and metadata.payout_amount_or_none is not None
+                    and Fraction(metadata.payout_amount_or_none) == 1
+                    and metadata.quantity_increment_or_none is not None,
+                    "LP08_VENUE_ORIGINAL_BOOK_TERMS_LIFECYCLE")
+    positive = tuple(row for row in state.levels if row.quantity > 0)
+    _native_require(len(positive) == 2 and {row.canonical_side for row in positive} == {"YES_BID", "NO_BID"},
+                    "LP08_VENUE_ORIGINAL_TWO_SIDED_BOOK")
+    levels = {row.canonical_side: (row.price_text, row.quantity_text) for row in positive}
+    increment = Fraction(metadata.quantity_increment_or_none)
+    bands = tuple(tuple(map(Fraction, band)) for band in metadata.price_bands)
+    for price_text, size_text in levels.values():
+        price, size = Fraction(price_text), Fraction(size_text)
+        _native_require(0 < size and (size / increment).denominator == 1
+                        and any(lower <= price < upper and tick > 0 and ((price-lower) / tick).denominator == 1
+                                for lower, upper, tick in bands),
+                        "LP08_VENUE_NATIVE_GRID_OR_DISPLAYED_SIZE")
+    yes_price, yes_size = levels["YES_BID"]
+    no_price, no_size = levels["NO_BID"]
+    _native_require(Fraction(yes_price) <= 1 - Fraction(no_price), "LP08_VENUE_CROSSED_ORIGINAL_BOOK")
+    payload = dict(
+        schema="LP08_EXACT_SELECTED_VENUE_QUOTE_V1", use="READ_ONLY_OUTCOME_BOOK_SPREAD",
+        publication_ref=entry[7].record_id, action_ref=entry[7].typed_payload.source_use_action_ref,
+        source_generation=entry[7].typed_payload.source_use_generation, source_epoch=entry[10], input_version=entry[11],
+        profile=metadata.profile_id.value, market=metadata.market_id, instrument=metadata.instrument_id,
+        event=metadata.event_id_or_none, book_ref=state.state_id, sequence=state.last_provider_sequence_end_or_none,
+        metadata_ref=metadata.metadata_id, metadata_generation=metadata.generation,
+        metadata_lineage=metadata.field_lineage, price_bands=metadata.price_bands,
+        quantity_increment=metadata.quantity_increment_or_none,
+        quantity_origin=metadata.quantity_origin_or_none,
+        payout=metadata.payout_amount_or_none, payout_basis=metadata.payout_basis_or_none,
+        orientation=metadata.price_orientation, lifecycle=state.state_vector.lifecycle_state,
+        lifecycle_metadata=dict(metadata.lifecycle), native_quote_fields=quote_fields,
+        yes_bid=(yes_price, yes_size), no_bid=(no_price, no_size),
+        source_contracts=tuple((row.binding_id, row.legal_product_ref, row.source_contract_versions,
+                                 row.source_receipt_refs, row.rights_receipt_refs) for row in sources),
+    )
+    return payload, entry, metadata
+
+
+def _lp08_venue_origin_document_v1(publication):
+    """The exact original data independently accepted by the venue proof."""
+    from .serialization import deterministic_json
+
+    payload, _entry, _metadata = _lp08_original_venue_material_v1(publication)
+    return deterministic_json(payload)
+
+
+@dataclass(frozen=True, slots=True)
+class _LP08SelectedVenueUseV1:
+    receipt_ref: str
+    original_source_refs: tuple[str, ...]
+    metadata_ref: str
+    available_utc_ns: int
+    expires_utc_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LP08SelectedVenueReadbackV1:
+    publication: object
+    entry: tuple
+    metadata: object
+    canonical_original: str
+    source_binding: PublicDataSourceBindingV1
+    accepted_sources: tuple
+    originals: tuple
+    review_facts: object
+    evaluated_utc_ns: int
+
+    def __call__(self):
+        from .serialization import deterministic_json
+
+        payload, entry, metadata = _lp08_original_venue_material_v1(self.publication)
+        _native_require(entry is self.entry and metadata is self.metadata
+                        and self.canonical_original == deterministic_json(payload),
+                        "LP08_VENUE_ORIGINAL_PUBLICATION_METADATA_CHANGED")
+        document = self.canonical_original.encode("utf-8")
+        _native_require(len(self.originals) == 1 and self.originals[0][1:] == (document, document)
+                        and any((self.source_binding.legal_product_ref, self.source_binding.source_contract_versions)
+                                == (contract[1], contract[2]) for contract in payload["source_contracts"]),
+                        "LP08_VENUE_INDEPENDENT_ACCEPTANCE_ORIGIN")
+        root = compile_selected_venue_reality_binding_v1(
+            source_binding=self.source_binding, acceptance_results=self.accepted_sources,
+            originals=self.originals, review_facts=self.review_facts,
+            source_epoch_id=entry[10], metadata=(metadata,), known_as_of_ns=self.evaluated_utc_ns,
+            applicability=None, fee_epochs=(), rate_binding=None,
+        )
+        required = (
+            (root.order_semantics, "side_orientation", "YES_BOOK_BID_BUYS_YES_ASK_SELLS_YES"),
+            (root.quantity_price_semantics, "count", "EXACT_DECIMAL_TEXT_ACCEPTED_QUANTITY_GRID"),
+            (root.quantity_price_semantics, "price", "EXACT_ACCEPTED_BANDS_NO_SNAP_NO_OUTCOME_REINTERPRETATION"),
+        )
+        for section, field, rule in required:
+            facts = dict(section.fields)
+            _native_require(field in facts and facts[field].rule_id_or_none == rule
+                            and facts[field].disposition == "SOURCE_BOUND_SUPPORTED", "LP08_VENUE_QUOTE_RULE_UNAVAILABLE")
+        return root
+
+
+def _compile_lp08_selected_venue_owner_v1(publication, *, source_binding, acceptance_results, originals, review_facts):
+    from .agent_policy import SelectedVenuePolicyOwnerV2
+    from .serialization import deterministic_json
+
+    payload, entry, metadata = _lp08_original_venue_material_v1(publication)
+    observed = time.time_ns()
+    keep = _LP08SelectedVenueReadbackV1(
+        publication, entry, metadata, deterministic_json(payload), source_binding, acceptance_results,
+        originals, review_facts, observed,
+    )
+    return SelectedVenuePolicyOwnerV2(keep(), keep)
+
+
+def _read_lp08_selected_venue_use_v1(venue_owner, *, publication, context, subject, observed_at_ns):
+    from hashlib import sha256
+    from .agent_policy import SelectedVenuePolicyOwnerV2
+    from .input_resolver import _LP08OfflineMarketSubjectV1, _resolve_lp08_offline_market_subject_v1
+
+    _native_require(type(venue_owner) is SelectedVenuePolicyOwnerV2
+                    and type(venue_owner.read_original_owner) is _LP08SelectedVenueReadbackV1,
+                    "LP08_VENUE_ORIGINAL_OWNER_ATTACHMENT_REQUIRED")
+    proof = venue_owner.read_original_owner
+    _native_require(proof.publication is publication and type(subject) is _LP08OfflineMarketSubjectV1
+                    and (proof.metadata.metadata_id, proof.entry[7].record_id) ==
+                        (subject.metadata_ref, subject.publication_record_ref),
+                    "LP08_VENUE_ORIGINAL_PUBLICATION_METADATA_MISMATCH")
+    _native_require(_resolve_lp08_offline_market_subject_v1(publication, context=context) == subject,
+                    "LP08_VENUE_ORIGINAL_MARKET_SUBJECT_CHANGED")
+    venue_owner.require_original_readback_v2()
+    root = venue_owner.root
+    expires = min(root.expires_at_ns, _public_response_expiry_ns_v1(proof.entry[14]))
+    available = max(subject.valuation_cutoff_ns, proof.evaluated_utc_ns, root.known_at_ns, root.effective_from_ns)
+    _native_require(type(observed_at_ns) is int and available <= observed_at_ns < expires,
+                    "LP08_VENUE_SCOPED_EXCLUSIVE_EXPIRY")
+    identifier = "LP08_EXACT_SELECTED_VENUE_USE_V1::" + sha256(
+        (root.binding_id + "\0" + proof.canonical_original).encode("utf-8")
+    ).hexdigest()
+    return _LP08SelectedVenueUseV1(identifier, (*root.source_refs, *subject.source_refs),
+                                  subject.metadata_ref, available, expires)
+
+
 @dataclass(frozen=True, slots=True)
 class RecordedSourceUseStatusV1:
     """Current recorded assertions only; neither authenticated nor admitted."""
@@ -1484,6 +1657,22 @@ def _resolve_public_operational_inputs_v1(*, binding, evaluated_at_ns: int):
         root=root, native_qualified=facts["native_qualified"], evaluated_at_ns=evaluated_at_ns)
 
 
+def _require_public_research_scope_origin_v1(scope, *, native_qualified: bool) -> None:
+    from .receipts import (
+        PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1, PublicDataSourceUseScopeV1, _PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1,
+    )
+
+    _native_require(type(scope) is PublicDataSourceUseScopeV1 and type(native_qualified) is bool,
+                    "public capture eligibility requires exact origin and scope")
+    matched = set(scope.permitted_consumer_ids).intersection(_PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1)
+    _native_require(not native_qualified or not matched and PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1 not in scope.permitted_consumer_ids,
+                    "LP08 software-only consumer is not admitted in native source custody")
+    _native_require(not matched or (matched == set(_PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1)
+                    and PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1 in scope.permitted_consumer_ids
+                    and "FormulaExecutionContractV1::MATH-04" in scope.permitted_consumer_ids),
+                    "LP08 matching owner source-use roster is incomplete")
+
+
 def _validate_public_operational_input_view_v1(*, inputs, capture, root, native_qualified, evaluated_at_ns):
     """Pure shared join of previously observed root facts and typed owner views."""
     from ..market_data_ingest.adapter import PublicDataReadRequestV1, compile_public_read_request_v1
@@ -1530,6 +1719,7 @@ def _validate_public_operational_input_view_v1(*, inputs, capture, root, native_
                         "public source binding is conflicting, stale or outside the admitted scope")
         sources[row.binding_id] = row
     _native_require(set(sources) == set(capture.source_binding_refs), "capture source references do not resolve exactly")
+    _require_public_research_scope_origin_v1(capture.scope, native_qualified=native_qualified)
     if native_qualified:
         # The authenticated source owner already issued these exact receipts.
         pairs = inputs.get("source_pairs")
@@ -8907,3 +9097,174 @@ def admit_historical_evidence_read_v1(*, assembly_grant, requester_context, orig
         result.registry, result.selection = original_owner_registry, selected[0]
         operation.source_read_capabilities = (*operation.source_read_capabilities, result)
         return result
+
+
+# LP08 official and deep-public archive rights remain separate from venue capture grants.
+_LP08_OFFLINE_RESEARCH_PURPOSE_V1 = "QTT::LP08::OFFLINE_RESEARCH::V1"
+_LP08_OFFLINE_SOURCE_DOMAIN_V1 = "LP08::DISPOSABLE::SOURCE_USE::V1"
+
+
+@dataclass(frozen=True, slots=True)
+class LP08OfflineSourceGrantV1:
+    enrollment_ref: str
+    grant_ref: str
+    stage_policy_ref: str
+    source_ref: str
+    source_version: str
+    route: str
+    source_url: str
+    reuse_terms_url: str
+    publication_sha256: str
+    reuse_terms_sha256: str
+    publication_bytes: int
+    reuse_terms_bytes: int
+    publisher_release_at: datetime
+    publication_collected_at: datetime
+    terms_collected_at: datetime
+    valid_from: datetime
+    expires_at: datetime
+    retention_expires_at: datetime
+    generation: int
+    research_purpose: str = _LP08_OFFLINE_RESEARCH_PURPOSE_V1
+    trust_domain: str = _LP08_OFFLINE_SOURCE_DOMAIN_V1
+
+    def __post_init__(self) -> None:
+        import re
+
+        for value in (self.enrollment_ref, self.grant_ref, self.stage_policy_ref, self.source_ref, self.source_version):
+            _native_ident(value)
+        if (
+            self.trust_domain != _LP08_OFFLINE_SOURCE_DOMAIN_V1
+            or self.research_purpose != _LP08_OFFLINE_RESEARCH_PURPOSE_V1
+            or type(self.route) is not str
+            or self.route not in {"official_event", "approved_deep_public"}
+            or type(self.generation) is not int
+            or self.generation < 1
+        ):
+            raise SourcePolicyError(ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "source outside LP08 archive use")
+        for url in (self.source_url, self.reuse_terms_url):
+            if type(url) is not str or len(url) > 512 or not url.isascii():
+                raise SourcePolicyError(ReasonCode.INVALID_CONTRACT, "invalid archive locator")
+            locator = re.fullmatch(
+                r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]+(/(?:[a-zA-Z0-9._-]+/)*[a-zA-Z0-9._-]+)",
+                url,
+            )
+            if locator is None or any(segment in {".", ".."} for segment in locator.group(1).split("/")):
+                raise SourcePolicyError(ReasonCode.INVALID_CONTRACT, "invalid canonical archive locator")
+        for digest in (self.publication_sha256, self.reuse_terms_sha256):
+            if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise SourcePolicyError(ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "invalid source digest")
+        for size in (self.publication_bytes, self.reuse_terms_bytes):
+            if type(size) is not int or size <= 0:
+                raise SourcePolicyError(ReasonCode.INVALID_CONTRACT, "invalid signed source length")
+        for name in (
+            "publisher_release_at", "publication_collected_at", "terms_collected_at",
+            "valid_from", "expires_at", "retention_expires_at",
+        ):
+            attributed = getattr(self, name)
+            if type(attributed) is not datetime:
+                raise SourcePolicyError(ReasonCode.INVALID_CONTRACT, "source timestamp must be exact")
+            object.__setattr__(self, name, _pit_source_utc(attributed, name))
+        if not (
+            self.publisher_release_at <= self.publication_collected_at
+            and max(self.publication_collected_at, self.terms_collected_at) <= self.valid_from
+            and self.valid_from < min(self.expires_at, self.retention_expires_at)
+        ):
+            raise SourcePolicyError(ReasonCode.FUTURE_CONTEXT, "archive release, collection and authority clocks conflict")
+
+    def signing_bytes(self) -> bytes:
+        from dataclasses import asdict
+        from .serialization import deterministic_json
+
+        fields = asdict(self)
+        for name, value in fields.items():
+            if type(value) is datetime:
+                fields[name] = value.isoformat()
+        return deterministic_json(fields).encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class LP08OfflineSourceOriginalV1:
+    """Exact original retained under source-owner custody, with independent receipt and publication clocks."""
+
+    source_ref: str
+    source_version: str
+    original_publication: bytes
+    original_reuse_terms: bytes
+    qtt_received_at: datetime
+    qtt_available_at: datetime
+
+
+class _LP08OfflineSourceUseV1:
+    """One isolated source-use authorization bound to the original typed storage owner."""
+
+    __slots__ = ("_owner", "_grant", "_signature", "_original_ref", "_availability_ref")
+
+    def __init__(self, *, owner, grant, signature, original_ref, availability_ref) -> None:
+        from .persistence import LP08ResearchStoreV1
+
+        if (
+            type(owner) is not LP08ResearchStoreV1
+            or type(signature) is not bytes or len(signature) != 64
+            or type(grant) is not LP08OfflineSourceGrantV1
+            or grant.enrollment_ref != owner._enrollment
+        ):
+            raise SourcePolicyError(ReasonCode.EVIDENCE_GRANT_INVALID, "archive scope is not enrolled")
+        self._owner = owner
+        self._grant = grant
+        self._signature = signature
+        self._original_ref = _native_ident(original_ref)
+        self._availability_ref = _native_ident(availability_ref)
+
+    def require_current(self, *, source_ref: str, route: str, stage_policy_ref: str) -> datetime:
+        from cryptography.exceptions import InvalidSignature
+
+        grant = self._grant
+        now, observed_generation, enrolled_key = self._owner._lp08_offline_archive_current_v1(
+            grant.enrollment_ref, grant_ref=grant.grant_ref,
+        )
+        try:
+            enrolled_key.verify(self._signature, grant.signing_bytes())
+        except InvalidSignature as exc:
+            raise SourcePolicyError(ReasonCode.EVIDENCE_GRANT_INVALID, "archive use signature mismatch") from exc
+        if (source_ref, route, stage_policy_ref) != (grant.source_ref, grant.route, grant.stage_policy_ref):
+            raise SourcePolicyError(ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "archive use scope mismatch")
+        if observed_generation != grant.generation:
+            raise SourcePolicyError(ReasonCode.EVIDENCE_GENERATION_STALE, "archive use generation changed")
+        if not grant.valid_from <= now < min(grant.expires_at, grant.retention_expires_at):
+            raise SourcePolicyError(ReasonCode.SOURCE_RIGHTS_BLOCKED, "archive use or retention expired")
+        return now
+
+    def read(self, *, source_ref: str, route: str, stage_policy_ref: str, cutoff: datetime):
+        from hashlib import sha256
+
+        from .point_in_time import _require_lp08_source_at_cutoff_v1
+
+        selector = dict(source_ref=source_ref, route=route, stage_policy_ref=stage_policy_ref)
+        self.require_current(**selector)
+        grant = self._grant
+        retained = self._owner._read_lp08_offline_archive_v1(
+            grant=grant, signature=self._signature, original_ref=self._original_ref,
+            availability_ref=self._availability_ref,
+        )
+        if (
+            type(retained) is not LP08OfflineSourceOriginalV1
+            or (retained.source_ref, retained.source_version) != (source_ref, grant.source_version)
+            or type(retained.original_publication) is not bytes
+            or type(retained.original_reuse_terms) is not bytes
+            or len(retained.original_publication) != grant.publication_bytes
+            or len(retained.original_reuse_terms) != grant.reuse_terms_bytes
+            or sha256(retained.original_publication).hexdigest() != grant.publication_sha256
+            or sha256(retained.original_reuse_terms).hexdigest() != grant.reuse_terms_sha256
+        ):
+            raise SourcePolicyError(ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "committed archive or permissions mismatch")
+        now = self.require_current(**selector)
+        _require_lp08_source_at_cutoff_v1(
+            release_at=grant.publisher_release_at,
+            collected_at=grant.publication_collected_at,
+            received_at=retained.qtt_received_at,
+            available_at=retained.qtt_available_at,
+            cutoff=cutoff,
+            evaluated_at=now,
+        )
+        return grant, retained

@@ -1399,6 +1399,37 @@ def _check_lp06_original_portfolio_sources_and_no_trade(tmp_path, monkeypatch) -
         states = portfolio_economics.PortfolioDecisionStateV1
         assert comparison.state is states.CANDIDATE_NO_EFFECT
         assert comparison.comparison_basis is portfolio_economics.ComparisonBasisV1.FINITE_SCENARIO_EXPECTATION
+        native_matched = service.QKUComputationControlPlaneV1(
+            owner_registry=matched_registry, agent_capability_resolver=matched_admission.owner,
+        )
+        gate_check = service._require_public_compute_policy_v1
+        checked_locks = []
+
+        def record_current_gate_check(*, original_economics=None):
+            gate_check(original_economics=original_economics)
+            checked_locks.append(original_economics.input_lock_id)
+
+        def evaluate_after_current_gate_check(projection):
+            assert checked_locks == [projection.context.input_lock_id]
+            return evaluate(projection)
+
+        with monkeypatch.context() as dependency_order:
+            dependency_order.setattr(service, "_require_public_compute_policy_v1", record_current_gate_check)
+            dependency_order.setattr(portfolio_economics, "evaluate_portfolio_economics_v1", evaluate_after_current_gate_check)
+            native_decision = native_matched.compare_with_no_trade(matched_request)
+        ap2_result, economic_use = service._read_public_agent_policy_evaluation_v1(native_decision)
+        assert economic_use.state == "EXACT_LP06_OWNER_COMPARISON"
+        assert economic_use.economic_decision_ref == native_decision.comparison.result_id
+        assert economic_use.input_lock_ref == native_decision.comparison.economic_comparison.context.input_lock_id
+        assert economic_use.source_receipt_refs == native_decision.receipt_refs
+        assert ap2_result.fusion.economic_decision_receipt_ref_or_explicit_absence == economic_use.economic_decision_ref
+        assert ap2_result.record_eligible is False
+        gates = {gate.gate_id: gate for gate in ap2_result.fusion.gate_results}
+        assert all(gate.state.value == "PASS" for gate in gates.values())
+        assert source.book_publication_ref in gates["AP2-G05"].evidence_refs
+        assert source.terms_ref in gates["AP2-G06"].evidence_refs
+        assert signed_comparator.receipt_id in gates["AP2-G07"].evidence_refs
+        assert set(economic_use.restrictive_controls) <= set(ap2_result.capability_receipt.required_restrictive_controls)
         candidate_choice, baseline_choice = (matched_request.trade_plan_candidate_id,), (matched_request.no_trade_candidate_id,)
         assert comparison.selected_choice == candidate_choice and comparison.baseline_choice == baseline_choice
         pair, = (item for item in comparison.comparisons if item.left == candidate_choice and item.right == baseline_choice)
@@ -1537,6 +1568,14 @@ def _check_lp06_original_portfolio_sources_and_no_trade(tmp_path, monkeypatch) -
             signed_comparator.receipt_id,
         )))
         assert expected_score.request_input_lock_id in primary.comparison.evidence_refs
+        native_unmatched = service.QKUComputationControlPlaneV1(owner_registry=registry, agent_capability_resolver=authorization.owner)
+        native_abstention = native_unmatched.compare_with_no_trade(request)
+        no_trade_policy, unavailable = service._read_public_agent_policy_evaluation_v1(native_abstention)
+        assert unavailable.state == "UNAVAILABLE_EXACT_LP06_CONTEXT" and unavailable.economic_decision_ref is None
+        assert unavailable.blocker_ref == "LP06::COMMON_SOURCE_SCOPE_UNAVAILABLE"
+        assert unavailable.input_lock_ref == original_lock and pending.event_id in unavailable.evidence_refs
+        assert set(unavailable.restrictive_controls) <= set(no_trade_policy.capability_receipt.required_restrictive_controls)
+        assert len(no_trade_policy.root_refs) == 5
         assert plane.compare_with_no_trade(request) == primary and authorization.calls == 3
         changed = plane.compare_with_no_trade(replace(request, trade_plan_candidate_id="SYN::LP06::OTHER_PLAN"))
         assert changed.blocker_codes == primary.blocker_codes and authorization.calls == 4
@@ -1565,9 +1604,12 @@ def _check_lp06_original_portfolio_sources_and_no_trade(tmp_path, monkeypatch) -
 
         with monkeypatch.context() as fault:
             fault.setattr(service, "_finalize_public_response_v1", revoke_matched_at_release)
-            rejected = matched_plane.compare_with_no_trade(matched_request)
+            rejected = native_matched.compare_with_no_trade(matched_request)
         assert rejected.status is OperationStatusV1.BLOCKED and rejected.receipt_refs == ()
         assert rejected.comparison.economic_comparison is None
+        restricted, unavailable = service._read_public_agent_policy_evaluation_v1(rejected)
+        assert unavailable.state == "UNAVAILABLE_EXACT_LP06_CONTEXT" and unavailable.economic_decision_ref is None
+        assert len(restricted.root_refs) == 5
 
     try:
         with monkeypatch.context() as temporary:
@@ -1804,12 +1846,224 @@ def _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch) -> None:
         short_store.close()
 
 
+def _register_lp08_no_trade_kernel(store, *, publication, context, decision_ref, subject, owner_context,
+                                  exercise_negatives=False):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import portfolio_economics as lp06
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import _lp08_ref_v1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
+
+    # The three enrolled source owners sign their own original closed-state views.
+    accounting_key, risk_key, custody_key = (Ed25519PrivateKey.generate() for _ in range(3))
+    pairs = tuple(zip(lp06._LP06_BASELINE_INPUT_ROLES_V1, (accounting_key, risk_key, custody_key), strict=True))
+    scope = dict(publication=publication, context=context, decision_ref=decision_ref,
+        verification_keys=tuple((principal, key.public_key().public_bytes_raw().hex())
+                                for (_, principal), key in pairs),
+        signer=Ed25519PrivateKey.generate(), expires_utc_ns=store._expires, owner_context=owner_context,
+    )
+    if exercise_negatives:
+        with pytest.raises(ComputationControlPlaneError, match="subject"):
+            lp06._LP06ResearchNoTradeOwnerV1._bind_lp08_kernel_issuer_v1(
+                store, subject=replace(subject, yes_bid_text="0.49"), **scope,
+            )
+    owner, trust, original_authority = lp06._LP06ResearchNoTradeOwnerV1._bind_lp08_kernel_issuer_v1(
+        store, subject=subject, **scope,
+    )
+    observed = store._now_v1(trust.expires_utc_ns)
+    ledger = _lp08_ref_v1("LP06_FUNDING_PARTITION", subject.subject_ref, trust.enrollment_ref)
+    funding = _lp08_ref_v1("LP06_FUNDING_EVENT", ledger)
+    custody = _lp08_ref_v1("LP06_ORIGINAL_CLOSED_CUSTODY", ledger)
+    risk = _lp08_ref_v1("LP06_ORIGINAL_BASELINE_LIMITS", ledger)
+    cash_original = dict(ledger_basis=ledger, funding_ref=funding, settled_cash="60.00", reserve_floor="50.00",
+        reserved_cash="0.00", pending_cash="0.00", protected_cash="0.00", quarantined_cash="0.00",
+        account_balance_cut_ns=subject.valuation_cutoff_ns)
+    risk_original = dict(ledger_basis=ledger, risk_ref=risk, daily_realized_loss="0", weekly_realized_loss="0",
+        constraints=tuple((kind.value,
+            "USD" if kind in lp06._CASH_CONSTRAINTS else "CONTRACT" if kind is lp06.PortfolioConstraintKindV1.EXPOSURE else "COUNT",
+            "0", "10" if kind in (lp06.PortfolioConstraintKindV1.CASH_TOTAL,
+                                 lp06.PortfolioConstraintKindV1.CASH_PARTITION_TIME_SCENARIO) else "0")
+            for kind in lp06.PortfolioConstraintKindV1))
+    custody_original = dict(ledger_basis=ledger, snapshot_ref=custody, inventory_closed=True,
+        open_orders=(), positions=(), obligations=(), settled_cash="60.00", account_balance_cut_ns=subject.valuation_cutoff_ns,
+        horizon_ns=1_000_000_000, scenario_rows=tuple(
+            dict(outcome=outcome, opening_cash="60.00", closing_cash="60.00", capital_locked="0.00", obligations=())
+            for outcome in ("RESOLVES_YES", "RESOLVES_NO", "VOID", "UNRESOLVED_OR_DELAYED")
+        ))
+    identity = owner._identity_v1(subject, context)
+    def signed(index, original):
+        (gate, principal), key = pairs[index]
+        body = deterministic_json(dict(identity, principal=principal, key_ref=key.public_key().public_bytes_raw().hex(),
+            purpose=gate, audience=lp06.LP06_LP08_COMPUTE_AUDIENCE_V1, available_utc_ns=observed,
+            expires_utc_ns=trust.expires_utc_ns, original=original))
+        return lp06._LP06SignedBaselineOriginalV1(
+            body, key.sign(lp06._lp06_baseline_signature_bytes_v1(gate, body)).hex(),
+        )
+
+    original_inputs = (cash_original, risk_original, custody_original)
+    signed_inputs = tuple(signed(index, original) for index, original in enumerate(original_inputs))
+    if exercise_negatives:
+        for index, bad_original, reason in (
+            (0, dict(cash_original, account_balance_cut_ns=subject.valuation_cutoff_ns + 1), "closed custody unavailable"),
+            (1, dict(risk_original, constraints=risk_original["constraints"][:-1]), "risk limits"),
+            (2, dict(custody_original, obligations=("UNACCOUNTED_SETTLEMENT",)), "closed custody unavailable"),
+            (2, dict(custody_original, scenario_rows=custody_original["scenario_rows"][:-1]), "disclosed owner scenarios"),
+        ):
+            proposed = list(signed_inputs)
+            proposed[index] = signed(index, bad_original)
+            with pytest.raises(ComputationControlPlaneError, match=reason):
+                owner._register_lp08_inputs_v1(subject=subject, context=context, signed_inputs=tuple(proposed),
+                                               owner_context=owner_context)
+        with pytest.raises(ComputationControlPlaneError, match="original owner signature rejected"):
+            owner._register_lp08_inputs_v1(subject=subject, context=context, signed_inputs=signed_inputs[::-1],
+                                           owner_context=owner_context)
+        missing = _lp08_ref_v1(lp06._LP06_KERNEL_RECORD_V1, "INPUTS", trust.enrollment_ref, decision_ref)
+        with store._database_v1(read_only=True) as reader:
+            assert store._read_v1(reader, lp06._LP06_KERNEL_RECORD_V1, missing, allow_missing=True) is None
+    input_ref = owner._register_lp08_inputs_v1(subject=subject, context=context, signed_inputs=signed_inputs,
+                                             owner_context=owner_context)
+    receipt_ref = owner._issue_lp08_kernel_v1(subject=subject, context=context, input_envelope_ref=input_ref,
+                                              owner_context=owner_context)
+    return owner, receipt_ref, trust, original_authority
+
+
+def _check_lp08_original_no_trade_kernel(tmp_path, monkeypatch):
+    import os
+    import tempfile
+    from datetime import UTC, datetime, timedelta
+    from fractions import Fraction
+    from src.qtt.stage1_prediction_markets.orderbook_event_state_snapshot.handoff import _require_public_publication_handle_v1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import input_resolver, portfolio_economics as lp06
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.models import ComputationScopeV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import LP08ResearchStoreV1
+    from tests.source_evidence.test_s1_pit_data_phase_a_01 import _assert_lp02_kalshi_native_translation
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_b.test_service_operations import _context, _text_record
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_e import make_resolver
+
+    if os.name != "nt":
+        return
+    observed = []
+
+    def check(publication, *, venue_owner):
+        entry = _require_public_publication_handle_v1(publication=publication)
+        state, = entry[3].values()
+        at = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=(entry[8] + 999) // 1000)
+        context = replace(_context(component_ids=("MATH-04",)), context_id="SYN::LP08::LP06_KERNEL",
+            as_of=at, observed_at=at, source_epoch_id=entry[10], input_version=entry[11],
+            scope=ComputationScopeV1(state.market_id, state.profile_id.value, entry[4][0].event_id_or_none,
+                                     state.instrument_id, "MODE_CONTEXT::CONTRACT_ONLY", state.state_id))
+        child = tmp_path / "lp06-lp08-kernel"
+        child.mkdir()
+        store, contexts = LP08ResearchStoreV1.for_software_conformance_v1(
+            child, profile_ref=LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1,
+        )
+        subject = input_resolver._resolve_lp08_offline_market_subject_v1(publication, context=context)
+        decision = store.admit_research_intent_v1(publication=publication, operation_context=context,
+            proposed_specification=_text_record("hypothesis", "measure full spread"),
+            origin_ref="SYN::LP08::LP06_KERNEL_OWNER", hypothesis_id="LP08::MEASURE_FULL_SPREAD",
+            expires_utc_ns=store._expires - 1, owner_context=contexts.owner)
+        owner, receipt, trust, original_authority = _register_lp08_no_trade_kernel(store, publication=publication, context=context,
+            decision_ref=decision, subject=subject, owner_context=contexts.owner, exercise_negatives=True)
+        kwargs = dict(receipt_ref=receipt, subject=subject, context=context, consumer_ref=lp06.LP06_LP08_COMPUTE_AUDIENCE_V1)
+        proof = owner._require_current_lp08_kernel_v1(**kwargs)
+        kernel = proof.kernel
+        assert kernel.comparison.state is lp06.PortfolioDecisionStateV1.NO_TRADE_ONLY_INCUMBENT_FEASIBLE
+        assert kernel.comparison.comparison_basis is lp06.ComparisonBasisV1.UNAVAILABLE
+        assert kernel.comparison.comparisons == () and not kernel.exposure.current_obligation_refs
+        assert kernel.forward_values.values[0].expected_incremental_cash_over_no_trade == 0
+        assert all(row.passed for row in kernel.exposure.choices[0].constraints)
+        assert set(proof.owner_input_refs) == {"AP2-G09", "AP2-G10", "AP2-G11"}
+        assert len({item for (item,) in proof.owner_input_refs.values()}) == 3
+        assert subject.valuation_cutoff_ns <= proof.evaluation_utc_ns <= proof.available_utc_ns < proof.expires_utc_ns
+        assert Fraction(subject.derived_yes_ask_text) - Fraction(subject.yes_bid_text) == Fraction(15, 1000)
+        with pytest.raises(ComputationControlPlaneError, match="audience"):
+            owner._require_current_lp08_kernel_v1(**dict(kwargs, consumer_ref="QKU::TRADING"))
+        with pytest.raises(ComputationControlPlaneError, match="subject"):
+            owner._require_current_lp08_kernel_v1(**dict(kwargs, subject=replace(subject, native_no_bid_quantity_text="5")))
+        with pytest.raises(ComputationControlPlaneError, match="issuer"):
+            owner._issue_lp08_kernel_v1(subject=subject, context=context, input_envelope_ref="FOREIGN", owner_context=object())
+        with pytest.raises(ComputationControlPlaneError, match="foreign input receipt"):
+            owner._issue_lp08_kernel_v1(subject=subject, context=context, input_envelope_ref="FOREIGN",
+                                        owner_context=contexts.owner)
+        assert owner._issue_lp08_kernel_v1(subject=subject, context=context,
+            input_envelope_ref=owner._kernel_record_ref_v1("INPUTS"), owner_context=contexts.owner) == receipt
+        original_row = lp06._LP06ResearchNoTradeOwnerV1._original_row_v1
+
+        def substituted_root(member, ref, form, **options):
+            from src.qtt.stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json, safe_json_loads
+
+            original = original_row(member, ref, form, **options)
+            if member._trust is not trust or form != "KERNEL":
+                return original
+            record, body = original
+            signed, = body["originals"]
+            payload = safe_json_loads(signed["body_json"])
+            payload["root_digests"]["exposure"] = "1" * 64
+            return record, dict(body, originals=[dict(signed, body_json=deterministic_json(payload))])
+
+        with monkeypatch.context() as tampering:
+            tampering.setattr(lp06._LP06ResearchNoTradeOwnerV1, "_original_row_v1", substituted_root)
+            with pytest.raises(ComputationControlPlaneError, match="original owner signature rejected"):
+                owner._require_current_lp08_kernel_v1(**kwargs)
+            proof.original_current_check()
+            with pytest.raises(ComputationControlPlaneError, match="original kernel or owner inputs changed"):
+                proof.original_current_check(validate_parents=True)
+        with monkeypatch.context() as cutoff:
+            cutoff.setattr(store, "_clock_ns", lambda: proof.expires_utc_ns)
+            with pytest.raises(ComputationControlPlaneError, match="AUTHORITY_CLOCK_EXPIRED"):
+                proof.original_current_check()
+        anchor = store.verification_anchor_v1(owner_context=contexts.owner)
+        revocation_context = contexts.owner
+        store.close_issuer_v1(owner_context=contexts.owner)
+        expected = lp06._lp06_baseline_root_digests_v1(kernel)
+        del proof, kernel, owner, store, contexts
+        cold_store, _ = LP08ResearchStoreV1.open_research_reader_v1(
+            trust=anchor, capability_owner=make_resolver(), source_bindings=((decision, publication, context),),
+        )
+        reopened = lp06._LP06ResearchNoTradeOwnerV1._open_lp08_kernel_reader_v1(
+            cold_store, trust=trust, decision_ref=decision, publication=publication, context=context,
+        )
+        cold = reopened._require_current_lp08_kernel_v1(**kwargs)
+        assert lp06._lp06_baseline_root_digests_v1(cold.kernel) == expected and len(expected) == 4
+        assert reopened._signer is reopened._owner_context is None
+        assert trust.__slots__ == ("enrollment_ref", "decision_ref", "subject_ref", "verification_keys", "expires_utc_ns", "generation")
+        with pytest.raises(ComputationControlPlaneError, match="enrollment"):
+            lp06._LP06ResearchNoTradeOwnerV1._open_lp08_kernel_reader_v1(
+                cold_store, trust=replace(trust), decision_ref=decision, publication=publication, context=context,
+            )
+        risk_owner = lp06._LP06_BASELINE_INPUT_ROLES_V1[1][1]
+        with pytest.raises(ComputationControlPlaneError, match="original revocation authority"):
+            original_authority._revoke_v1(risk_owner, owner_context=cold_store._contexts.owner)
+        with monkeypatch.context() as cold_tampering:
+            cold_tampering.setattr(lp06._LP06ResearchNoTradeOwnerV1, "_original_row_v1", substituted_root)
+            with pytest.raises(ComputationControlPlaneError, match="original owner signature rejected"):
+                reopened._require_current_lp08_kernel_v1(**kwargs)
+        original_authority._revoke_v1(risk_owner, owner_context=revocation_context)
+        with pytest.raises(ComputationControlPlaneError, match="revoked"):
+            cold.original_current_check()
+        with pytest.raises(ComputationControlPlaneError, match="revoked"):
+            reopened._require_current_lp08_kernel_v1(**kwargs)
+        del original_authority
+        with pytest.raises(ComputationControlPlaneError, match="original owner authority unavailable"):
+            cold.original_current_check()
+        observed.append(receipt)
+
+    with monkeypatch.context() as scratch:
+        scratch.setattr(tempfile, "tempdir", str(tmp_path))
+        _assert_lp02_kalshi_native_translation(research_case=check, fresh_matching=True)
+    assert len(observed) == 1
+
+
+
 def test_receipt_spine_and_svc_projection_are_one_way_no_effect_views(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch)
     _check_lp05_fixed_lifecycle_owner(tmp_path, monkeypatch)
     _check_lp06_original_portfolio_sources_and_no_trade(tmp_path, monkeypatch)
+    _check_lp08_original_no_trade_kernel(tmp_path, monkeypatch)
     inputs = _inputs()
     result = evaluate_mode_snapshot_candidate(inputs)
     receipts = materialize_mode_snapshot_control_receipts(

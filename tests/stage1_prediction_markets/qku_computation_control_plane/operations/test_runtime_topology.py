@@ -1,4 +1,5 @@
 import ast
+from copy import deepcopy
 from dataclasses import fields
 from pathlib import Path
 
@@ -14,8 +15,11 @@ from tools.independent_validate_qku_computation_control_plane_operations import 
     main,
     validate_runtime_topology_source,
 )
-from tools.independent_validate_qku_computation_control_plane_execution import _lp07_offline_sqlite_failures_v1
-from tools.validate_no_runtime_artifacts import _scan_python_content
+from tools.independent_validate_qku_computation_control_plane_execution import (
+    _f14_receipt_spine_failures_v1, _lp03_sqlite_topology_nodes_v1, _lp07_offline_sqlite_failures_v1,
+    _reference_sqlite_topology_v1,
+)
+from tools.validate_no_runtime_artifacts import _scan_python_content, source_use_native_contract_v1
 
 
 def test_no_runtime_topology_is_implemented() -> None:
@@ -181,8 +185,159 @@ sqlite3.connect(':memory:')
     assert any("LP07 SQLite owner bypass" in failure for failure in _scan_python_content(
         Path("src/qtt/neighboring_store.py"), neighboring_bypass, [],
     ))
+    _assert_lp08_native_sqlite_topology(package, relative_package, adapter_source)
+    _assert_f14_exact_receipt_spine_layouts(package, adapter_source)
     assert main() == 0
     _assert_lp04_resident_lock_topology()
+
+
+def _assert_lp08_native_sqlite_topology(package, relative_package, adapter_source):
+    adapter_path = (relative_package / "sqlite_reference.py").as_posix()
+    candidate = ast.parse(adapter_source)
+    imports, calls = _lp03_sqlite_topology_nodes_v1("sqlite_reference.py", candidate)
+    assert len(imports) == len(calls) == 1
+    assert _reference_sqlite_topology_v1(candidate) is not None
+    mutations = (
+        ("foreign_owner", "type(owner) is LP08ResearchStoreV1", "isinstance(owner, LP08ResearchStoreV1)"),
+        ("widened_reader", '"?mode=ro" if research_read_only else "?mode=rw"',
+         '"?mode=rw" if research_read_only else "?mode=rw"'),
+        ("widened_writer", '"?mode=ro" if research_read_only else "?mode=rw"',
+         '"?mode=ro" if research_read_only else "?mode=rwc"'),
+        ("sqlite_query_only_mutation", 'connection.execute("PRAGMA query_only=ON")',
+         'connection.execute("PRAGMA query_only=OFF")'),
+        ("legacy_profile_alias", "retained is None and offline is None and type(research_read_only) is bool",
+         "retained is None and type(research_read_only) is bool"),
+        ("sqlite_config_companion_missing", "def _configure_lp08_store_v1(", "def _unreviewed_config_v1("),
+        ("sqlite_lease_companion_missing", "def _lp08_store_v1(", "def _unreviewed_lease_v1("),
+        ("partial_init_with_no_close_boundary", "                cls.__init__(adapter, database, busy_timeout_ms=0, max_transaction_attempts=1)",
+         "                return cls.__init__(adapter, database, busy_timeout_ms=0, max_transaction_attempts=1)"),
+        ("second_native_open_inside_lease", "                cls.__init__(adapter, database, busy_timeout_ms=0, max_transaction_attempts=1)",
+         "                sqlite3.connect(':memory:')\n                cls.__init__(adapter, database, busy_timeout_ms=0, max_transaction_attempts=1)"),
+    )
+    for label, original, changed in mutations:
+        assert original in adapter_source, label
+        mutated = adapter_source.replace(original, changed)
+        tree = ast.parse(mutated)
+        assert _lp03_sqlite_topology_nodes_v1("sqlite_reference.py", tree) == (set(), set()), label
+        assert _lp07_offline_sqlite_failures_v1(adapter_path, tree), label
+        assert validate_runtime_topology_source(file_name="sqlite_reference.py", source=mutated), label
+    extra_open = adapter_source + "\nsqlite3.connect(':memory:')\n"
+    assert validate_runtime_topology_source(file_name="sqlite_reference.py", source=extra_open)
+
+    persistence_path = (relative_package / "persistence.py").as_posix()
+    owner_source = (package / "persistence.py").read_text(encoding="utf-8")
+    assert not source_use_native_contract_v1(persistence_path, ast.parse(owner_source))
+    changes = (
+        ("def _pin_database_v1(", "def _unreviewed_pin_v1("),
+        ("native.kernel.GetDriveTypeW(self._root.anchor) == 3", "native.kernel.GetDriveTypeW(self._root.anchor) in (2, 3)"),
+        ("for handle, _, _ in reversed(handles):", "for handle, _, _ in handles[:1]:"),
+        ("native = _EvidenceBoundStoreV1._storage_pinning_api_v1()",
+         "native = _ForeignSQLitePinOwner._storage_pinning_api_v1()"),
+    )
+    for original, changed in changes:
+        assert original in owner_source
+        mutation = ast.parse(owner_source.replace(original, changed))
+        assert "SQLITE_NATIVE_PIN_OWNER:LP08ResearchStoreV1._pin_database_v1" in source_use_native_contract_v1(
+            persistence_path, mutation,
+        )
+    for primitive in ("_storage_pinning_api_v1", "_open_original_storage_object_v1"):
+        call = f"_EvidenceBoundStoreV1.{primitive}()"
+        foreign_caller = f"\ndef unapproved_pin_reader():\n    {call}\n"
+        expected = "SQLITE_NATIVE_PIN_CALLER:" + primitive
+        assert expected in source_use_native_contract_v1(persistence_path, ast.parse(owner_source + foreign_caller))
+        assert expected in source_use_native_contract_v1("src/qtt/foreign_pin_owner.py", ast.parse(foreign_caller))
+
+
+def _assert_f14_exact_receipt_spine_layouts(package, sqlite_source):
+    receipt_source = (package / "receipts.py").read_text(encoding="utf-8")
+    memory_source = (package / "persistence.py").read_text(encoding="utf-8")
+    current_receipts, current_sqlite, current_memory = map(ast.parse, (receipt_source, sqlite_source, memory_source))
+    assert not _f14_receipt_spine_failures_v1(current_receipts, current_sqlite, current_memory)
+
+    def find_class(tree, name):
+        return next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)
+
+    def payload_table(tree):
+        return next(node.value.args[0] for node in tree.body if isinstance(node, ast.AnnAssign)
+                    and isinstance(node.target, ast.Name) and node.target.id == "ECONOMIC_RECORD_PAYLOAD_CLASS")
+
+    predecessor_receipts = deepcopy(current_receipts)
+    enum_name = "EconomicRecordTypeV1"
+    extra_kind = "LP08_RESEARCH_CONTROL_V1"
+    enum = find_class(predecessor_receipts, enum_name)
+    last = enum.body.pop()
+    assert ast.unparse(last) == f"{extra_kind} = '{extra_kind}'"
+    payload = payload_table(predecessor_receipts)
+    index, = (i for i, key in enumerate(payload.keys) if ast.unparse(key) == enum_name + "." + extra_kind)
+    del payload.keys[index]
+    del payload.values[index]
+    predecessor_receipts.body.remove(find_class(predecessor_receipts, "LP08ResearchControlReceiptRecordV1"))
+
+    # Undo the reviewed LP08 constructor's precise additions. The validator
+    # checks this reconstruction against the protected-main AST digest.
+    constructor_owner = deepcopy(find_class(current_sqlite, "SQLiteReferenceAdapterV1"))
+    constructor, = (node for node in constructor_owner.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    constructor_owner.body = [constructor]
+    constructor.body = [node for node in constructor.body if ast.unparse(node) != "research_read_only = None"]
+    body = next(node for node in constructor.body if isinstance(node, ast.Try))
+    body.body = [
+        node for node in body.body if not (
+            isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "research_read_only"
+        ) and not (
+            isinstance(node, ast.If) and ast.unparse(node.test) == "research_read_only is not None" and not node.orelse
+        )
+    ]
+    for i, node in enumerate(body.body):
+        if not isinstance(node, ast.If):
+            continue
+        if ast.unparse(node.test) == "retained is not None or offline is not None or research_read_only is not None":
+            node.test.values.pop()
+        elif ast.unparse(node.test) == "research_read_only is not None":
+            body.body[i] = node.orelse[0]
+    for handler in body.handlers:
+        conditional = handler.body[0]
+        assert ast.unparse(conditional.test) == "research_read_only is None and hasattr(self, '_connection')"
+        conditional.test = conditional.test.values[1]
+    predecessor_sqlite = ast.Module(body=[constructor_owner], type_ignores=[])
+    predecessor_memory = ast.Module(body=[find_class(current_memory, "PersistenceAdapterV1")], type_ignores=[])
+    assert not _f14_receipt_spine_failures_v1(predecessor_receipts, predecessor_sqlite, predecessor_memory)
+    assert _f14_receipt_spine_failures_v1(current_receipts, predecessor_sqlite, predecessor_memory)
+    assert _f14_receipt_spine_failures_v1(predecessor_receipts, current_sqlite, current_memory)
+    unreviewed = deepcopy(predecessor_sqlite)
+    find_class(unreviewed, "SQLiteReferenceAdapterV1").body[0].body.insert(0, ast.Pass())
+    assert _f14_receipt_spine_failures_v1(predecessor_receipts, unreviewed, predecessor_memory)
+
+    for after in (
+        f'{extra_kind} = "UNAPPROVED"',
+        f'{extra_kind} = "{extra_kind}"\n    ALIAS = "{extra_kind}"',
+        f'{extra_kind} = "{extra_kind}"\n    OTHER_KIND = "OTHER_KIND"',
+        "pass",
+    ):
+        mutated = ast.parse(receipt_source.replace(f'{extra_kind} = "{extra_kind}"', after, 1))
+        assert "exact attributed-action/source-use discriminator roster changed" in _f14_receipt_spine_failures_v1(
+            mutated, current_sqlite, current_memory,
+        )
+    reordered = deepcopy(current_receipts)
+    rows = find_class(reordered, enum_name).body
+    rows[0], rows[1] = rows[1], rows[0]
+    assert _f14_receipt_spine_failures_v1(reordered, current_sqlite, current_memory)
+    for key in ("DurableComputationExecutionReceiptRecordV1", "LP08ResearchControlReceiptRecordV1"):
+        invalid = ast.parse(receipt_source.replace(f'("receipts", "{key}")', '("receipts", "WrongType")', 1))
+        assert "F14 exact typed receipt payload roster changed" in _f14_receipt_spine_failures_v1(
+            invalid, current_sqlite, current_memory,
+        )
+    duplicate_payload = deepcopy(current_receipts)
+    table = payload_table(duplicate_payload)
+    table.keys.append(table.keys[index])
+    table.values.append(table.values[index])
+    assert _f14_receipt_spine_failures_v1(duplicate_payload, current_sqlite, current_memory)
+    for check in ('_native_require(type(owner) is LP08ResearchStoreV1, "LP08_RESEARCH_RECEIPT_PRIVATE_STORE")',
+                  'if record_ref.startswith("LP08_RESEARCH::"):'):
+        assert check in sqlite_source
+        invalid = ast.parse(sqlite_source.replace(check, "pass" if check.startswith("_native_require") else "if False:", 1))
+        assert _f14_receipt_spine_failures_v1(current_receipts, invalid, current_memory)
+    changed_memory = ast.parse(memory_source.replace("if _lp08_record_reserved_v1(rows[record_ref]):", "if False:", 1))
+    assert _f14_receipt_spine_failures_v1(current_receipts, current_sqlite, changed_memory)
 
 
 def _assert_lp04_resident_lock_topology() -> None:

@@ -2578,6 +2578,22 @@ def test_s1_launch_graph_scope_is_exactly_owned_and_fail_closed() -> None:
     for branch in (lp05, lp06.upper(), lp06 + "-copy"):
         assert not registry.is_pr_scoped_changed_path_allowed(branch, portfolio)
     lp07 = "s1-lp07-grounded-llm"
+    lp08 = "s1-lp08-bounded-research-scouting"
+    for guard_path in (
+        "tools/independent_validate_qku_computation_control_plane_execution.py",
+        "tools/validate_no_runtime_artifacts.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/input_resolver.py",
+        portfolio,
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_replay_paper_evidence_matrix.py",
+    ):
+        assert registry.explain_pr_scope_decision(lp08, guard_path)["matched_rule"] == "exact:" + guard_path
+    for path in registry.S1_LP08_BOUNDED_RESEARCH_ALLOWED_EXACT_PATHS:
+        assert registry.is_pr_scoped_changed_path_allowed(lp08, path)
+        assert not registry.is_pr_scoped_changed_path_allowed(lp08, path + ".copy")
+    for path in (".github/workflows/qtt_validation.yml", "tools/run_validation_gates.py", lp05_kernel):
+        assert not registry.is_pr_scoped_changed_path_allowed(lp08, path)
+    for other_branch in (lp07, lp08.upper(), lp08 + "-copy"):
+        assert not registry.is_pr_scoped_changed_path_allowed(other_branch, registry.S1_LP08_MARKET_ALPHA_PATH)
     for path in registry.S1_LP07_GROUNDED_LLM_ALLOWED_EXACT_PATHS:
         decision = registry.explain_pr_scope_decision("refs/heads/" + lp07, path)
         assert decision["allowed"] and decision["matched_rule"] == "exact:" + path

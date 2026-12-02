@@ -57,6 +57,7 @@ EXPECTED_PRODUCTION_FILES = {
     "llm_gateway.py",
     "llm_model_intelligence.py",
     "llm_artifact_manager.py",
+    "market_alpha_intelligence.py",
     "existing_owner_projection.py",
     "stage1_launch_graph.py",
 }

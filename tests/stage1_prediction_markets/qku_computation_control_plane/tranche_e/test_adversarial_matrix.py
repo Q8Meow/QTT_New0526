@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
+
+from src.qtt.stage1_prediction_markets.qku_computation_control_plane import agent_policy as ap2
 
 from src.qtt.stage1_prediction_markets.qku_computation_control_plane.agent_policy import (
     QUANTUM_FORMULATION_FIELDS,
@@ -472,6 +475,95 @@ def test_independent_peer_challenge_uses_existing_identity_and_receipt() -> None
     assert decision.eligible
     assert peer_receipt_ref in decision.evidence_refs
     assert decision.peer_sod_disposition == "PEER_CHALLENGE_AND_SOD_ENFORCED"
+
+
+    moment = datetime(2026, 12, 2, 19, tzinfo=timezone.utc)
+    expires = moment + timedelta(seconds=5)
+    resolver = make_resolver()
+    original = resolve_decision(resolver)
+    original_bundle_id, = resolver._bundles
+    recheck = resolver._require_current_launch_agent_invocation_v1
+    locators = dict(capability_bundle_id=original_bundle_id, principal_id=original.principal_id,
+                    operation_id="resolve_identity", context_ref="CTX::ST12E::TEST", observed_at_utc=moment)
+    original_lease = recheck(**locators)
+    assert original_lease == datetime(2099, 1, 1, tzinfo=timezone.utc)
+    assert resolver.last_decision is original
+    for mutation in (
+        {"capability_bundle_id": original_bundle_id.lower()}, {"context_ref": "CTX::ST12E::test"},
+        {"operation_id": "resolve_applicable_stack"}, {"observed_at_utc": original_lease},
+    ):
+        with pytest.raises(AuthorityDeniedError):
+            recheck(**(locators | mutation))
+    assert resolver.last_decision is original
+
+    ctx = ap2.AgentPolicyContextV2(
+        "CTX::ST12E::TEST", "LOCK::Case",
+        ("GEMINI_TITAN_DIRECT", "POLYMARKET_US_RETAIL_DIRECT", "KALSHI_US_DCM_DIRECT"),
+        "prediction_market", "KALSHI_US_DCM_DIRECT", "CANDIDATE::case", "ABSENT_NOT_AUTHORIZED",
+        "AP2-OPPROFILE-01", ap2.POLICY_VERSION, "REGISTRY::1", ("MATH-04::1.1R1",),
+        ("SOURCE-EPOCH::1",), ("PIT::1",), "PROFILE::test", moment, expires, 4, ap2.NO_EFFECT_PROFILE_REF,
+    )
+    witness = ap2.AgentPolicyPeerEvidenceV2(
+        "NUMERICAL_RECONSTRUCTION", ctx.input_lock_id, "Producer", "RANKER", "RUN-A", "MATH-04",
+        "ORIGINAL::same", "Reviewer", "CRITIC", "RUN-B", "REFERENCE-DECIMAL", "ORIGINAL::same",
+        "COMMITTED::review", moment, expires,
+    )
+    select = ap2._select_launch_agent_principal_v1
+    assert select((witness,), ctx, moment) is witness
+    for mutation in (
+        {"input_lock_id": "LOCK::case"}, {"reviewer_principal_id": witness.producer_principal_id},
+        {"reviewer_duty_ref": witness.producer_duty_ref}, {"reviewer_run_ref": witness.producer_run_ref},
+        {"reviewer_method_ref": witness.producer_method_ref}, {"available_at_utc": expires},
+        {"review_purpose": "SOURCE_CORROBORATION"},
+    ):
+        assert select((replace(witness, **mutation),), ctx, moment) is None
+    assert select((replace(witness, review_purpose="SOURCE_CORROBORATION",
+                           reviewer_origin_ref="ORIGINAL::independent"),), ctx, moment) is not None
+
+    binding = ap2.AgentPredecessorEvidenceBindingV1(
+        "AP2-PRED-006", "SelectedVenueRealityBindingV1", "SOURCE::owner", "BUNDLE::venue", "ROOT::venue",
+        "RECEIPT::venue", "venue-semantics-v1", ctx.context_id, ctx.input_lock_id, ctx.selected_profile_ids,
+        ctx.source_epoch_refs, ctx.snapshot_version_refs, ctx.parameter_policy_ref, moment, expires, 4,
+        "VALIDATED_NO_EFFECT", ("VALIDATOR::venue",),
+    )
+    validator = ap2.AgentPolicyPredecessorValidationV2(
+        "VALIDATOR::venue", "V::owner", "METHOD::typed", moment, expires, True, replace(binding),
+    )
+    pin = ap2.AgentPolicyPredecessorPinV2(
+        binding.binding_id, binding.producer_owner_ref, binding.producer_semantic_version, "DOMAIN-PIN::venue", 4, expires,
+    )
+    joined = ap2.AgentPolicyPredecessorViewsV2(binding, replace(binding), replace(binding), (validator,), pin)
+    bind = ap2._bind_agent_predecessor_evidence_v2
+    assert bind((joined,), ctx, moment) == (binding,)
+    for mutation in (
+        replace(joined, root=binding),
+        replace(joined, pin=replace(pin, producer_semantic_version="foreign")),
+        replace(joined, pin=None),
+        replace(joined, root=replace(binding, policy_revocation_epoch=True)),
+        replace(joined, receipt=replace(binding, producer_semantic_version="foreign")),
+        replace(joined, validations=(replace(validator, available_at_utc=moment-timedelta(microseconds=1)),)),
+        replace(joined, validations=(replace(validator, available_at_utc=moment+timedelta(microseconds=1)),)),
+    ):
+        actual, = bind((mutation,), ctx, moment)
+        assert actual.evidence_state == "UNAVAILABLE"
+        assert actual.validation_receipt_refs == ()
+
+    projection = ap2._compose_agent_policy_evaluation_v1(
+        decision, context=ctx, evidence=ap2.AgentPolicyEvidenceViewV2(
+            gate_evidence=(ap2.AgentPolicyGateOwnerEvidenceV2(
+                "AP2-G03", ap2.AP2_GATE_OWNERS_V2["AP2-G03"], ctx.context_id, ctx.input_lock_id,
+                moment, moment, expires, 4, ("CONTROL::quarantine",), False,
+            ),),
+            predecessors=(object(),),  # The preflight denial must precede any material predecessor read.
+        ), current_owner_state=lambda: (moment, 4),
+    )
+    assert len(projection.root_refs) == 5 and projection.predecessor_evidence_bindings == ()
+    assert projection.capability_receipt.authority_disposition == "QUARANTINED"
+    assert projection.capability_receipt.owner_view_disposition == "UNAVAILABLE"
+    blocked = {task.task_id: task for task in projection.task_instances if task.state == "BLOCKED_BY_PREDECESSOR"}
+    assert set(blocked) == {"AP2-T03", "AP2-T09"}
+    for item in blocked.values():
+        assert item.resolved_principal_id is item.invocation_binding_ref is item.started_duration_ns is item.completed_duration_ns is None
 
 
 def test_optional_task_scope_requires_an_explicit_absence_token() -> None:

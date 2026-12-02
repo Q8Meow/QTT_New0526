@@ -156,7 +156,21 @@ def test_pr169_svc1_surface_chat_mobile_expansion_contracts():
     _assert_false(surface + mobile + expansion + ladder, "service_worker_runtime_created", "push_notification_runtime_created", "native_mobile_runtime_created", "connector_read_created", "order_execution_created")
 
 
-def test_pr169_svc1_resolver_contracts():
+def test_pr169_svc1_resolver_contracts(tmp_path, monkeypatch):
+    import os
+    import pytest
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ContractValidationError, ReasonCode
+
+    unbound = resolvers.DashboardReadModelService()
+    with pytest.raises(ContractValidationError) as missing_receiver:
+        unbound.receive_research_proposal_v1("SYN::LP08::DELIVERY", receiver_context=object())
+    assert missing_receiver.value.reason_code is ReasonCode.INPUT_OWNER_MISSING
+    with pytest.raises(ContractValidationError) as missing_reader:
+        unbound.read_research_proposal_v1("SYN::LP08::ITEM", reader_context=object())
+    assert missing_reader.value.reason_code is ReasonCode.INPUT_OWNER_MISSING
+    with pytest.raises(TypeError, match="original enrolled store"):
+        resolvers.DashboardReadModelService(lp08_research_store=object(), lp08_research_context=object())
     api = resolvers.OwnerDashboardAPI(ARTIFACT_DIR)
     manifest = api.load_service_manifest()
     snapshots = api.list_read_model_snapshots()
@@ -178,3 +192,168 @@ def test_pr169_svc1_resolver_contracts():
     parsed = api.parse_owner_plain_english_intent_preview("Why did no-trade win here?")
     assert parsed["intent_class"] == "NO_TRADE_EXPLANATION_REQUEST"
     assert parsed["parser_runtime"] == "DETERMINISTIC_ROUTE_PREVIEW_NO_LLM_CALL"
+    if os.name == "nt":
+        _assert_lp08_original_storage_cleanup(tmp_path, monkeypatch)
+
+
+def _assert_lp08_original_storage_cleanup(tmp_path, monkeypatch):
+    import sqlite3
+    import pytest
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import (
+        ContractValidationError, PersistenceContractError, ReasonCode,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import (
+        LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import (
+        LP08ResearchStoreV1, _EvidenceBoundStoreV1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import SQLiteReferenceAdapterV1
+
+    store, _ = LP08ResearchStoreV1.for_software_conformance_v1(
+        tmp_path, profile_ref=LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1,
+    )
+    sqlite_owner = SQLiteReferenceAdapterV1
+    configure = sqlite_owner._configure_lp08_store_v1
+    close = sqlite_owner.close
+    connections = []
+
+    def refuse_identity(adapter, original_path, read_only):
+        connections.append(adapter._connection)
+        configure(adapter, original_path.with_name("foreign.sqlite3"), read_only)
+
+    def report_failed_sqlite_close(adapter):
+        close(adapter)
+        raise RuntimeError("injected close report")
+
+    with monkeypatch.context() as mutation:
+        mutation.setattr(sqlite_owner, "_configure_lp08_store_v1", refuse_identity)
+        with pytest.raises(ContractValidationError, match="LP08_ORIGINAL_SQLITE_DATABASE") as original:
+            with store._database_v1(read_only=True):
+                pytest.fail("invalid database identity opened a usable lease")
+        assert original.value.reason_code is ReasonCode.INVALID_CONTRACT
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connections[-1].execute("SELECT 1")
+        mutation.setattr(sqlite_owner, "close", report_failed_sqlite_close)
+        with pytest.raises(ContractValidationError, match="LP08_ORIGINAL_SQLITE_DATABASE") as during_close:
+            with store._database_v1(read_only=True):
+                pytest.fail("invalid database identity opened a usable lease")
+        assert during_close.value.__notes__ == ["LP08_SQLITE_CLOSE_UNPROVEN: RuntimeError"]
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connections[-1].execute("SELECT 1")
+    assert len(connections) == 2
+    with store._database_v1(read_only=True) as reader:
+        store._require_enrollment_v1(reader)
+
+    native = _EvidenceBoundStoreV1._storage_pinning_api_v1()
+    native_open = _EvidenceBoundStoreV1._open_original_storage_object_v1
+    native_close = native.kernel.CloseHandle
+    acquired, attempted, deferred = [], [], []
+
+    def track_open(api, path, directory, *, lease_file):
+        handle = native_open(api, path, directory, lease_file=lease_file)
+        acquired.append(handle)
+        return handle
+
+    def close_with_middle_failure(handle):
+        attempted.append(handle)
+        if len(attempted) == 2:
+            # The fixture owns this deliberately deferred native close.
+            deferred.append(handle)
+            return 0
+        return native_close(handle)
+
+    def close_deferred_handle():
+        assert len(deferred) == 1 and native_close(deferred.pop())
+        assert len(acquired) >= 3 and attempted == list(reversed(acquired))
+        acquired.clear()
+        attempted.clear()
+
+    with monkeypatch.context() as mutation:
+        mutation.setattr(_EvidenceBoundStoreV1, "_storage_pinning_api_v1", staticmethod(lambda: native))
+        mutation.setattr(_EvidenceBoundStoreV1, "_open_original_storage_object_v1", staticmethod(track_open))
+        mutation.setattr(native.kernel, "CloseHandle", close_with_middle_failure)
+        try:
+            with pytest.raises(PersistenceContractError, match="LP08_STORAGE_HANDLE_CLOSE_UNPROVEN") as close_failure:
+                with store._pin_database_v1():
+                    pass
+            assert close_failure.value.reason_code is ReasonCode.PERSISTENCE_UNAVAILABLE
+        finally:
+            close_deferred_handle()
+        refusal = ContractValidationError(ReasonCode.INVALID_CONTRACT, "original operation refused")
+        try:
+            with pytest.raises(ContractValidationError, match="original operation refused") as refused:
+                with store._pin_database_v1():
+                    raise refusal
+            assert refused.value is refusal
+            assert refused.value.__notes__ == ["LP08_STORAGE_HANDLE_CLOSE_UNPROVEN: FALSE_RETURN"]
+        finally:
+            close_deferred_handle()
+    with store._database_v1(read_only=True) as reader:
+        store._require_enrollment_v1(reader)
+    _assert_lp08_generic_storage_refusals(store)
+
+
+def _assert_lp08_generic_storage_refusals(store):
+    from dataclasses import replace
+    import pytest
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import (
+        ContractValidationError, PersistenceContractError, ReasonCode,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import (
+        InMemoryPersistenceAdapterV1, _lp08_ref_v1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import SQLiteReferenceAdapterV1
+    from tests.stage1_prediction_markets.qku_computation_control_plane.accounting.test_contract_matrix import _atomic_records
+
+    ordinary, = _atomic_records(no_fill=True).receipt_records
+    reserved_ref = _lp08_ref_v1("ORIGIN_OBSERVED", "synthetic-memory-denial")
+    research = store._seal_v1("ORIGIN_OBSERVED", reserved_ref, ordinary.aggregate_id, {"fixture": "LP08"},
+                             store._now_v1(), store._expires)
+    addressed = replace(ordinary, record_id=reserved_ref)
+    memory = InMemoryPersistenceAdapterV1()
+    tx = memory.begin_transaction()
+    memory.insert_receipt_record(tx, ordinary)
+    tx.commit()
+    at = max(ordinary.effective_at, ordinary.recorded_at, research.effective_at, research.recorded_at)
+    cutoffs = dict(effective_cutoff=at, recorded_cutoff=at)
+    assert memory.get_record(ordinary.record_id) == ordinary
+    for scope in ((), (ordinary.aggregate_id,)):
+        assert memory.reconstruct_as_of(**cutoffs, aggregate_scope=scope) == (ordinary,)
+    with pytest.raises(PersistenceContractError, match="typed owner reader"):
+        memory.get_record(reserved_ref)
+    for denied in (research, addressed):
+        tx = memory.begin_transaction()
+        try:
+            with pytest.raises(PersistenceContractError, match="original signed store") as refusal:
+                memory.insert_receipt_record(tx, denied)
+            assert refusal.value.reason_code is ReasonCode.PERSISTENCE_UNAVAILABLE
+        finally:
+            tx.rollback()
+    table = memory._tables["receipt_records"]
+    for key, resident in (("fixture-misaddressed-research", research), (reserved_ref, ordinary)):
+        table[key] = resident
+        try:
+            with pytest.raises(PersistenceContractError, match="typed owner reader"):
+                memory.get_record(key)
+            for scope in ((), (ordinary.aggregate_id,)):
+                with pytest.raises(PersistenceContractError, match="typed owner reader"):
+                    memory.reconstruct_as_of(**cutoffs, aggregate_scope=scope)
+        finally:
+            del table[key]
+    assert memory.reconstruct_as_of(**cutoffs, aggregate_scope=()) == (ordinary,)
+    reference = SQLiteReferenceAdapterV1(":memory:", busy_timeout_ms=0, max_transaction_attempts=1)
+    try:
+        with pytest.raises(PersistenceContractError, match="typed owner reader"):
+            reference.get_record(reserved_ref)
+        tx = reference.begin_transaction()
+        try:
+            with pytest.raises((PersistenceContractError, ContractValidationError), match="LP08_RESEARCH_RECEIPT_PRIVATE_STORE"):
+                reference.insert_receipt_record(tx, research)
+        finally:
+            tx.rollback()
+        assert reference.reconstruct_as_of(**cutoffs, aggregate_scope=()) == ()
+    finally:
+        reference.close()

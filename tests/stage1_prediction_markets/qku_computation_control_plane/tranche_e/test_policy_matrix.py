@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 import re
 
 import pytest
+
+from src.qtt.stage1_prediction_markets.qku_computation_control_plane import agent_policy as ap2
 
 from src.qtt.stage1_prediction_markets.qku_computation_control_plane.agent_policy import (
     ACTIVATION_STATE,
@@ -45,7 +50,7 @@ from src.qtt.stage1_prediction_markets.qku_computation_control_plane.validation 
     ST12E_SEMANTIC_TEST_ROWS,
 )
 
-from . import policy_store, repo_root
+from . import make_resolver, policy_store, repo_root, resolve_decision
 
 
 ARTIFACT_DIR = (
@@ -127,6 +132,173 @@ def test_manifest_owns_exact_semantic_and_identity_denominators() -> None:
     assert tuple(manifest["no_trade_reoptimization_variable_ids"]) == (
         NO_TRADE_REOPTIMIZATION_VARIABLE_IDS
     )
+
+
+    # Use the incumbent admission owner, and reconstruct the conformance vector
+    # from the fixed input values here instead of reading the agent's outputs.
+    base = resolve_decision(make_resolver(operation_id="submit_candidate_proposal"), operation_id="submit_candidate_proposal")
+    assert base.eligible
+    evaluated_at = datetime(2026, 12, 2, 19, tzinfo=timezone.utc)
+    expires = evaluated_at + timedelta(seconds=10)
+    ctx = ap2.AgentPolicyContextV2(
+        "CTX::ST12E::TEST", "AP2::LOCK::CaseSensitive",
+        ("GEMINI_TITAN_DIRECT", "POLYMARKET_US_RETAIL_DIRECT", "KALSHI_US_DCM_DIRECT"),
+        "prediction_market", "KALSHI_US_DCM_DIRECT", "CANDIDATE::test", "ABSENT_NOT_AUTHORIZED",
+        "AP2-OPPROFILE-11", ap2.POLICY_VERSION, "AP2::REGISTRY", ("MATH-04::1.1R1",),
+        ("SOURCE-EPOCH::1",), ("PIT::1",), "LP08::SOFTWARE_CONFORMANCE::STAGE1_OWNER_THESIS::1",
+        evaluated_at, expires, 7, ap2.NO_EFFECT_PROFILE_REF,
+    )
+    budget = ap2.build_lp08_agent_budget_consumption_v1(
+        context=ctx, receipt_ref="BUDGET::settled", reserved_units=0, consumed_units=2,
+        duration_consumed_ns=1, remaining_ns=999_999_999, observed_at_utc=evaluated_at,
+    )
+    peer = ap2.AgentPolicyPeerEvidenceV2(
+        "NUMERICAL_RECONSTRUCTION", ctx.input_lock_id, base.principal_id, "SOURCE-DUTY",
+        "PRODUCER-RUN", "MATH-VERSION", "PUBLICATION::same", "IndependentAgent",
+        "REVIEW-DUTY", "REVIEWER-RUN", "ORDINAL-ORACLE", "PUBLICATION::same", "SIGNED::review",
+        evaluated_at, expires,
+    )
+    view = ap2.AgentPolicyEvidenceViewV2(
+        independent_peer=peer, require_independent_review=True,
+        budget=budget, quantum_requested=True, owner_view_available=False,
+        record_integrity_ref="SIGNED::review", accepted_owner_receipt_refs=("SIGNED::review",),
+    )
+    compose = ap2._compose_agent_policy_evaluation_v1
+    outcome = compose(base, context=ctx, evidence=view, current_owner_state=lambda: (evaluated_at, 7))
+    assert outcome.record_eligible
+    roots = (outcome.task_dag, outcome.fusion, outcome.disagreements, outcome.budgets, outcome.capability_receipt)
+    assert tuple(type(root).__name__ for root in roots) == (
+        "LaunchAgentTaskDAGV1", "DecisionFusionPolicyBindingV1", "TypedDisagreementRegistryV1",
+        "AgentBudgetAndTerminationPolicyV1", "AgentCapabilityReceiptV1",
+    ) == outcome.public_root_names
+    assert len(set(outcome.root_refs)) == 5
+    assert all(root.context is ctx and root.policy_revocation_epoch == 7 for root in roots)
+    assert all(root.runtime_effect_authorized is False for root in roots)
+    assert outcome.capability_receipt.base_decision is base
+    assert outcome.task_dag.topological_order == tuple(f"AP2-T{index:02}" for index in range(1, 12))
+    assert len(outcome.task_dag.edges) == 21
+    assert len(outcome.fusion.gate_results) == 12
+    assert outcome.fusion.optional_lane_disposition == "CLASSICAL_ONLY"
+    assert outcome.capability_receipt.owner_view_disposition == "UNAVAILABLE"
+    assert outcome.fusion.economic_decision_receipt_ref_or_explicit_absence == "ABSENT_NOT_AUTHORIZED"
+    assert set(outcome.fusion.required_restrictive_controls) == {
+        "KEEP_RESERVATIONS", "KEEP_OBLIGATIONS", "NO_NEW_EXPOSURE", "SUBMIT_DISABLED",
+    }
+    assert dict(outcome.capability_receipt.budget_receipt.consumed_units)["local_compute_units"] == 2
+    with pytest.raises(FrozenInstanceError):
+        outcome.task_dag.dag_id = "mutable"
+    bad_edges = (*outcome.task_dag.edges, ap2.LaunchAgentTaskEdgeV2(
+        "AP2-E99", "AP2-T11", "AP2-T01", ap2.AgentPolicyEdgeKindV2.REQUIRED_PASS_BARRIER, "TEST::cycle",
+    ))
+    with pytest.raises(AuthorityDeniedError) as cycle:
+        ap2._compile_launch_agent_task_dag_v1(ctx, outcome.task_dag.diagnostics, edges=bad_edges)
+    assert cycle.value.reason_code is ReasonCode.DEPENDENCY_CLOSURE_FAILED
+
+    scenarios = ((Decimal(".5"), (Decimal(2), Decimal(0))), (Decimal(".5"), (Decimal(-2), Decimal(0))))
+    input_evi = ap2.AgentResearchEVIInputV2(
+        ("act", "wait"), (Decimal(0), Decimal(0)), scenarios,
+        (("data", Decimal(".25")), ("compute", Decimal(0)), ("model", Decimal(0)), ("qpu", Decimal(0)),
+         ("delay", Decimal(0)), ("owner_attention", Decimal(0))),
+        Decimal(".125"), Decimal(0), 200, "SYNTHETIC::EVI::TEST",
+    )
+    assert ap2._evaluate_launch_agent_evi_v2(input_evi) == Decimal(".625")
+    assert ap2._evaluate_launch_agent_evi_v2(replace(input_evi, uncertainty_reserve=Decimal(".75"))) == 0
+    assert ap2._evaluate_launch_agent_evi_v2(replace(input_evi, current_action_values=(Decimal(".125"), Decimal(0)))) is None
+    epoch = iter(((evaluated_at, 7), (evaluated_at, 8)))
+    with pytest.raises(AuthorityDeniedError) as revoked:
+        compose(base, context=ctx, evidence=view, current_owner_state=lambda: next(epoch))
+    assert revoked.value.reason_code is ReasonCode.TASK_ENVELOPE_STALE
+    with pytest.raises(AuthorityDeniedError) as expired:
+        compose(base, context=ctx, evidence=view, current_owner_state=lambda: (expires, 7))
+    assert expired.value.reason_code is ReasonCode.TASK_ENVELOPE_STALE
+
+    from src.qtt.memory.pr168_mem1.query_api import ResearchConditionVersionV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import market_alpha_intelligence as scout
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import MarketAlphaStageProfileV1
+
+    request = scout.ResearchScanRequestV1(
+        scout.ResearchScanRouteV1.OFFICIAL_EVENT,
+        scout.ResearchCandidateKeyV1("STAGE_1_PREDICTION_MARKETS", None, "EVENT", None, "ESTIMAND", "HYPOTHESIS", "V1"),
+        ("ORIGINAL::event",), evaluated_at, expires,
+        ResearchConditionVersionV1("CONDITION", "SOURCE", "REGIME", "COST", "MODEL"),
+    )
+    attention = scout.ResearchOwnerAttentionStateV1(
+        "OWNER::schedule", base.decision_id, expires, quiet_until=evaluated_at+timedelta(seconds=2),
+        next_digest_at=evaluated_at+timedelta(seconds=4), primary_channel="PRIMARY", fallback_channel="FALLBACK",
+        fallback_available=True,
+    )
+    state = scout.ResearchLifecycleOwnerStateV1(
+        ctx.parameter_policy_ref, 7, request.candidate.candidate_ref, (base.decision_id, peer.receipt_ref),
+        scout.ResearchDepthV1.FAST_SCREEN, evaluated_at, expires, attention=attention,
+    )
+    assert scout.ResearchLifecycleOwnerStateV1.from_portable_v1(state.to_portable_v1()) == state
+    stage = MarketAlphaStageProfileV1(
+        ctx.parameter_policy_ref, 7, request.candidate.stage_id, ("KALSHI_US_DCM_DIRECT",),
+        ("official_event",), 1, 2, evaluated_at, expires, 1_000_000_000, ctx.market_scope_ref,
+        owner_attention_policy_ref=attention.policy_ref,
+    )
+    partially_used = ap2.build_lp08_agent_budget_consumption_v1(
+        context=ctx, receipt_ref="BUDGET::pending", reserved_units=0, consumed_units=1,
+        duration_consumed_ns=1, remaining_ns=999_999_999, observed_at_utc=evaluated_at,
+    )
+    ready = replace(view, evi_input=input_evi, budget=partially_used)
+    continuing, _ = ap2._evaluate_launch_agent_budget_v1(ctx, ready, evaluated_at)
+    assert continuing.research_disposition is ap2.AgentPolicyResearchDispositionV2.CONTINUE_OWNER_RESEARCH_REQUEST
+    for unavailable_budget in (budget, ap2.build_lp08_agent_budget_consumption_v1(
+        context=ctx, receipt_ref="BUDGET::held", reserved_units=2, consumed_units=0,
+        duration_consumed_ns=1, remaining_ns=999_999_999, observed_at_utc=evaluated_at,
+    )):
+        stopped, _ = ap2._evaluate_launch_agent_budget_v1(ctx, replace(ready, budget=unavailable_budget), evaluated_at)
+        assert stopped.research_disposition is ap2.AgentPolicyResearchDispositionV2.STOP_RESEARCH
+        assert ReasonCode.BUDGET_EXCEEDED.value in stopped.diagnostics.ordered_reason_codes
+    check = scout._precheck_scan_depth_v1
+    assert check(request, now=evaluated_at, profile=stage, evidence=ready, owner_state=state) == (
+        scout.ResearchDepthV1.STANDARD_RESEARCH, (),
+    )
+    threshold = replace(ready, evi_input=replace(input_evi, uncertainty_reserve=Decimal(".75")))
+    assert check(request, now=evaluated_at, profile=stage, evidence=threshold, owner_state=state) == (
+        scout.ResearchDepthV1.FAST_SCREEN, ("RESEARCH_NONPOSITIVE_EVI",),
+    )
+    assert check(request, now=evaluated_at, profile=stage, evidence=replace(ready, budget=budget), owner_state=state)[0] is (
+        scout.ResearchDepthV1.FAST_SCREEN
+    )
+    assert check(request, now=expires, profile=stage, evidence=ready, owner_state=state)[1] == (
+        ReasonCode.DEADLINE_EXCEEDED.value,
+    )
+    challenged = replace(state, depth=scout.ResearchDepthV1.STANDARD_RESEARCH, independent_challenge_ref=peer.receipt_ref)
+    assert check(request, now=evaluated_at, profile=stage, evidence=ready, owner_state=challenged)[0] is (
+        scout.ResearchDepthV1.DEEP_CHALLENGE
+    )
+    proposed = replace(challenged, depth=scout.ResearchDepthV1.DEEP_CHALLENGE, owner_review_ref=peer.receipt_ref)
+    assert check(request, now=evaluated_at, profile=stage, evidence=ready, owner_state=proposed)[0] is (
+        scout.ResearchDepthV1.OWNER_PROPOSAL
+    )
+
+    attention_route = scout._project_owner_research_attention_v1
+    assert attention_route(evaluated_at, expires, stage, proposed, outcome, review_eligible=True)[:2] == (
+        scout.ResearchAttentionDispositionV1.QUIET_DEFERRED, "FALLBACK",
+    )
+    after_quiet = evaluated_at + timedelta(seconds=2)
+    assert attention_route(after_quiet, expires, stage, proposed, outcome, review_eligible=True)[:2] == (
+        scout.ResearchAttentionDispositionV1.QUEUED_DIGEST, "FALLBACK",
+    )
+    critical = replace(proposed, attention=replace(attention, critical_control_ref=base.decision_id))
+    assert attention_route(evaluated_at, expires, stage, critical, outcome, review_eligible=False)[:2] == (
+        scout.ResearchAttentionDispositionV1.CRITICAL_BYPASS, "FALLBACK",
+    )
+    ack = replace(proposed, attention=replace(attention, acknowledgement_ref=base.decision_id))
+    assert attention_route(evaluated_at, expires, stage, ack, outcome, review_eligible=True)[0] is (
+        scout.ResearchAttentionDispositionV1.ACKNOWLEDGED
+    )
+    assert attention_route(expires, expires, stage, proposed, outcome, review_eligible=True)[0] is (
+        scout.ResearchAttentionDispositionV1.EXPIRED
+    )
+    empty = scout._project_scan_lifecycle_v1(
+        None, now=evaluated_at, profile=stage, policy=None, reason_codes=(), origins=(), recipe=None,
+        prior_disposition=None, previous_memory=None,
+    )
+    assert empty.state == "NO_OPPORTUNITY" and empty.retention == "CURRENT_CYCLE_ONLY"
+    assert scout.ResearchLifecycleProjectionV1.from_portable_v1(empty.to_portable_v1()) == empty
 
 
 def test_compact_semantic_registry_preserves_23_closures_and_26_cases() -> None:
