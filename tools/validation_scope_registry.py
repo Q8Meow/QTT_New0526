@@ -44,6 +44,7 @@ S1_LP07_GROUNDED_LLM_ALLOWED_EXACT_PATHS = frozenset(
         "src/qtt/stage1_prediction_markets/qku_computation_control_plane/sqlite_reference.py",
         "src/qtt/service/pr169_svc1_resolvers.py",
         "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_model_risk_llm_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_replay_paper_evidence_matrix.py",
         "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_b/test_service_operations.py",
         "tests/stage1_prediction_markets/qku_computation_control_plane/security/test_threat_model_completeness.py",
         "tests/stage1_prediction_markets/qku_computation_control_plane/architecture/test_repository_file_closure.py",

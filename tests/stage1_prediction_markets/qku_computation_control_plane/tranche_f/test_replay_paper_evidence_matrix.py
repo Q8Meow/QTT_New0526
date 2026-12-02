@@ -960,7 +960,7 @@ def _lp03_preparation_phase(operation, phase, selectors):
                 return
             values = tuple(operation.consumed.items())
             decision = None
-            if selectors["selected_math"] == "MATH-18":
+            if selectors["selected_math"] in ("MATH-16", "MATH-18"):
                 local = frame.f_locals
                 name = local["name"]
                 room = frame.f_code is guards[1]
@@ -4970,6 +4970,14 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     original_positive = (register and not cpu_boundary_witness and review_cut is None
         and requested_case == (selected_math, None, False, cold_native_writer)
         and all(cut is None for cut in (expect_rejection, seal_cut, registration_cut, compilation_cut, attempt_cut, private26_cut)))
+    calibration_completion = (
+        original_positive and requested_case == ("MATH-10", None, False, False)
+        and selected_math == "MATH-10" and cold_native_writer is False and register is True
+        and cpu_boundary_witness is False and requested_fixture_cut is None and baseline_currency == "USD"
+        and envelope.component_closure == ("MATH-10",)
+        and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+        and all(value is None for value in (published_kelly_source, measured_edge_source, measured_decay_fit))
+    )
     original_sharpe = original_positive and selected_math == "MATH-18" and cold_native_writer is False
     exact_cut_request = (register and not cpu_boundary_witness and cold_native_writer is False
         and requested_case == (selected_math, review_cut, False, False)
@@ -4980,13 +4988,28 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         and (requested_fixture_cut, registration_cut, review_cut) in (
             (("registration", "zero_budget"), "zero_budget", None),
             (("review", "cumulative_serialization"), None, "cumulative_serialization")))
+    spa_preparation = (
+        exact_cut_request and selected_math == "MATH-16" and register is True and cpu_boundary_witness is False
+        and envelope.component_closure == ("MATH-16",)
+        and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+        and baseline_currency == "USD"
+        and all(value is None for value in (attempt_cut, published_kelly_source, measured_edge_source, measured_decay_fit))
+        and (requested_fixture_cut, registration_cut, review_cut) in (
+            (None, None, None),
+            (("registration", "zero_budget"), "zero_budget", None),
+            (("registration", "wrong_bounds"), "wrong_bounds", None),
+            (("registration", "serialization"), "serialization", None),
+            (("registration", "expectation_outside"), "expectation_outside", None),
+            (("review", "cumulative_serialization"), None, "cumulative_serialization"),
+        )
+    )
     binding_return_expiry = (register and not cpu_boundary_witness and cold_native_writer is False
         and selected_math == "MATH-03" and requested_case == ("MATH-03", None, False, False)
         and requested_fixture_cut == ("compilation", "binding_return_expiry") and compilation_cut == "binding_return_expiry"
         and all(value is None for value in (expect_rejection, seal_cut, registration_cut, attempt_cut, review_cut,
                                            private26_cut, published_kelly_source, measured_edge_source, measured_decay_fit)))
     if requested_fixture_cut is not None:
-        assert funded_lane or sharpe_sibling or binding_return_expiry, (
+        assert funded_lane or sharpe_sibling or spa_preparation or binding_return_expiry, (
             requested_case, requested_fixture_cut, review_cut, registration_cut, attempt_cut)
     if compilation_cut == "binding_return_expiry":
         assert binding_return_expiry
@@ -5163,6 +5186,11 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             if wilson and original_positive and cold_native_writer is False:
                 # Hosted SVC1 ACK readback charged 32.984375s with both 18s lanes retained.
                 # Allow 11s from that readback through durable closeout.
+                aggregate_cpu_ns = 80_000_000_000
+            if calibration_completion:
+                # Hosted #877 reached closeout before BEGIN with both 18s
+                # lanes retained and exhausted the original 36s measured margin.
+                assert aggregate_cpu_ns == 72_000_000_000 and positive_review
                 aggregate_cpu_ns = 80_000_000_000
             if original_positive and selected_math in ("MATH-06", "MATH-07") and cold_native_writer is False:
                 # Hosted MATH-06 used 52.265625s at AGENT_ORCH1 acceptance readback.
@@ -6657,6 +6685,10 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         # The hosted seal audit committed but exceeded the 5s preparation CPU
         # limit before review. Give this seal the same 10s as registration cuts.
         preparation_cpu_ns = 10_000_000_000
+    if spa_preparation:
+        # The hosted SPA fixture exceeded 5s during original input resolution.
+        # All six cases need the same complete preparation before their own outcome.
+        preparation_cpu_ns = 10_000_000_000
     if (cashflow and register and not cpu_boundary_witness and cold_native_writer is False
             and requested_case == (selected_math, review_cut, False, False)
             and all(cut is None for cut in (expect_rejection, seal_cut, compilation_cut, attempt_cut, private26_cut))
@@ -6797,11 +6829,19 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     preparation_selectors = dict(requested_case=requested_case, selected_math=selected_math, register=register,
         review_cut=review_cut, registration_cut=registration_cut, expect_rejection=expect_rejection,
         seal_cut=seal_cut, compilation_cut=compilation_cut, attempt_cut=attempt_cut, private26_cut=private26_cut,
-        cold_native_writer=cold_native_writer, cpu_boundary_witness=cpu_boundary_witness) if cashflow or sharpe_sibling else None
-    if sharpe_sibling:
+        cold_native_writer=cold_native_writer, cpu_boundary_witness=cpu_boundary_witness
+        ) if cashflow or sharpe_sibling or spa_preparation else None
+    if sharpe_sibling or spa_preparation:
         preparation_selectors["requested_fixture_cut"] = requested_fixture_cut
         signed_preparation = operation.grant_record.reserved_preparation_limits
         assert (signed_preparation.max_cpu_ns, signed_preparation.max_wall_ns) == (10_000_000_000, 30_000_000_000)
+    if spa_preparation:
+        assert len(original_scope.source_selections) == 11
+        assert original_scope.preparation_limits == signed_preparation == m.EvidencePreparationLimitsV1(
+            max_record_reads=1000, max_read_bytes=8_000_000, max_owner_queries=1000, max_query_result_records=1000,
+            max_control_writes=128, max_control_bytes=2_000_000, max_cpu_ns=10_000_000_000, max_wall_ns=30_000_000_000,
+            aggregate_budget_ref="LP03-BUDGET::original-assembly",
+        )
     try:
         with (_lp03_preparation_phase(operation, "assembly", preparation_selectors)
               if preparation_selectors is not None else nullcontext()):
@@ -7226,7 +7266,8 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                 def measured_flow():
                     _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, current_bindings, adapters,
                         issuer, issuer_context, producer_host, registered, compiler, store, review_cut=review_cut, attempt_cut=attempt_cut,
-                        measured_decay_fit=measured_decay_fit, kelly_publication=kelly_publication)
+                        measured_decay_fit=measured_decay_fit, kelly_publication=kelly_publication,
+                        calibration_completion=calibration_completion)
 
                 if cold_native_writer in ("before_data", "data_only", "publication_pending_readback"):
                     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import _EvidenceLaneOperationV1
@@ -9284,7 +9325,7 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
 
 def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, adapters,
                                     issuer, issuer_context, producer_host, registered, compiler, control_store, *, review_cut=None, attempt_cut=None,
-                                    measured_decay_fit=None, kelly_publication=None):
+                                    measured_decay_fit=None, kelly_publication=None, calibration_completion=False):
     """Original Brier/research profiles through the same native four-ACK path."""
     import json
     from dataclasses import replace
@@ -9330,6 +9371,11 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
     kelly27 = registered.protocol.selected_metric_ids == ("CONFORMANCE::MATH-27::full_kelly_fraction",)
     kelly28 = registered.protocol.selected_metric_ids == ("CONFORMANCE::MATH-28::bounded_fraction",)
     math_id = registered.envelope_entry[3].component_closure[-1] if edge else registered.envelope_entry[3].component_closure[0]
+    if calibration_completion:
+        original_envelope = registered.envelope_entry[3]
+        assert calibration and math_id == "MATH-10" and review_cut is attempt_cut is None
+        assert original_envelope.per_attempt_limits.max_cpu_ns == 18_000_000_000
+        assert original_envelope.aggregate_execution_limits.max_cpu_ns == 80_000_000_000
     quantum = math_id in ("MATH-50", "MATH-51", "MATH-52")
     private_execution = math_id in ("MATH-32", "MATH-33", "MATH-35", "MATH-36", "MATH-38", "MATH-39", "MATH-40", "MATH-41", "MATH-42", "MATH-43", "MATH-44", "MATH-45", "MATH-50", "MATH-51", "MATH-52")
     analytic = math_id in ("MATH-29", "MATH-30", "MATH-31", "MATH-37")
@@ -10308,6 +10354,8 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
             assert retained.record is retained.numerical_result_original is None and retained.rows == ()
             assert retained.admission_commit is not None and retained.admission_readback is not None
             assert review_store._connection.execute("SELECT COUNT(*) FROM receipt_records").fetchone() == (0,)
+            assert registered.reviewed_conformance_operation is registered.closed_conformance_operation is None
+            assert not registered.receiver_operations
             before = dict(work.consumed)
             with pytest.raises(ComputationControlPlaneError, match="LP03_REVIEW_ALREADY_RESERVED_OR_UNRESOLVED"):
                 reviewer.review_measured_conformance_v1(ready_ref)
@@ -10636,16 +10684,20 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
             closed = service.close_measured_bundle_v1(candidate_ref, receiver_ack_refs=tuple(ack_refs))
         except ContractValidationError as error:
             ordinary_spread = math_id == "MATH-04" and review_cut is attempt_cut is None
-            if ((bootstrap or kelly_publication is not None or ordinary_spread)
+            if ((bootstrap or kelly_publication is not None or ordinary_spread or calibration_completion)
                     and str(error) == "ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED"):
                 try:
                     operands = _lp03_resource_refusal_detail(error, close_registration=registered)
-                    report = dict(source=kelly_publication, operands=operands, unavailable_fields="unknown")
-                    if bootstrap or ordinary_spread:
-                        report["math_id"] = math_id
-                    note = "LP03_FIXTURE_RESOURCE_REFUSAL=" + deterministic_json(report)
-                    error.add_note(note)
-                    print(note, flush=True)
+                    if not calibration_completion or (
+                        operands["operation_stage"] == "BUNDLE_CLOSE" and operands["stage"] == "CLOSEOUT"
+                        and operands["receiver"] is None and operands["original_registration"] is not None
+                    ):
+                        report = dict(source=kelly_publication, operands=operands, unavailable_fields="unknown")
+                        if bootstrap or ordinary_spread or calibration_completion:
+                            report["math_id"] = math_id
+                        note = "LP03_FIXTURE_RESOURCE_REFUSAL=" + deterministic_json(report)
+                        error.add_note(note)
+                        print(note, flush=True)
                 except BaseException:
                     try:
                         error.add_note(f"LP03_FIXTURE_RESOURCE_REFUSAL: {math_id} original closeout operands unavailable")
@@ -10657,6 +10709,11 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
         assert closed.receiver_ack_refs == tuple(sorted((row["owner"], row["record"].record_id) for row in acknowledgements))
         assert len({row["record"].signature.signature_hex for row in acknowledgements}) == 4
         assert len(registered.retained_reservations) == 2 and state.operation is None
+        if calibration_completion:
+            assert tuple(row["owner"] for row in acknowledgements) == ("READINESS1", "PRETRADE1", "AGENT_ORCH1", "SVC1")
+            assert len(closeout.parent_readbacks) == 8
+            assert closeout.commit_observation is not None and closeout.readback_observation is not None
+            assert closeout.commit_observation[1] <= closeout.readback_observation[1]
         if quantum:
             import pytest
             from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
@@ -15705,12 +15762,13 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
             actual_message = replace(owner_message, payload=json.loads(deterministic_json(actual_envelope)))
             seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
                 hosts, bindings, initialize_st12f_parameter_registry_v1(), adapters, register=True,
-                selected_math="MATH-16", review_cut=review_cut)
+                selected_math="MATH-16", review_cut=review_cut, requested_fixture_cut=(("review", review_cut)
+                    if review_cut == "cumulative_serialization" else None))
             if review_cut is None:
                 for cut in ("zero_budget", "wrong_bounds", "serialization", "expectation_outside"):
                     seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
                         hosts, bindings, initialize_st12f_parameter_registry_v1(), adapters, register=True,
-                        selected_math="MATH-16", registration_cut=cut)
+                        selected_math="MATH-16", registration_cut=cut, requested_fixture_cut=("registration", cut))
             return
         if selected_math == "MATH-15":
             from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import initialize_st12f_parameter_registry_v1
