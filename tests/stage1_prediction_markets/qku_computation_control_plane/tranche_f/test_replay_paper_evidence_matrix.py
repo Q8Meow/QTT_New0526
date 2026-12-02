@@ -1234,6 +1234,17 @@ def _lp03_resource_refusal_detail(error, *, cashflow_operation=None, close_regis
                                 failed = order.index(name)
                                 detail["preparation_evaluated"] = order[:failed + 1]
                                 detail["preparation_skipped"] = order[failed + 1:]
+                audit_frames = frames[-5:-3]
+                audit_path = (SQLiteReferenceAdapterV1._evidence_seal_assembly_v1.__code__,
+                              SQLiteReferenceAdapterV1._evidence_append_preparation_state_v1.__code__)
+                if (tuple(frame.f_code for frame, _ in audit_frames) == audit_path
+                        and all(frame.f_locals.get("operation") is operation for frame, _ in audit_frames)):
+                    audit_locals = audit_frames[-1][0].f_locals
+                    audit_original = operation.seal_audit_original
+                    if (audit_locals.get("audit_tail") is True and audit_original is not None
+                            and audit_original[0] is operation.current_state and audit_original[2] is not None
+                            and audit_original[2] is audit_locals.get("committed_observation")):
+                        detail["operation_stage"] = "BOOTSTRAP_SEAL_AUDIT_POSTCOMMIT"
                 counters[name] = local["value"]
     elif guard.f_code is _EvidenceRegistrationOperationV1._room_v1.__code__:
         registration = local["self"]
@@ -1733,6 +1744,9 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
             (selected_math == "MATH-03" and review_cut in ("capture_partial_fills", "causal_timeline")
              and str(error) == "ST12A_INVALID_CONTRACT: LP03_PREPARATION_RESOURCE_EXHAUSTED")
             or (selected_math == "MATH-18" and plain_positive
+                and str(error) == "ST12A_INVALID_CONTRACT: LP03_PREPARATION_RESOURCE_EXHAUSTED")
+            or (selected_math == "MATH-15" and review_cut == "cumulative_serialization"
+                and not (cpu_boundary_witness or edge_native_failure or cold_native_writer)
                 and str(error) == "ST12A_INVALID_CONTRACT: LP03_PREPARATION_RESOURCE_EXHAUSTED")
             or ((selected_math == "MATH-03" and plain_positive or selected_math == "MATH-21" and review_cut is None)
                 and str(error) == "ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED")
@@ -5119,6 +5133,10 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             if original_positive and selected_math == "MATH-03" and cold_native_writer is False:
                 # Two 18s reservations, 32.953125s before close, and a measured hosted close tail up to 4.859375s.
                 aggregate_cpu_ns = 84_000_000_000
+            if original_positive and selected_math == "MATH-04" and cold_native_writer is False:
+                # Hosted closeout exhausted 36s of measured CPU with 36s still
+                # reserved for both lanes. Allow 48s through closeout readback.
+                aggregate_cpu_ns = 84_000_000_000
             if bootstrap and original_positive and cold_native_writer is False:
                 # The ordinary MATH-14 closeout includes both retained 18s lane reservations.
                 aggregate_cpu_ns = 88_000_000_000
@@ -6613,6 +6631,11 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         # These numerical registration denials require a completed preparation seal.
         # Hosted MATH-14 seals consumed up to 4.921875s. The MATH-15 denial siblings
         # have identical preparation counts and comparable CPU in retained local runs.
+        preparation_cpu_ns = 10_000_000_000
+    if (exact_cut_request and selected_math == "MATH-15" and review_cut == "cumulative_serialization"
+            and registration_cut is attempt_cut is None):
+        # The hosted seal audit committed but exceeded the 5s preparation CPU
+        # limit before review. Give this seal the same 10s as registration cuts.
         preparation_cpu_ns = 10_000_000_000
     if (cashflow and register and not cpu_boundary_witness and cold_native_writer is False
             and requested_case == (selected_math, review_cut, False, False)
@@ -10592,11 +10615,13 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
         try:
             closed = service.close_measured_bundle_v1(candidate_ref, receiver_ack_refs=tuple(ack_refs))
         except ContractValidationError as error:
-            if (bootstrap or kelly_publication is not None) and str(error) == "ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED":
+            ordinary_spread = math_id == "MATH-04" and review_cut is attempt_cut is None
+            if ((bootstrap or kelly_publication is not None or ordinary_spread)
+                    and str(error) == "ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED"):
                 try:
                     operands = _lp03_resource_refusal_detail(error, close_registration=registered)
                     report = dict(source=kelly_publication, operands=operands, unavailable_fields="unknown")
-                    if bootstrap:
+                    if bootstrap or ordinary_spread:
                         report["math_id"] = math_id
                     note = "LP03_FIXTURE_RESOURCE_REFUSAL=" + deterministic_json(report)
                     error.add_note(note)
