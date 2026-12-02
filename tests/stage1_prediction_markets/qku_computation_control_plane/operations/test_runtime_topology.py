@@ -14,6 +14,8 @@ from tools.independent_validate_qku_computation_control_plane_operations import 
     main,
     validate_runtime_topology_source,
 )
+from tools.independent_validate_qku_computation_control_plane_execution import _lp07_offline_sqlite_failures_v1
+from tools.validate_no_runtime_artifacts import _scan_python_content
 
 
 def test_no_runtime_topology_is_implemented() -> None:
@@ -139,6 +141,46 @@ sqlite3.connect(':memory:')
                 any(fragment in failure for failure in failures)
                 for fragment in expected_fragments
             ), f"{label}: {failures!r}"
+    adapter_source = (package / "sqlite_reference.py").read_text(encoding="utf-8")
+    relative_package = package.relative_to(root)
+    adapter_path = (relative_package / "sqlite_reference.py").as_posix()
+    existing_modes = 'mode = "ro" if offline.read_only else "rw"'
+    assert adapter_source.count(existing_modes) == 1
+    assert not validate_runtime_topology_source(file_name="sqlite_reference.py", source=adapter_source)
+    assert not _lp07_offline_sqlite_failures_v1(adapter_path, ast.parse(adapter_source))
+    for changed_mode in ('mode = "rw"', 'mode = "ro" if offline.read_only else "rwc"'):
+        changed_adapter = adapter_source.replace(existing_modes, changed_mode)
+        assert validate_runtime_topology_source(file_name="sqlite_reference.py", source=changed_adapter)
+    read_only = "return self in (self.WATCH_READ, self.ARTIFACT_READ)"
+    session = "return _OfflineLLMStoreRowsV1(self.__connection.execute(statement, parameters))"
+    for original, bypass in ((read_only, "return False"),
+                             (session, "return self.__connection.execute(statement, parameters)")):
+        assert adapter_source.count(original) == 1
+        assert _lp07_offline_sqlite_failures_v1(adapter_path, ast.parse(adapter_source.replace(original, bypass)))
+    for name in ("llm_artifact_manager.py", "llm_model_intelligence.py"):
+        source = (package / name).read_text(encoding="utf-8")
+        relative_path = (relative_package / name).as_posix()
+        assert not validate_runtime_topology_source(file_name=name, source=source)
+        assert not _lp07_offline_sqlite_failures_v1(relative_path, ast.parse(source))
+        bypass = source + "\nimport sqlite3\nconnect_to_store = sqlite3.connect\n"
+        assert validate_runtime_topology_source(file_name=name, source=bypass)
+        profile_alias = source + "\nconnect_to_store = SQLiteReferenceAdapterV1._offline_llm_store_v1\n"
+        assert _lp07_offline_sqlite_failures_v1(relative_path, ast.parse(profile_alias))
+    watch_source = (package / "llm_model_intelligence.py").read_text(encoding="utf-8")
+    substituted_writer = watch_source.replace(
+        "self._connect(_OfflineLLMStoreProfileV1.WATCH_WRITE)", "self._connect()", 1,
+    )
+    watch_path = (relative_package / "llm_model_intelligence.py").as_posix()
+    assert _lp07_offline_sqlite_failures_v1(watch_path, ast.parse(substituted_writer))
+    artifact_source = (package / "llm_artifact_manager.py").read_text(encoding="utf-8")
+    substituted_read = artifact_source.replace("_OfflineLLMStoreProfileV1.ARTIFACT_READ if read_only",
+                                               "_OfflineLLMStoreProfileV1.ARTIFACT_WRITE if read_only", 1)
+    artifact_path = (relative_package / "llm_artifact_manager.py").as_posix()
+    assert _lp07_offline_sqlite_failures_v1(artifact_path, ast.parse(substituted_read))
+    neighboring_bypass = "connect_to_store = SQLiteReferenceAdapterV1._offline_llm_store_v1"
+    assert any("LP07 SQLite owner bypass" in failure for failure in _scan_python_content(
+        Path("src/qtt/neighboring_store.py"), neighboring_bypass, [],
+    ))
     assert main() == 0
     _assert_lp04_resident_lock_topology()
 

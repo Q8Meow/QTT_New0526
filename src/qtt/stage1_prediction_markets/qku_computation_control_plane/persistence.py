@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -57,6 +58,48 @@ class PersistenceAvailabilityV1(StrEnum):
     SCHEMA_MISMATCH = "SCHEMA_MISMATCH"
     INTEGRITY_FAILURE = "INTEGRITY_FAILURE"
     READ_ONLY = "READ_ONLY"
+
+
+class _QuarantineStoragePinsV1:
+    """Live identity proof for the exact pinned quarantine database and journal."""
+
+    __slots__ = ("__files", "__identity", "__observe")
+    __lock = RLock()
+    __active = {}
+
+    def __new__(cls, *args, **kwargs):
+        raise TypeError("quarantine pins are issued only by the live storage owner")
+
+    @classmethod
+    def _issue_quarantine_storage_pins_v1(cls, files, observe):
+        _native_require(cls is _QuarantineStoragePinsV1 and type(files) is tuple and len(files) == 2,
+                        "LP07_SQLITE_PIN_ISSUANCE_SCOPE")
+        proof = object.__new__(cls)
+        proof.__files = files
+        proof.__observe = observe
+        proof.__identity = observe()
+        with cls.__lock:
+            cls.__active[id(proof)] = proof
+        return proof
+
+    def _expire_quarantine_storage_pins_v1(self):
+        with self.__lock:
+            self.__active.pop(id(self), None)
+
+    def __call__(self):
+        with self.__lock:
+            _native_require(self.__active.get(id(self)) is self, "LP07_SQLITE_PINS_NOT_LIVE")
+            current = self.__observe()
+            if current != self.__identity:
+                raise PersistenceContractError(ReasonCode.EVIDENCE_STORE_ISOLATION_INVALID,
+                                               "LP07_SQLITE_PINNED_IDENTITY_CHANGED")
+            return current
+
+    def assert_pins_v1(self, expected_identity):
+        """Return only the original file of the currently held database/journal pair."""
+        _native_require(type(expected_identity) is tuple and self() == expected_identity,
+                        "LP07_SQLITE_ORIGINAL_PIN_BINDING_REQUIRED")
+        return self.__files[0]
 
 
 class _EvidenceBoundStoreV1:
@@ -294,7 +337,8 @@ class _EvidenceBoundStoreV1:
         if self.__handles:
             _EvidenceBoundStoreV1._observe_original_objects_v1(self)
 
-    def _retain_original_objects_v1(self) -> None:
+    @staticmethod
+    def _storage_pinning_api_v1():
         import ctypes
         import os
         import sys
@@ -312,24 +356,125 @@ class _EvidenceBoundStoreV1:
         kernel.GetFileInformationByHandleEx.restype = b
         kernel.GetFinalPathNameByHandleW.argtypes = [h, ctypes.c_wchar_p, d, d]
         kernel.GetFinalPathNameByHandleW.restype = d
-        self.__native = SimpleNamespace(kernel=kernel, control_lease=None)
+        kernel.GetDriveTypeW.argtypes, kernel.GetDriveTypeW.restype = [ctypes.c_wchar_p], d
+        return SimpleNamespace(kernel=kernel, control_lease=None)
+
+    @staticmethod
+    def _open_original_storage_object_v1(native, path, directory, *, lease_file):
+        import ctypes
+
+        # READ_DATA/LIST_DIRECTORY participates in sharing enforcement;
+        # attributes-only opens do not prevent a rename on this host.
+        # No contents are read. READ|WRITE sharing deliberately omits DELETE
+        # so retained ancestors/file cannot redirect SQLite's later open.
+        access = 0x80000000 if lease_file else 0x80 | 1
+        handle = native.kernel.CreateFileW(str(path), access, 3, None, 3,
+            0x200000 | (0x2000000 if directory else 0), None)
+        if handle in (None, ctypes.c_void_p(-1).value):
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                                           "LP03_STORE_NATIVE_OBJECT_OPEN_FAILED:" + str(ctypes.get_last_error()))
+        return handle
+
+    def _retain_original_objects_v1(self) -> None:
+        self.__native = _EvidenceBoundStoreV1._storage_pinning_api_v1()
         paths = (*reversed(self.__root.parents), self.__root, self.__database)
         for path in paths:
             directory = path != self.__database
-            # READ_DATA/LIST_DIRECTORY participates in sharing enforcement;
-            # attributes-only opens do not prevent a rename on this host.
-            # No contents are read. READ|WRITE sharing deliberately omits DELETE
-            # so retained ancestors/file cannot redirect SQLite's later open.
-            access = 0x80000000 if not directory and self.__binding.role.value == "CONTROL" else 0x80 | 1
-            handle = kernel.CreateFileW(str(path), access, 3, None, 3,
-                0x200000 | (0x2000000 if directory else 0), None)
-            if handle in (None, ctypes.c_void_p(-1).value):
-                raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
-                                               "LP03_STORE_NATIVE_OBJECT_OPEN_FAILED:" + str(ctypes.get_last_error()))
+            handle = _EvidenceBoundStoreV1._open_original_storage_object_v1(
+                self.__native, path, directory, lease_file=not directory and self.__binding.role.value == "CONTROL",
+            )
             self.__handles.append((handle, path, directory))
         _EvidenceBoundStoreV1._observe_original_objects_v1(self)
         if self.__binding.role.value == "CONTROL":
             _EvidenceBoundStoreV1._lock_original_control_store_v1(self)
+
+    @staticmethod
+    def _lock_quarantine_storage_journal_v1(native, handle) -> None:
+        import ctypes
+        from time import monotonic, sleep
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = (("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                        ("Offset", ctypes.c_uint32), ("OffsetHigh", ctypes.c_uint32), ("hEvent", ctypes.c_void_p))
+
+        _native_require(ctypes.sizeof(Overlapped) == 32 and Overlapped.Offset.offset == 16
+                        and Overlapped.OffsetHigh.offset == 20 and Overlapped.hEvent.offset == 24,
+                        "LP07_QUARANTINE_NATIVE_LOCK_ABI")
+        position = Overlapped(OffsetHigh=1 << 28)
+        lock = native.kernel.LockFileEx
+        lock.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                         ctypes.c_uint32, ctypes.POINTER(Overlapped)]
+        lock.restype = ctypes.c_int32
+        # One byte at 2^60, disjoint from SQLite data and its native lock range.
+        deadline = monotonic() + 10
+        while not lock(handle, 3, 0, 1, 0, ctypes.byref(position)):
+            failure = ctypes.get_last_error()
+            if failure != 33:
+                raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                                               "LP07_QUARANTINE_NATIVE_LOCK_FAILED:" + str(failure))
+            if monotonic() >= deadline:
+                raise PersistenceContractError(ReasonCode.IDEMPOTENCY_IN_PROGRESS,
+                                               "LP07_QUARANTINE_NATIVE_LOCK_BUSY")
+            sleep(0.01)
+
+    @staticmethod
+    @contextmanager
+    def _pin_quarantine_sqlite_objects_v1(paths, *, files=()):
+        """Pin exactly the local quarantine parent chain and its SQLite properties."""
+        import os
+        import stat
+        from pathlib import Path
+        from ...service.owner_source_use_windows import _object_state_v1
+
+        _native_require(type(paths) is tuple and bool(paths) and type(files) is tuple
+                        and all(type(path) is type(Path()) for path in (*paths, *files)),
+                        "LP07_QUARANTINE_NATIVE_PATH_TYPES")
+        directory = paths[-1]
+        _native_require(directory.is_absolute() and ".." not in directory.parts
+                        and not directory.anchor.startswith("\\") and ":" not in str(directory)[2:]
+                        and paths == (*reversed(directory.parents), directory),
+                        "LP07_QUARANTINE_NATIVE_LOCAL_PARENT_CHAIN")
+        database = directory / "quarantine.sqlite3"
+        journal = directory / "quarantine.sqlite3-journal"
+        _native_require(not files or (directory.name == ".qtt-llm-quarantine-v1" and files == (database, journal)),
+                        "LP07_QUARANTINE_NATIVE_DATABASE_AND_JOURNAL")
+        native = _EvidenceBoundStoreV1._storage_pinning_api_v1()
+        if native.kernel.GetDriveTypeW(directory.anchor) != 3:
+            raise PersistenceContractError(ReasonCode.PATH_UNSAFE, "LP07_QUARANTINE_FIXED_LOCAL_VOLUME")
+        held = []
+
+        def observe():
+            observed = []
+            for handle, path, is_directory in held:
+                volume, file_id, *_ = _object_state_v1(native, handle, path, is_directory)
+                observed.append((volume, int.from_bytes(file_id, "little")))
+            return tuple(observed)
+
+        try:
+            for path in (*paths, *files):
+                is_directory = path not in files
+                info = os.lstat(path)
+                allowed_kind = (stat.S_ISDIR(info.st_mode) if is_directory else
+                                stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                if not allowed_kind or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise PersistenceContractError(ReasonCode.PATH_UNSAFE, "LP07_QUARANTINE_NATIVE_OBJECT_KIND")
+                handle = _EvidenceBoundStoreV1._open_original_storage_object_v1(
+                    native, path, is_directory, lease_file=path == journal,
+                )
+                held.append((handle, path, is_directory))
+            observe()
+            if not files:
+                yield observe
+                return
+            _EvidenceBoundStoreV1._lock_quarantine_storage_journal_v1(native, held[-1][0])
+            proof = _QuarantineStoragePinsV1._issue_quarantine_storage_pins_v1(files, observe)
+            try:
+                yield proof
+            finally:
+                proof._expire_quarantine_storage_pins_v1()
+        finally:
+            failures = [path for handle, path, _ in reversed(held) if not native.kernel.CloseHandle(handle)]
+            _native_require(not failures, "LP07_QUARANTINE_NATIVE_HANDLE_CLOSE_UNPROVEN")
 
     def _lock_original_control_store_v1(self) -> None:
         """Hold one disjoint byte on the pinned original CONTROL file."""

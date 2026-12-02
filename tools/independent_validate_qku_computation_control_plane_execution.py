@@ -85,7 +85,7 @@ LP03_SQLITE_TOPOLOGY_V1 = MappingProxyType({
         ('_EvidenceBoundStoreV1', '_close_original_database_v1', '187d1f1dca6edbf4fed47afdd93f5e156a0c0e3cda7d7f81446bb3907448e8d1'),
     ),
     'sqlite_reference.py': (
-        ('SQLiteReferenceAdapterV1', '__init__', 'f07ec6ebe7d13b3547636d9183ca4667174aa0d7a75737d4f8b709fdd7858e1f'),
+        ('SQLiteReferenceAdapterV1', '__init__', '50375af671a9795df6e6fa88e37024a9f33b15da61e543c7dd873e44a41cd68b'),
     ),
 })
 
@@ -93,6 +93,98 @@ _LP05_SYNTHETIC_SQLITE_READBACK_V1 = (
     ("SQLiteReferenceAdapterV1", "_read_lp05_execution_episode_committed_v1",
      "5be2e21b0fbd84eaa57ff02e13e5e8bedc58743c0f5dc798b81f38962c188d72"),
 )
+
+_LP07_OFFLINE_SQLITE_METHODS_V1 = MappingProxyType({
+    "sqlite_reference.py": ("SQLiteReferenceAdapterV1", (
+        ("_configure_offline_llm_store_v1", "b98e56aff8cfed2a52b06979eac70b9ed86d25e88d1d8471ce14919aa19374c9"),
+        ("_offline_llm_store_v1", "93aaaf01106ba09e867ee60d603a56457e7bb65ac39a1804674487bda54cdf42"),
+        LP03_SQLITE_TOPOLOGY_V1["sqlite_reference.py"][0][1:],
+    )),
+    "llm_model_intelligence.py": ("LLMModelIntelligenceControlPlaneV1", (
+        ("_offline_watch_path_v1", "ea637d8b1dcbaa8406d1ff2b424177594c57c1487a8805474e19d0be099fc84e"),
+        ("_connect", "ef488b3a728cc1f298c2c1100d3194d92d3deb03b3c7fa5b05c9535cccf506cd"),
+    )),
+    "llm_artifact_manager.py": ("LLMArtifactManagerV1", (
+        ("provision_v1", "c9d1c5474ce47a16abe4ae8f07dcd93f6adfd1a50f3718c7b92fcea4edf4f53e"),
+        ("_transaction", "bb6716649b803778763705f27792dfb9152ff18bb6c01bf81296e716537473c0"),
+    )),
+})
+_LP07_OFFLINE_SQLITE_BOUNDARIES_V1 = frozenset((
+    "_offline_llm_store_v1", "_offline_watch_path_v1", "_configure_offline_llm_store_v1",
+))
+_LP07_OFFLINE_SQLITE_TYPES_V1 = MappingProxyType({
+    "_OfflineLLMStoreProfileV1": "0b9ce16d7820bfa118fd3db8ce10278fc40b673188744537eba29e9da0a0f529",
+    "_OfflineLLMStoreRowsV1": "9e861ef6b11ff1f7c21093fa07483118bb109d6b8f62563e1071679afbc07786",
+    "_OfflineLLMStoreSessionV1": "9cd866816d37797ad0a2bedde23154ef2313425876f18e4cd0edf0c90c8ff45a",
+})
+_LP07_SQLITE_PACKAGE_PREFIX = PACKAGE.relative_to(REPO_ROOT).as_posix() + "/"
+_LP07_WATCH_CONNECTION_PROFILES_V1 = MappingProxyType({
+    "__init__": "self._connect()",
+    "_initialize_watch": "self._connect(_OfflineLLMStoreProfileV1.WATCH_BOOTSTRAP)",
+    "record_scout": "self._connect(_OfflineLLMStoreProfileV1.WATCH_WRITE)",
+    "scout_due": "self._connect()",
+    "candidate": "self._connect()",
+    "shortlist": "self._connect()",
+    "preview": "self._connect(_OfflineLLMStoreProfileV1.WATCH_WRITE)",
+    "read_owner_view_v1": "self._connect()",
+})
+
+
+def _lp07_offline_sqlite_applies_v1(relpath: str, source: str) -> bool:
+    return relpath.startswith("src/") and (
+        (relpath.startswith(_LP07_SQLITE_PACKAGE_PREFIX)
+         and relpath.removeprefix(_LP07_SQLITE_PACKAGE_PREFIX) in _LP07_OFFLINE_SQLITE_METHODS_V1)
+        or any(name in source for name in _LP07_OFFLINE_SQLITE_BOUNDARIES_V1)
+    )
+
+
+def _lp07_offline_sqlite_failures_v1(relpath: str, tree: ast.Module) -> tuple[str, ...]:
+    """Prove the closed adapter and exact owner callsites without creating a runtime exception."""
+    failures = []
+    approved_nodes = set()
+    file_name = relpath.removeprefix(_LP07_SQLITE_PACKAGE_PREFIX)
+    profile = _LP07_OFFLINE_SQLITE_METHODS_V1.get(file_name) if file_name != relpath else None
+    if profile is not None:
+        owner_name, expected_methods = profile
+        classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+        owners = [node for node in classes if node.name == owner_name]
+        if file_name == "sqlite_reference.py":
+            for type_name, expected_hash in _LP07_OFFLINE_SQLITE_TYPES_V1.items():
+                types = [node for node in classes if node.name == type_name]
+                if len(types) != 1 or hashlib.sha256(
+                    ast.dump(types[0], include_attributes=False).encode("utf-8")
+                ).hexdigest() != expected_hash:
+                    failures.append(f"LP07 SQLite profile or session changed: {type_name}")
+        for method_name, expected_hash in expected_methods:
+            methods = [] if len(owners) != 1 else [
+                node for node in owners[0].body if isinstance(node, ast.FunctionDef) and node.name == method_name
+            ]
+            if len(methods) != 1 or hashlib.sha256(
+                ast.dump(methods[0], include_attributes=False).encode("utf-8")
+            ).hexdigest() != expected_hash:
+                failures.append(f"LP07 SQLite owner changed: {file_name}:{method_name}")
+            else:
+                approved_nodes.update(ast.walk(methods[0]))
+        if file_name == "llm_model_intelligence.py" and len(owners) == 1:
+            allowed_calls = set()
+            for method in (node for node in owners[0].body if isinstance(node, ast.FunctionDef)):
+                calls = [node for node in ast.walk(method) if isinstance(node, ast.Call)
+                         and _qualified_callable_name(node.func) == "self._connect"]
+                if method.name in _LP07_WATCH_CONNECTION_PROFILES_V1:
+                    expected = _LP07_WATCH_CONNECTION_PROFILES_V1[method.name]
+                    if len(calls) == 1 and ast.unparse(calls[0]) == expected:
+                        allowed_calls.add(calls[0].func)
+            actual_calls = {node for node in ast.walk(owners[0]) if isinstance(node, ast.Attribute)
+                            and _qualified_callable_name(node) == "self._connect"}
+            if actual_calls != allowed_calls or len(allowed_calls) != len(_LP07_WATCH_CONNECTION_PROFILES_V1):
+                failures.append("LP07 SQLite watch connection profile changed")
+    for node in ast.walk(tree):
+        name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
+        if isinstance(node, ast.Constant) and type(node.value) is str:
+            name = node.value
+        if name in _LP07_OFFLINE_SQLITE_BOUNDARIES_V1 and node not in approved_nodes:
+            failures.append(f"LP07 SQLite owner bypass: {relpath}:{name}")
+    return tuple(failures)
 
 
 def _lp03_sqlite_topology_nodes_v1(file_name: str, tree: ast.Module):
@@ -2187,6 +2279,11 @@ def main() -> int:
             approved, _ = _lp03_sqlite_topology_nodes_v1(name, tree)
             if actual != approved:
                 failures.append(f"SQLite ownership leaked into {name}")
+    for path in sorted(PACKAGE.glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        relpath = path.relative_to(REPO_ROOT).as_posix()
+        if _lp07_offline_sqlite_applies_v1(relpath, source):
+            failures.extend(_lp07_offline_sqlite_failures_v1(relpath, ast.parse(source, filename=str(path))))
     lifecycle_text = (PACKAGE / "lifecycle.py").read_text(encoding="utf-8")
     outbox_text = (PACKAGE / "outbox.py").read_text(encoding="utf-8")
     persistence_text = (PACKAGE / "persistence.py").read_text(encoding="utf-8")

@@ -1126,6 +1126,17 @@ def build_identity_compatibility_map(
     source_agent_ids: Iterable[str] | None = None,
     source_role_labels: Mapping[str, str] | None = None,
 ) -> AgentIdentityCompatibilityMapV1:
+    return _build_identity_crosswalk(
+        orch_snapshot, _SOURCE_IDENTITY_SPEC, source_agent_ids, source_role_labels,
+    )
+
+
+def _build_identity_crosswalk(
+    orch_snapshot: AgentOrchPolicySnapshotV1,
+    identity_spec: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...],
+    source_agent_ids: Iterable[str] | None,
+    source_role_labels: Mapping[str, str] | None,
+) -> AgentIdentityCompatibilityMapV1:
     def unique_index(
         rows: Iterable[Mapping[str, Any]], key: str
     ) -> dict[str, Mapping[str, Any]]:
@@ -1170,7 +1181,7 @@ def build_identity_compatibility_map(
             ReasonCode.SOURCE_AGENT_ID_SCOPE_BROADER_THAN_CURRENT_DUTY,
             "AGENT-ORCH1 policy snapshot is absent or broader than review-only",
         )
-    exact_source_ids = tuple(row[0] for row in _SOURCE_IDENTITY_SPEC)
+    exact_source_ids = tuple(row[0] for row in identity_spec)
     complete_source_ids = tuple(
         sorted(
             set(exact_source_ids)
@@ -1191,7 +1202,7 @@ def build_identity_compatibility_map(
         )
     role_labels = dict(source_role_labels or {})
     bindings: dict[str, AgentPrincipalBindingV1] = {}
-    for source_id, label, principals, roles in _SOURCE_IDENTITY_SPEC:
+    for source_id, label, principals, roles in identity_spec:
         if not set(roles) <= set(role_rows) & set(duty_rows):
             raise AuthorityDeniedError(
                 ReasonCode.SOURCE_AGENT_ID_UNMAPPED,
@@ -1295,6 +1306,47 @@ def build_identity_compatibility_map(
             terminal_mapping_state=IDENTITY_MAPPING_UNMAPPED,
         )
     return AgentIdentityCompatibilityMapV1(bindings)
+
+
+@dataclass(frozen=True, slots=True)
+class LLMScoutAgentBindingV1:
+    """AGENT-ORCH1's read-only profile for the model watch and owner handoff."""
+
+    principal: AgentPrincipalBindingV1
+    escalation: AgentPrincipalBindingV1
+    manifest_version: str
+    lane: str = "NEARLINE"
+    host_profile: str = "HOST_NEARLINE_01"
+    quantum_requirement_mode: str = "CLASSICAL_ONLY"
+    selection_mode: str = "RESEARCH_SWEEP_ONLY"
+    decision_family: str = "LLM_EVALUATION_AND_REFRESH_RECOMMENDATION"
+    input_classes: tuple[str, ...] = ("MODEL_EVAL_CORPUS", "HOST_MANIFEST", "RUNTIME_PROFILE", "BENCHMARK_RECEIPT")
+    allowed_operations: tuple[str, ...] = ("record_scout", "shortlist", "preview", "record_no_change")
+    output_classes: tuple[str, ...] = ("BENCHMARK_CARD", "REFRESH_PROPOSAL", "HOST_FIT_RECOMMENDATION", "NO_CHANGE")
+    external_access: str = "ADMITTED_METADATA_VIA_CONTROLLED_RESEARCH_GATEWAY"
+    runtime_profile_change_handoff: tuple[str, ...] = ("AGENT_NL_05", "OWNER_REVIEW")
+    failover: str = "RETAIN_INCUMBENT_OR_DETERMINISTIC_NO_LLM"
+    direct_provider_calls: int = 0
+    direct_network_calls: int = 0
+    public_inbound: bool = False
+    production_slot_writes: int = 0
+
+    @property
+    def source_agent_id(self) -> str:
+        return self.principal.source_agent_id
+
+
+def resolve_lp07_scout_binding_v1() -> LLMScoutAgentBindingV1:
+    """Resolve both ends of the research handoff from the incumbent AGENT-ORCH1 roster."""
+    snapshot = AgentOrchService().load_policy_snapshot()
+    packager = next(row for row in _SOURCE_IDENTITY_SPEC if row[0] == "AGENT_NL_05")
+    scout = ("AGENT_NL_06", "LLM Benchmark / Refresh Agent", ("research_agent",), ("SCOUT_AGENT",))
+    crosswalk = _build_identity_crosswalk(snapshot, (scout, packager), None, None)
+    principal = crosswalk.resolve(scout[0])
+    escalation = crosswalk.resolve(packager[0])
+    if not {"research", "propose"} <= set(principal.intersection_scope) or "route" not in escalation.intersection_scope:
+        raise AuthorityDeniedError(ReasonCode.SOURCE_AGENT_ID_UNMAPPED, "model scouting requires the research and owner handoff duties")
+    return LLMScoutAgentBindingV1(principal, escalation, snapshot.manifest_version)
 
 
 _UNIVERSE_LINE = re.compile(

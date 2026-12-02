@@ -17,6 +17,11 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from tools.independent_validate_qku_computation_control_plane_execution import (
+    _lp07_offline_sqlite_applies_v1,
+    _lp07_offline_sqlite_failures_v1,
+)
+
 FORBIDDEN_NAMES = {
     ".env",
     ".env.local",
@@ -1158,7 +1163,11 @@ _LP03_NATIVE_CTYPES_OWNERS_V1 = {
         '__init__': 'f6e3f93aebe1ff59c5cb42ff6d5d5c5631b5ec6d4060b24f06f4ee49feac3b88',
     }),
     'src/qtt/stage1_prediction_markets/qku_computation_control_plane/persistence.py': ('_EvidenceBoundStoreV1', {
-        '_retain_original_objects_v1': 'a1638eebb5b24e1d77dafb99cef7b42e368a309f6ef4927240b712d2f74a016d',
+        '_retain_original_objects_v1': 'c75e4675d0349289d8c532300f2c0c3330ce4b2694674f65d48628eeba0825c5',
+        '_storage_pinning_api_v1': '4d3dcf382ebe9d4aa3a545bd7e9aa11df735f82c961183b79e58ced5e1c74e32',
+        '_open_original_storage_object_v1': 'e314d7101a0a557176e65a7452b922308db6e19c2c5ae0ff8d26b2e62b9acefe',
+        '_lock_quarantine_storage_journal_v1': 'ca95891f7ffda72b1b0835ef51b0f61a09c81f90634e1e7f8a0d78d8905d955a',
+        '_pin_quarantine_sqlite_objects_v1': '3ae6727e4362305648d519a8aa783248773621b680cbd1ff1324940d659f2ca3',
         '_lock_original_control_store_v1': '4d3e5e1dc1f19a60316727044dbd4a09f77b1cbcdd471e19400123ebfb37a6f6',
     })
 }
@@ -1243,13 +1252,45 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
         "_public_scope_resources_v1": {(_KALSHI_FEE_NATIVE_OWNER, "SourceUseAuthorityV1." + name)
                                         for name in ("prepare_action_v1", "_commit_verified_action_v1", "_bind_public_operational_inputs_v1")},
     }
+    persistence = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/persistence.py"
+    quarantine = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_artifact_manager.py"
+    sqlite_owner = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/sqlite_reference.py"
+    storage_pin = "_EvidenceBoundStoreV1._pin_quarantine_sqlite_objects_v1"
+    storage_retain = "_EvidenceBoundStoreV1._retain_original_objects_v1"
+    storage_callers = {
+        "_storage_pinning_api_v1": {(persistence, storage_pin), (persistence, storage_retain)},
+        "_open_original_storage_object_v1": {(persistence, storage_pin), (persistence, storage_retain)},
+        "_lock_quarantine_storage_journal_v1": {(persistence, storage_pin)},
+        "_pin_quarantine_sqlite_objects_v1": {(quarantine, "_pin_paths")},
+        "_issue_quarantine_storage_pins_v1": {(persistence, storage_pin), (quarantine, "_pin_paths")},
+        "_expire_quarantine_storage_pins_v1": {(persistence, storage_pin), (quarantine, "_pin_paths")},
+        "assert_pins_v1": {(sqlite_owner, "SQLiteReferenceAdapterV1._offline_llm_store_v1")},
+    }
+    pin_lifetime_calls = {
+        "_issue_quarantine_storage_pins_v1": 0,
+        "_expire_quarantine_storage_pins_v1": 0,
+    }
     lp03_ctypes = _lp03_native_ctypes_nodes_v1(relpath, tree)
+    exact_storage_nodes = lp03_ctypes
+    if relpath in {persistence, quarantine}:
+        storage_node_name, storage_hash = (
+            ("_QuarantineStoragePinsV1", "ce54b7c3f4cb4f4165eb22bb833bc0b496820b0022de463ec4d577bf51dba204")
+            if relpath == persistence else
+            ("_pin_paths", "be1e12d39d9f7b13f1341153703de3baef4da5f4dc58cb4acc28e2c9efcf79e4")
+        )
+        owners = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+                  and node.name == storage_node_name]
+        if len(owners) != 1 or sha256(ast.dump(owners[0], include_attributes=False).encode("utf-8")).hexdigest() != storage_hash:
+            failures.append("SQLITE_NATIVE_PIN_OWNER:" + storage_node_name)
+        elif relpath == quarantine:
+            exact_storage_nodes = frozenset(id(child) for child in ast.walk(owners[0]))
     loader_count = 0
     entry_calls = []
     for node, owner in located:
         if relpath.startswith("src/"):
             protected_callable = (node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None)
-            if protected_callable in {*helper_callers, *public_callers, "run_owner_source_use_local_v1", "_start_native_operation_v1"}:
+            if protected_callable in {*helper_callers, *public_callers, *storage_callers,
+                                      "run_owner_source_use_local_v1", "_start_native_operation_v1"}:
                 parent = parents.get(id(node))
                 if not (isinstance(parent, ast.Call) and parent.func is node):
                     failures.append("SOURCE_USE_NATIVE_CALLABLE_REFERENCE:" + protected_callable)
@@ -1269,6 +1310,10 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
                 alias.name in public_callers and alias.asname is not None for alias in node.names
             ):
                 failures.append("PUBLIC_DATA_NATIVE_HELPER_ALIAS")
+            if relpath.startswith("src/") and isinstance(node, ast.ImportFrom) and any(
+                alias.name in storage_callers and alias.asname is not None for alias in node.names
+            ):
+                failures.append("SQLITE_NATIVE_PIN_HELPER_ALIAS")
             if relpath.startswith("src/") and isinstance(node, ast.ImportFrom) and node.module == "ctypes" and any(
                     alias.name in {"WinDLL", "CDLL", "OleDLL", "PyDLL", "windll", "cdll"} for alias in node.names):
                 failures.append("SOURCE_USE_NATIVE_LOADER_ALIAS")
@@ -1308,6 +1353,13 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
             leaf = name.rsplit(".", 1)[-1]
             if leaf in helper_callers and (native, owner) not in helper_callers[leaf]:
                 failures.append("SOURCE_USE_NATIVE_CALLER:" + leaf)
+            if leaf in storage_callers and (
+                (relpath, owner) not in storage_callers[leaf]
+                or relpath in {persistence, quarantine} and id(node) not in exact_storage_nodes
+            ):
+                failures.append("SQLITE_NATIVE_PIN_CALLER:" + leaf)
+            if leaf in pin_lifetime_calls and relpath in {persistence, quarantine}:
+                pin_lifetime_calls[leaf] += 1
             if leaf in public_callers and (relpath, owner) not in public_callers[leaf]:
                 failures.append("PUBLIC_DATA_NATIVE_CALLER:" + leaf)
             if leaf == "_start_native_operation_v1" and not (controller and owner in {
@@ -1315,6 +1367,10 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
                     "OwnerSourceUseControllerV1._begin_enrollment_v1",
                     "OwnerSourceUseControllerV1._complete_enrollment_v1"}):
                 failures.append("SOURCE_USE_NATIVE_CALLER:" + leaf)
+    if relpath in {persistence, quarantine}:
+        for leaf, count in pin_lifetime_calls.items():
+            if count != 1:
+                failures.append("SQLITE_NATIVE_PIN_LIFETIME_COUNT:" + leaf)
     if native and (loader_count != 6 or sorted(calls) != sorted(_SOURCE_USE_NATIVE_CALLS)):
         failures.append("SOURCE_USE_NATIVE_EXACT_CALL_SITES")
     if native and len(entry_calls) != 1:
@@ -1481,6 +1537,8 @@ def _scan_python_content(path: pathlib.Path, text: str, enabled_flags: list[str]
     admitted = admitted | kalshi_admitted | public_admitted
     admission_failures = admission_failures + kalshi_failures + public_failures
     admission_failures += source_use_native_contract_v1(path.as_posix(), tree)
+    if _lp07_offline_sqlite_applies_v1(path.as_posix(), text):
+        admission_failures += _lp07_offline_sqlite_failures_v1(path.as_posix(), tree)
     offline_parity, parity_failures = (
         _lp04_offline_parity_calls(path.as_posix(), tree) if "forbid_neural_inference" in enabled_flags
         else (frozenset(), ())

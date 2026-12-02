@@ -2577,6 +2577,16 @@ def test_s1_launch_graph_scope_is_exactly_owned_and_fail_closed() -> None:
         assert not registry.is_pr_scoped_changed_path_allowed(lp06, path)
     for branch in (lp05, lp06.upper(), lp06 + "-copy"):
         assert not registry.is_pr_scoped_changed_path_allowed(branch, portfolio)
+    lp07 = "s1-lp07-grounded-llm"
+    for path in registry.S1_LP07_GROUNDED_LLM_ALLOWED_EXACT_PATHS:
+        decision = registry.explain_pr_scope_decision("refs/heads/" + lp07, path)
+        assert decision["allowed"] and decision["matched_rule"] == "exact:" + path
+        assert not registry.is_pr_scoped_changed_path_allowed(lp07, path + ".copy")
+    for path in registry.S1_LP07_MODEL_INTELLIGENCE_PATHS:
+        for branch in (lp06, lp07.upper(), lp07 + "-copy"):
+            assert not registry.is_pr_scoped_changed_path_allowed(branch, path)
+    for path in (portfolio, ".github/workflows/qtt_validation.yml", "tools/run_validation_gates.py"):
+        assert not registry.is_pr_scoped_changed_path_allowed(lp07, path)
     allowed = registry.explain_pr_scope_decision(lp03, report_path)
     denied = registry.explain_pr_scope_decision(lp03, report_path + ".copy")
     assert allowed["allowed"] and not denied["allowed"]

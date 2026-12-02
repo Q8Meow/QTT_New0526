@@ -23,11 +23,46 @@ from tools.ci_branch_context import (
     S1_LP04_PROBABILITY_MODEL_BRANCH,
     S1_LP05_EXECUTION_SCIENCE_BRANCH,
     S1_LP06_PORTFOLIO_ECONOMICS_BRANCH,
+    S1_LP07_GROUNDED_LLM_BRANCH,
     S1_LAUNCH_GRAPH_IMPLEMENTATION_BRANCH,
     S1_PIT_DATA_PHASE_A_01_IMPLEMENTATION_BRANCH,
     S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH,
 )
 
+
+S1_LP07_MODEL_INTELLIGENCE_PATHS = (
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_model_intelligence.py",
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_artifact_manager.py",
+)
+S1_LP07_GROUNDED_LLM_ALLOWED_EXACT_PATHS = frozenset(
+    {
+        *S1_LP07_MODEL_INTELLIGENCE_PATHS,
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/agent_policy.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/persistence.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/receipts.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/sqlite_reference.py",
+        "src/qtt/service/pr169_svc1_resolvers.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_model_risk_llm_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_b/test_service_operations.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/security/test_threat_model_completeness.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/architecture/test_repository_file_closure.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/operations/test_runtime_topology.py",
+        "docs/master_plan/generated/PR152_GrandGlobalDebugLogicalConsistencyAuditEntireQTTRepo.report.json",
+        "tests/tools/test_changed_area_validation_router.py",
+        "tests/tools/test_ci_branch_context.py",
+        "tests/tools/test_validation_inventory.py",
+        "tests/tools/test_validation_scope_registry.py",
+        "tools/changed_area_validation_router.py",
+        "tools/ci_branch_context.py",
+        "tools/independent_validate_qku_computation_control_plane_architecture.py",
+        "tools/independent_validate_qku_computation_control_plane_execution.py",
+        "tools/independent_validate_qku_computation_control_plane_llm.py",
+        "tools/validate_no_runtime_artifacts.py",
+        "tools/validation_inventory.py",
+        "tools/validation_scope_registry.py",
+    }
+)
 
 S1_LP06_PORTFOLIO_ECONOMICS_PATH = "src/qtt/stage1_prediction_markets/qku_computation_control_plane/portfolio_economics.py"
 S1_LP06_PORTFOLIO_ECONOMICS_ALLOWED_EXACT_PATHS = frozenset(
@@ -3377,6 +3412,16 @@ def explain_pr_scope_decision(branch: str, path: str) -> dict[str, object]:
             "pr_id": None,
             "matched_rule": forbidden_reason,
             "reason": "forbidden_path",
+        }
+    if normalize_branch_context(branch_name) == S1_LP07_GROUNDED_LLM_BRANCH:
+        allowed = normalized in S1_LP07_GROUNDED_LLM_ALLOWED_EXACT_PATHS
+        return {
+            "allowed": allowed,
+            "branch": S1_LP07_GROUNDED_LLM_BRANCH,
+            "normalized_path": normalized,
+            "pr_id": "S1-LP07-GROUNDED-LLM",
+            "matched_rule": f"exact:{normalized}" if allowed else "no_s1_lp07_exact_scope_rule",
+            "reason": "registered_exact_path" if allowed else "path_not_registered_for_pr_scope",
         }
     if normalize_branch_context(branch_name) == S1_LP06_PORTFOLIO_ECONOMICS_BRANCH:
         allowed = normalized in S1_LP06_PORTFOLIO_ECONOMICS_ALLOWED_EXACT_PATHS
