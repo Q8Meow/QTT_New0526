@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 from threading import Barrier, Thread
 
+import pytest
+
 from src.qtt.stage1_prediction_markets.qku_computation_control_plane.agent_policy import (
     EXPLICIT_ABSENCE,
     NO_EFFECT_PROFILE_REF,
@@ -691,7 +693,7 @@ def _assert_lp03_cold_native_archive_v1(tmp_path, case):
         for adapter in reversed(adapters):adapter.close()
 
 
-def test_input_lock_and_lane_contract_matrix(tmp_path: Path) -> None:
+def _check_input_lock_ownership_and_expiry(tmp_path: Path) -> None:
     import src.qtt.stage1_prediction_markets.qku_computation_control_plane as public
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.cohort_compiler import ReplayPaperCohortCompilerV1
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_lock import ImmutableReplayPaperInputLockV1
@@ -734,6 +736,9 @@ def test_input_lock_and_lane_contract_matrix(tmp_path: Path) -> None:
     binding_expiry_root = tmp_path / "binding_expiry"
     binding_expiry_root.mkdir()
     _assert_lp03_authorization_data_contract(binding_expiry_root, binding_return_expiry_only=True)
+
+
+def _check_input_lock_execution_and_calibration(tmp_path: Path) -> None:
     for queue_cut in (None, "queue_ack_1ns"):
         queue_root = tmp_path / ("queue_original" if queue_cut is None else queue_cut)
         queue_root.mkdir()
@@ -766,6 +771,9 @@ def test_input_lock_and_lane_contract_matrix(tmp_path: Path) -> None:
     calibration_failure_root = tmp_path / "calibration_review_exhaustion"
     calibration_failure_root.mkdir()
     _assert_lp03_authorization_data_contract(calibration_failure_root, selected_math="MATH-10", review_cut="cumulative_serialization")
+
+
+def _check_input_lock_market_data_and_cases(tmp_path: Path) -> None:
     log_loss_root = tmp_path / "log_loss_original_sources"
     log_loss_root.mkdir()
     _assert_lp03_authorization_data_contract(log_loss_root, selected_math="MATH-09")
@@ -806,6 +814,18 @@ def test_input_lock_and_lane_contract_matrix(tmp_path: Path) -> None:
     assert len(lock.parameter_value_refs) == 3096
     assert type(_lane()) is ReplayResultContractV1
     assert type(_lane(PaperResultContractV1)) is PaperResultContractV1
+
+
+@pytest.mark.parametrize(
+    "check",
+    (
+        pytest.param(_check_input_lock_ownership_and_expiry, id="input-1"),
+        pytest.param(_check_input_lock_execution_and_calibration, id="input-2"),
+        pytest.param(_check_input_lock_market_data_and_cases, id="input-3"),
+    ),
+)
+def test_input_lock_and_lane_contract_matrix(tmp_path: Path, check: Callable[[Path], None]) -> None:
+    check(tmp_path)
 
 
 # Successful fixture variants that perform the ordinary independent review
@@ -17319,7 +17339,7 @@ def test_divergence_and_evidence_identity_matrix() -> None:
         required_scope_proof_denial=str(denied.value))))
 
 
-def test_independent_review_and_no_effect_matrix(tmp_path: Path) -> None:
+def _check_independent_review_execution_and_analytics(tmp_path: Path) -> None:
     for math_id, case in (("MATH-35", None), ("MATH-35", "fee_family"), ("MATH-35", "fee_policy"), ("MATH-32", None),
                           ("MATH-33", None), ("MATH-38", None), ("MATH-40", None),
                           ("MATH-45", None), ("MATH-45", "gate_tie"), ("MATH-33", "sell_zero"),
@@ -17337,6 +17357,9 @@ def test_independent_review_and_no_effect_matrix(tmp_path: Path) -> None:
         root = tmp_path / (math_id + "_original_point")
         root.mkdir()
         _assert_lp03_authorization_data_contract(root, selected_math=math_id)
+
+
+def _check_independent_review_estimators_and_cashflow(tmp_path: Path) -> None:
     for dr_case in (None, "missing_assumption", "unequal_groups", "outcome_leak", "unknown_group_bound"):
         root = tmp_path/("DR_"+(dr_case or "original"))
         root.mkdir()
@@ -17359,6 +17382,9 @@ def test_independent_review_and_no_effect_matrix(tmp_path: Path) -> None:
             root=tmp_path/("cashflow_"+math_id+("_"+cut if cut else "_original"))
             root.mkdir()
             _assert_lp03_authorization_data_contract(root,selected_math=math_id,review_cut=cut)
+
+
+def _check_independent_review_no_effect_and_bootstrap(tmp_path: Path) -> None:
     edge_failure_root = tmp_path / "edge_native_finish_failure"
     edge_failure_root.mkdir()
     _assert_lp03_authorization_data_contract(edge_failure_root, selected_math="MATH-02", edge_native_failure=True)
@@ -17387,6 +17413,18 @@ def test_independent_review_and_no_effect_matrix(tmp_path: Path) -> None:
     spa_failure_root = tmp_path / "spa_review_exhaustion"
     spa_failure_root.mkdir()
     _assert_lp03_authorization_data_contract(spa_failure_root, selected_math="MATH-16", review_cut="cumulative_serialization")
+
+
+@pytest.mark.parametrize(
+    "check",
+    (
+        pytest.param(_check_independent_review_execution_and_analytics, id="review-1"),
+        pytest.param(_check_independent_review_estimators_and_cashflow, id="review-2"),
+        pytest.param(_check_independent_review_no_effect_and_bootstrap, id="review-3"),
+    ),
+)
+def test_independent_review_and_no_effect_matrix(tmp_path: Path, check: Callable[[Path], None]) -> None:
+    check(tmp_path)
 
 
 _TRACEPARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"

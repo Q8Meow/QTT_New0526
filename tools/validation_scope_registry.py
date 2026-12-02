@@ -2196,6 +2196,7 @@ _PR169_VAL1_ALLOWED_EXACT_PATHS = frozenset(
         "docs/master_plan/generated/pr169_val1/shards.report.json",
         "docs/master_plan/generated/pr169_val1/timing.report.json",
         "tests/fail_closed/test_run_validation_gates.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_replay_paper_evidence_matrix.py",
         "tests/tools/test_qtt_validation_workflow_matrix.py",
         "tests/tools/test_validation_inventory.py",
         "tests/tools/test_validation_readability_guard.py",

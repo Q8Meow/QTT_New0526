@@ -4717,6 +4717,101 @@ def test_runner_splits_pytest_shard_8_residual_tests_deterministically():
     )
 
 
+def test_runner_projects_qku_tests_onto_existing_hosted_phases(monkeypatch):
+    validation_dir = Path("validation-dir")
+    basetemp = Path("pytest-basetemp")
+    logical = {
+        record["phase"]: record["commands"]
+        for record in runner.build_phase_manifest(validation_dir, basetemp)
+    }
+    expected_hosts = {
+        "fast-preflight": "qku-review-3",
+        "deterministic-validators-a": "qku-input-2",
+        "deterministic-validators-c": "qku-review-1",
+        "pytest-shard-1": "qku-review-2",
+        "pytest-shard-2": "qku-input-1",
+        "pytest-shard-6": "qku-remainder",
+        "post-validation": "qku-input-3",
+    }
+    matrix_file = (
+        f"{runner.ST12A_TEST_ROOT}/tranche_f/test_replay_paper_evidence_matrix.py"
+    )
+    expected_nodes = {
+        f"qku-{group}": f"{matrix_file}::{test_name}[{group}]"
+        for prefix, test_name in (
+            ("input", "test_input_lock_and_lane_contract_matrix"),
+            ("review", "test_independent_review_and_no_effect_matrix"),
+        )
+        for group in (f"{prefix}-{index}" for index in (1, 2, 3))
+    }
+    assert runner.QKU_HOST_PHASE_SCOPES == expected_hosts
+    assert runner.QKU_SCOPE_NODE_IDS == expected_nodes
+
+    shard8 = "pytest-shard-8"
+    assert len(logical[shard8]) == 20
+    original_root = logical[shard8][-1]
+    assert runner._pytest_path_args(original_root) == (runner.ST12A_TEST_ROOT,)
+    physical = {
+        phase: runner.project_hosted_qku_partition(phase, commands, basetemp)
+        for phase, commands in logical.items()
+    }
+    assert tuple(physical) == tuple(logical) == runner.ORDERED_PHASES
+    assert physical[shard8] == logical[shard8][:-1]
+    assert sum(map(len, physical.values())) == sum(map(len, logical.values())) + 6
+
+    helper = str(Path("tools") / runner.PYTEST_FRESH_BASETEMP_SCRIPT)
+    for phase, commands in physical.items():
+        if phase == shard8:
+            continue
+        if phase not in expected_hosts:
+            assert commands == logical[phase]
+            continue
+        scope = expected_hosts[phase]
+        if scope == "qku-remainder":
+            selector = runner.ST12A_TEST_ROOT
+            deselections = [f"--deselect={node}" for node in expected_nodes.values()]
+        else:
+            selector = expected_nodes[scope]
+            deselections = []
+        assert commands[:-1] == logical[phase]
+        assert commands[-1] == [
+            sys.executable,
+            helper,
+            selector,
+            "-q",
+            *deselections,
+            runner.PYTEST_DURATIONS_ARG,
+            "--import-mode=importlib",
+            "-rap",
+            "--basetemp",
+            str(basetemp),
+        ]
+        assert runner.qku_pytest_command_scope(commands[-1]) == scope
+
+    host = "pytest-shard-6"
+    hosted_command = physical[host][-1]
+    for phase, commands, failure in (
+        (shard8, physical[shard8], "missing, duplicated, or out of order"),
+        (shard8, [*logical[shard8], original_root], "missing, duplicated, or out of order"),
+        (host, [*logical[host], original_root], "appears outside pytest-shard-8"),
+        (host, [*logical[host], hosted_command], "already appears"),
+    ):
+        with pytest.raises(ValueError, match=failure):
+            runner.project_hosted_qku_partition(phase, commands, basetemp)
+
+    missing_host = dict(expected_hosts)
+    del missing_host[host]
+    for invalid_roster in (
+        missing_host,
+        {**expected_hosts, host: expected_hosts["post-validation"]},
+        {**missing_host, shard8: expected_hosts[host]},
+    ):
+        with monkeypatch.context() as roster_patch:
+            roster_patch.setattr(runner, "QKU_HOST_PHASE_SCOPES", invalid_roster)
+            with pytest.raises(ValueError, match="partition roster"):
+                runner.project_hosted_qku_partition(shard8, logical[shard8], basetemp)
+
+
 def test_runner_commands_use_sys_executable(monkeypatch):
     python_executable = r"C:\repo\.venv\Scripts\python.exe"
     monkeypatch.setattr(runner.sys, "executable", python_executable)
@@ -12403,6 +12498,154 @@ def test_runner_returns_zero_when_all_mocked_commands_pass(monkeypatch, capsys, 
     assert completion_receipts[-1].command_count_completed == provenance_counts[0]
 
 
+def test_runner_hosted_qku_projection_preserves_routing_and_cleanup(
+    monkeypatch, tmp_path, capsys,
+):
+    _clear_branch_context_env(monkeypatch)
+    for name, value in {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_HEAD_REF": "feature/unregistered-validation-context",
+        "GITHUB_JOB": "validation",
+        "GITHUB_REPOSITORY": "synthetic/qtt",
+        "GITHUB_RUN_ID": "101",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_WORKFLOW_REF": "synthetic/qtt/.github/workflows/qtt_validation.yml@refs/pull/1/merge",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("QTT_FORCE_FULL_VALIDATION", raising=False)
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    process_parent = tmp_path / "runs"
+    process_parent.mkdir()
+    sentinel = process_parent / "keep.txt"
+    sentinel.write_text("owned by a different run", encoding="utf-8")
+    monkeypatch.setattr(runner, "_repo_root", lambda: repo_root)
+    monkeypatch.setattr(
+        runner, "resolve_validation_run_paths", reliability.resolve_validation_run_paths,
+    )
+    monkeypatch.setattr(
+        runner, "cleanup_validation_run", reliability.cleanup_validation_run,
+    )
+    monkeypatch.setattr(
+        runner, "_projected_validation_relative_paths",
+        lambda _phase: ("command-1.stdout.bin",),
+    )
+    completion_receipts = []
+    cleanup_receipts = []
+    monkeypatch.setattr(
+        reliability, "atomic_write_json",
+        lambda path, payload: cleanup_receipts.append((path, payload)),
+    )
+    monkeypatch.setattr(
+        runner, "atomic_write_json",
+        lambda path, payload: completion_receipts.append(payload)
+        if path.name == "completion.json"
+        else None,
+    )
+    monkeypatch.setattr(
+        runner, "_routed_generated_output_currentness_failures", lambda *_args: (),
+    )
+
+    seen = []
+
+    def fake_run(command, **kwargs):
+        if command[0] == "git":
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        seen.append(command)
+        if runner.qku_pytest_command_scope(command) == "qku-review-3":
+            assert kwargs["timeout"] == 14400
+            (Path(command[-1]) / "owned-test-output").write_bytes(b"temporary")
+            return SimpleNamespace(returncode=23, stdout="", stderr="")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=_st12h_mock_terminal_output(command),
+            stderr="",
+        )
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    phase = runner.FAST_PREFLIGHT_PHASE
+    report = tmp_path / "router.json"
+    argv = [
+        "--phase", phase,
+        "--router-report", str(report),
+        "--process-root", str(process_parent),
+        "--hosted-qku-partition",
+    ]
+    assert runner.main(argv) == 2
+    assert "requires a Windows validation workflow phase" in capsys.readouterr().err
+    assert seen == []
+    assert not report.exists()
+
+    monkeypatch.setenv("GITHUB_JOB", "validation_shards")
+    assert runner._hosted_qku_partition_context_active() is (os.name == "nt")
+    if os.name != "nt":
+        monkeypatch.setattr(runner, "_hosted_qku_partition_context_active", lambda: True)
+    assert runner.main([*argv, "--changed-file", "tools/run_validation_gates.py"]) == 23
+    full_report = json.loads(report.read_text(encoding="utf-8"))
+    assert full_report["full_validation_required"] is True
+    assert full_report["hosted_qku_partition"] == {
+        "schema_version": 1,
+        "enabled": True,
+        "scope": "qku-review-3",
+        "removed_logical_qku_root": False,
+        "logical_command_count": len(runner.build_fast_preflight_commands()),
+        "physical_command_count": len(seen),
+    }
+    assert len(seen) == len(runner.build_fast_preflight_commands()) + 1
+    assert runner.qku_pytest_command_scope(seen[-1]) == "qku-review-3"
+    assert not any(runner.qku_pytest_command_scope(command) for command in seen[:-1])
+    assert runner.SUCCESS_MARKER not in capsys.readouterr().out
+    full_receipt = completion_receipts[-1]
+    assert full_receipt.command_count_planned == full_receipt.command_count_completed == len(seen)
+    assert full_receipt.terminal_native_exit_code == 23
+    assert full_receipt.final_state == "FAIL"
+
+    seen.clear()
+    reduced_path = (
+        "src/qtt/stage1_prediction_markets/"
+        "pr165_c_replay_paper_memory_consumer_integration/paths.py"
+    )
+    assert runner.main([*argv, "--changed-file", reduced_path]) == 0
+    reduced_report = json.loads(report.read_text(encoding="utf-8"))
+    assert reduced_report["full_validation_required"] is False
+    assert reduced_report["hosted_qku_partition"] == {
+        "schema_version": 1,
+        "enabled": False,
+        "scope": None,
+        "removed_logical_qku_root": False,
+        "logical_command_count": len(seen),
+        "physical_command_count": len(seen),
+    }
+    assert seen
+    assert not any(runner.qku_pytest_command_scope(command) for command in seen)
+    assert runner.SUCCESS_MARKER in capsys.readouterr().out
+
+    seen.clear()
+    unowned = "docs/master_plan/generated/UnownedGeneratedReport.report.json"
+    assert runner.main([*argv, "--changed-file", unowned]) == 2
+    blocked_report = json.loads(report.read_text(encoding="utf-8"))
+    assert blocked_report["fail_closed_reasons"] == [f"GENERATED_REPORT_OWNER_MISSING: {unowned}"]
+    assert seen == []
+    assert runner.SUCCESS_MARKER not in capsys.readouterr().out
+
+    assert len(cleanup_receipts) == len(completion_receipts) == 4
+    for (cleanup_report, payload), completion in zip(
+        cleanup_receipts, completion_receipts, strict=True,
+    ):
+        assert cleanup_report.name == "cleanup.json"
+        assert cleanup_report.parent == process_parent / f"{completion.run_id}.evidence"
+        assert payload["run_id"] == completion.run_id
+        assert payload["cleanup_state"] == "PASS_REMOVED_EXACT_RUN_ROOT"
+        assert payload["parent_preserved"] is True
+        target = Path(payload["cleanup_target"])
+        assert target.parent == process_parent
+        assert not target.exists()
+        assert cleanup_report.parent.is_dir()
+    assert sentinel.read_text(encoding="utf-8") == "owned by a different run"
+
+
 def test_runner_sets_run_local_no_runtime_scan_cache_env(monkeypatch):
     _clear_branch_context_env(monkeypatch)
     monkeypatch.delenv(runner.NO_RUNTIME_ARTIFACT_SCAN_CACHE_ENV, raising=False)
@@ -12937,7 +13180,8 @@ def test_github_workflow_splits_validation_into_parallel_phase_jobs():
     shard_block = _workflow_job_block(workflow, "validation_shards")
 
     assert (
-        "    timeout-minutes: ${{ matrix.phase == 'pytest-shard-8' && 300 || 90 }}\n"
+        "    timeout-minutes: ${{ (matrix.phase == 'pytest-shard-8' || matrix.qku) "
+        "&& 300 || 90 }}\n"
         in shard_block
     )
     assert shard_block.count("timeout-minutes:") == 2
@@ -12974,12 +13218,21 @@ def test_github_workflow_splits_validation_into_parallel_phase_jobs():
     assert "          python -m pip install pytest==9.1.1\n" in shard_block
     for phase in runner.ORDERED_PHASES:
         assert f"          - phase: {phase}\n" in shard_block
+    qku_hosts = set(re.findall(
+        r"^          - phase: ([\w-]+)\n            group: [\w-]+\n            qku: true$",
+        shard_block,
+        re.MULTILINE,
+    ))
+    assert qku_hosts == set(runner.QKU_HOST_PHASE_SCOPES)
+    assert shard_block.count("            qku: true\n") == len(qku_hosts)
     assert "          - phase: deterministic-validators\n" not in shard_block
     assert "--phase ${{ matrix.phase }}" in shard_block
+    assert shard_block.count("--hosted-qku-partition") == 1
     assert "--timing-report .tmp/qtt-validation-timing/${{ matrix.phase }}.json" in shard_block
     assert "--router-report .tmp/qtt-validation-router/${{ matrix.phase }}.json" in shard_block
     assert "uses: actions/upload-artifact@v4" in shard_block
     assert "validation-timing-${{ matrix.phase }}" in shard_block
+    assert "path: ${{ runner.temp }}/qtt-validation-timing/${{ matrix.phase }}" in shard_block
     assert "validation-router-${{ matrix.phase }}" in shard_block
     assert shard_block.count("if: ${{ always() }}") >= 2
     assert "Run canonical validation gates" not in workflow
@@ -13166,6 +13419,31 @@ def _assert_path_projection_contract(monkeypatch, tmp_path: Path) -> None:
     assert runner._st12h_command_contract(
         exact_qku, owned_pytest_basetemp=Path("relative/p"),
     ) == (1200, ())
+    for scope in (runner.QKU_REMAINDER_SCOPE, *runner.QKU_SCOPE_NODE_IDS):
+        selected = runner.build_qku_pytest_command(scope, owned_basetemp)
+        assert runner.qku_pytest_command_scope(selected) == scope
+        assert runner._st12h_command_contract(
+            selected, owned_pytest_basetemp=owned_basetemp,
+        ) == (14400, ())
+        assert runner._st12h_command_contract(selected) != (14400, ())
+        for amended in (
+            [*selected[:2], runner.ST12A_TEST_ROOT, *selected[2:]],
+            [*selected[:3], "-k", "selected", *selected[3:]],
+            [*selected[:3], "--deselect=tests/unplanned.py", *selected[3:]],
+            [part for part in selected if part != "--import-mode=importlib"],
+            [part for part in selected if part != "-rap"],
+        ):
+            assert runner.qku_pytest_command_scope(amended) is None
+            assert runner._st12h_command_contract(
+                amended, owned_pytest_basetemp=owned_basetemp,
+            ) != (14400, ())
+        for unowned in (
+            ["another-python", *selected[1:]],
+            [*selected[:-1], str(owned_basetemp.parent / "unowned")],
+        ):
+            assert runner._st12h_command_contract(
+                unowned, owned_pytest_basetemp=owned_basetemp,
+            ) != (14400, ())
     assert runner.ST12H_MAX_CONCURRENT_VALIDATION_PROCESSES == 1
     assert runner.ST12H_AUTOMATIC_FULL_CAMPAIGN_RETRIES == 0
     assert runner.ST12H_MAX_FULL_LOCAL_CAMPAIGNS_PER_TRACKED_STATE == 1
