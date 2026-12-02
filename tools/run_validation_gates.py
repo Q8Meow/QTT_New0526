@@ -318,6 +318,25 @@ PR167_TEST_ROOT = (
 ST12A_TEST_ROOT = (
     "tests/stage1_prediction_markets/qku_computation_control_plane"
 )
+QKU_REMAINDER_SCOPE = "qku-remainder"
+QKU_REPLAY_PAPER_TEST_FILE = f"{ST12A_TEST_ROOT}/tranche_f/test_replay_paper_evidence_matrix.py"
+QKU_SCOPE_NODE_IDS = {
+    f"qku-{group}": f"{QKU_REPLAY_PAPER_TEST_FILE}::{test_name}[{group}]"
+    for test_name, groups in (
+        ("test_input_lock_and_lane_contract_matrix", ("input-1", "input-2", "input-3")),
+        ("test_independent_review_and_no_effect_matrix", ("review-1", "review-2", "review-3")),
+    )
+    for group in groups
+}
+QKU_HOST_PHASE_SCOPES = {
+    "fast-preflight": "qku-review-3",
+    "deterministic-validators-a": "qku-input-2",
+    "deterministic-validators-c": "qku-review-1",
+    "pytest-shard-1": "qku-review-2",
+    "pytest-shard-2": "qku-input-1",
+    "pytest-shard-6": QKU_REMAINDER_SCOPE,
+    "post-validation": "qku-input-3",
+}
 ST12H_TEST_MODULE = (
     "tests/stage1_prediction_markets/qku_computation_control_plane/"
     "tranche_h/test_contract_matrix.py"
@@ -1620,8 +1639,15 @@ def _st12h_command_contract(
     *,
     owned_pytest_basetemp: pathlib.Path | None = None,
 ) -> tuple[int, tuple[str, ...]] | None:
-    if _is_exact_complete_qku_deadline_command(
-        command, owned_pytest_basetemp=owned_pytest_basetemp
+    if (
+        _is_exact_complete_qku_deadline_command(command, owned_pytest_basetemp=owned_pytest_basetemp)
+        or (
+            owned_pytest_basetemp is not None
+            and owned_pytest_basetemp.is_absolute()
+            and qku_pytest_command_scope(command) is not None
+            and _normal_repo_path_text(command[0]) == _normal_repo_path_text(sys.executable)
+            and _normal_repo_path_text(command[-1]) == _normal_repo_path_text(owned_pytest_basetemp)
+        )
     ):
         return 14400, ()
     script_name = _command_script_name(command)
@@ -6160,6 +6186,85 @@ def _build_pytest_command(
     return built
 
 
+def build_qku_pytest_command(scope: str, pytest_basetemp: pathlib.Path | str) -> list[str]:
+    """Build one concrete member of the hosted QKU test partition."""
+    if scope == QKU_REMAINDER_SCOPE:
+        selector = ST12A_TEST_ROOT
+        deselections = tuple(f"--deselect={node}" for node in QKU_SCOPE_NODE_IDS.values())
+    else:
+        selector = QKU_SCOPE_NODE_IDS[scope]
+        deselections = ()
+    return [
+        sys.executable,
+        _path("tools", PYTEST_FRESH_BASETEMP_SCRIPT),
+        selector,
+        "-q",
+        *deselections,
+        PYTEST_DURATIONS_ARG,
+        _QKU_ROOT_PYTEST_IMPORT_MODE_ARG,
+        "-rap",
+        "--basetemp",
+        str(pytest_basetemp),
+    ]
+
+
+def qku_pytest_command_scope(command: Sequence[str]) -> str | None:
+    """Identify exact selector flags independent of the host interpreter and run root."""
+    if (
+        len(command) < 4
+        or _normal_repo_path_text(command[1]) != f"tools/{PYTEST_FRESH_BASETEMP_SCRIPT}"
+        or command[-2] != "--basetemp"
+        or not command[-1]
+    ):
+        return None
+    identity = tuple(_normal_repo_path_text(part) for part in command[1:-1])
+    for scope in (QKU_REMAINDER_SCOPE, *QKU_SCOPE_NODE_IDS):
+        expected = build_qku_pytest_command(scope, ".")
+        if identity == tuple(_normal_repo_path_text(part) for part in expected[1:-1]):
+            return scope
+    return None
+
+
+def project_hosted_qku_partition(
+    phase: str,
+    commands: Sequence[Sequence[str]],
+    pytest_basetemp: pathlib.Path | str,
+) -> list[list[str]]:
+    """Place seven physical commands without changing the logical phase register."""
+    scopes = tuple(QKU_HOST_PHASE_SCOPES.values())
+    if (
+        phase not in ORDERED_PHASES
+        or not commands
+        or not QKU_HOST_PHASE_SCOPES.keys() <= set(ORDERED_PHASES)
+        or "pytest-shard-8" in QKU_HOST_PHASE_SCOPES
+        or len(scopes) != len(set(scopes))
+        or set(scopes) != {QKU_REMAINDER_SCOPE, *QKU_SCOPE_NODE_IDS}
+        or len(QKU_SCOPE_NODE_IDS) != len(set(QKU_SCOPE_NODE_IDS.values()))
+    ):
+        raise ValueError("Hosted QKU validation partition roster is incomplete or ambiguous")
+    projected = [list(command) for command in commands]
+    if any(qku_pytest_command_scope(command) is not None for command in projected):
+        raise ValueError("Hosted QKU scope already appears in the logical command plan")
+
+    old_root_indexes = [
+        index
+        for index, command in enumerate(projected)
+        if _is_exact_qku_root_pytest_command(command)
+    ]
+    if phase == "pytest-shard-8":
+        expected_root = build_pytest_shard_commands(phase, pytest_basetemp)[-1]
+        if old_root_indexes != [len(projected) - 1] or projected[-1] != expected_root:
+            raise ValueError("Original QKU test root is missing, duplicated, or out of order")
+        projected.pop()
+    elif old_root_indexes:
+        raise ValueError("Original QKU test root appears outside pytest-shard-8")
+
+    scope = QKU_HOST_PHASE_SCOPES.get(phase)
+    if scope is not None:
+        projected.append(build_qku_pytest_command(scope, pytest_basetemp))
+    return projected
+
+
 def build_pytest_shard_commands(
     phase: str,
     pytest_basetemp: pathlib.Path | str | None = None,
@@ -6921,6 +7026,47 @@ def _write_full_validation_router_report(
     )
 
 
+def _hosted_qku_partition_context_active() -> bool:
+    from tools.ci_branch_context import github_actions_active
+
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    workflow, _, ref = os.environ.get("GITHUB_WORKFLOW_REF", "").partition("@")
+    return (
+        os.name == "nt"
+        and github_actions_active()
+        and os.environ.get("GITHUB_JOB") == "validation_shards"
+        and os.environ.get("GITHUB_EVENT_NAME") in {"pull_request", "push", "workflow_dispatch"}
+        and os.environ.get("GITHUB_RUN_ID", "").isdigit()
+        and os.environ.get("GITHUB_RUN_ATTEMPT", "").isdigit()
+        and bool(repository and ref)
+        and workflow.casefold() == f"{repository}/.github/workflows/qtt_validation.yml".casefold()
+    )
+
+
+def _write_hosted_qku_partition_report(
+    path: pathlib.Path,
+    repo_root: pathlib.Path,
+    *,
+    phase: str,
+    enabled: bool,
+    logical_count: int,
+    physical_count: int,
+) -> None:
+    report_path = path if path.is_absolute() else repo_root / path
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or report.get("full_validation_required") is not enabled:
+        raise ValueError("Hosted QKU projection does not match the validation route")
+    report["hosted_qku_partition"] = {
+        "schema_version": 1,
+        "enabled": enabled,
+        "scope": QKU_HOST_PHASE_SCOPES.get(phase) if enabled else None,
+        "removed_logical_qku_root": enabled and phase == "pytest-shard-8",
+        "logical_command_count": logical_count,
+        "physical_command_count": physical_count,
+    }
+    _write_json_report(report_path, repo_root=repo_root, payload=report)
+
+
 def _current_git_branch(repo_root: pathlib.Path) -> str:
     completed = subprocess.run(
         ["git", "branch", "--show-current"],
@@ -7593,6 +7739,11 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
         type=pathlib.Path,
         help="Optional untracked JSON changed-area router report path.",
     )
+    parser.add_argument(
+        "--hosted-qku-partition",
+        action="store_true",
+        help="Project the complete QKU test command across the hosted Windows validation jobs.",
+    )
     args = parser.parse_args(sys.argv[1:] if argv is None else list(argv))
     active_run_paths = _RUN_COMMANDS_ACTIVE_PATHS
     legacy_test_adapter = _legacy_run_commands_test_adapter_active()
@@ -7600,6 +7751,18 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
         print(
             "ENGVR_SHORT_PROCESS_ROOT_UNAVAILABLE: central run paths were not allocated",
             file=sys.stderr,
+        )
+        return 2
+    if args.hosted_qku_partition and (
+        active_run_paths is None
+        or args.phase not in ORDERED_PHASES
+        or args.router_report is None
+        or not _hosted_qku_partition_context_active()
+    ):
+        print(
+            "Hosted QKU projection requires a Windows validation workflow phase and router report",
+            file=sys.stderr,
+            flush=True,
         )
         return 2
     repo_root = (
@@ -7726,6 +7889,7 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
                 else:
                     effective_changed_files = _ACTIVE_SEMANTIC_CHANGED_PATHS
                 router_result = None
+                full_validation_route = False
                 if _rp5d_r1_local_branch_scope_active(
                     repo_root=repo_root,
                     phase=args.phase,
@@ -7883,6 +8047,7 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
                         for reason in router_result.fail_closed_reasons:
                             print(reason, file=sys.stderr, flush=True)
                         return 2
+                    full_validation_route = router_result.full_validation_required
                     if not router_result.full_validation_required:
                         commands = _filter_commands_for_router_result(
                             commands,
@@ -7890,6 +8055,7 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
                             router_result=router_result,
                         )
                 else:
+                    full_validation_route = True
                     _write_full_validation_router_report(
                         args.router_report,
                         repo_root=repo_root,
@@ -7909,6 +8075,18 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
                         for failure in selected_command_failures:
                             print(failure, file=sys.stderr, flush=True)
                         return 2
+                if args.hosted_qku_partition:
+                    logical_count = len(commands)
+                    if full_validation_route:
+                        commands = project_hosted_qku_partition(args.phase, commands, pytest_temp_dir)
+                    _write_hosted_qku_partition_report(
+                        args.router_report,
+                        repo_root,
+                        phase=args.phase,
+                        enabled=full_validation_route,
+                        logical_count=logical_count,
+                        physical_count=len(commands),
+                    )
                 windows_compileall_root = (
                     repo_root
                     if os.name == "nt"

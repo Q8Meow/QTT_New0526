@@ -1290,6 +1290,7 @@ def test_pr169_agent_orch1_forbidden_paths_fail(path: str) -> None:
         "tests/tools/test_validation_timing_artifacts.py",
         "tests/tools/test_validation_inventory.py",
         "tests/fail_closed/test_run_validation_gates.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_replay_paper_evidence_matrix.py",
     ],
 )
 def test_pr169_val1_allowed_paths_pass_on_real_branch(path: str) -> None:
@@ -1304,6 +1305,7 @@ def test_pr169_val1_allowed_paths_pass_on_real_branch(path: str) -> None:
         "src/qtt/agents/pr169_agent_orch1_resolvers.py",
         "src/qtt/live_connectors/fake.py",
         "docs/master_plan/generated/pr169_val1/future_hint.jsonl",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_replay_paper_evidence_matrix.py.copy",
     ],
 )
 def test_pr169_val1_forbidden_paths_fail(path: str) -> None:

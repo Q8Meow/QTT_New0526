@@ -26,23 +26,28 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: ${{ matrix.phase == 'pytest-shard-8' && 300 || 90 }}
+    timeout-minutes: ${{ (matrix.phase == 'pytest-shard-8' || matrix.qku) && 300 || 90 }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - phase: fast-preflight
             group: fast-preflight
+            qku: true
           - phase: deterministic-validators-a
             group: tools-generated-artifacts-a
+            qku: true
           - phase: deterministic-validators-b
             group: tools-generated-artifacts-b
           - phase: deterministic-validators-c
             group: tools-generated-artifacts-c
+            qku: true
           - phase: pytest-shard-1
             group: tools-core
+            qku: true
           - phase: pytest-shard-2
             group: tools-authority-boundary
+            qku: true
           - phase: pytest-shard-3
             group: pr168-rp-core
           - phase: pytest-shard-4
@@ -51,12 +56,14 @@ jobs:
             group: pr168-rp-quantum
           - phase: pytest-shard-6
             group: pr168-rp-dag-no-orphan
+            qku: true
           - phase: pytest-shard-7
             group: repo-wide-integrity-a
           - phase: pytest-shard-8
             group: repo-wide-integrity-b
           - phase: post-validation
             group: repo-wide-integrity
+            qku: true
 
     steps:
       - name: Check out repository
@@ -94,6 +101,7 @@ jobs:
         run: &validation_shard_command >
           python -B tools/run_validation_gates.py
           --phase ${{ matrix.phase }}
+          --hosted-qku-partition
           --timing-report .tmp/qtt-validation-timing/${{ matrix.phase }}.json
           --router-report .tmp/qtt-validation-router/${{ matrix.phase }}.json
 
@@ -108,12 +116,19 @@ jobs:
           VALIDATION_PHASE: ${{ matrix.phase }}
         run: |
           python -B - <<'PY'
+          import json
           import os
           import re
+          import shutil
+          import sys
           import tempfile
           from collections import Counter
           from pathlib import Path
 
+          from tools import run_validation_gates as runner
+          from tools.validate_pr169_val1 import (
+              record_qku_collection, retain_hosted_native_phase, retain_qku_native_part,
+          )
           from tools.validation_reliability import (
               CommandExecutionReceiptV1, ValidationCompletionReceiptV1, _nested_pytest_command, _read_evidence_json,
               _require_direct_regular_evidence_file, command_receipt_file_indexes,
@@ -121,6 +136,12 @@ jobs:
           )
 
           phase = os.environ["VALIDATION_PHASE"]
+          original_timing = Path(".tmp/qtt-validation-timing") / f"{phase}.json"
+          output = Path(os.environ["RUNNER_TEMP"]) / "qtt-validation-timing" / phase
+          router_path = Path(".tmp/qtt-validation-router") / f"{phase}.json"
+          if original_timing.is_file():
+              output.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(original_timing, output / original_timing.name)
           parents = {Path(os.environ["SystemDrive"] + "/qttv"), Path(tempfile.gettempdir()) / "qttv"}
           matches = []
           for parent in parents:
@@ -136,10 +157,10 @@ jobs:
                       target = Path(paths["cleanup_target"])
                       if target.parent != parent or target != Path(paths["process_root"]):
                           raise SystemExit("Unexpected native cleanup target")
-                      matches.append((directory, record["run_id"], target))
+                      matches.append((directory, record["run_id"], target, paths))
           if len(matches) != 1:
               raise SystemExit("Expected one original evidence directory for this phase")
-          directory, run_id, target = matches[0]
+          directory, run_id, target, paths = matches[0]
           receipt = ValidationCompletionReceiptV1(**_read_evidence_json(directory, "completion.json"))
           validate_published_completion_receipt(directory, receipt)
           cleanup = _read_evidence_json(directory, "cleanup.json")
@@ -165,6 +186,7 @@ jobs:
               raise SystemExit("The published command receipt roster differs from completion")
           nested = list(directory.glob("nested-pytest-*"))
           expected_nested, observed_nested = Counter(), Counter()
+          original_commands, qku_children, qku_streams = [], {}, {}
           sizes = {"stdout": 0, "stderr": 0}
           for folder in (directory, *nested):
               outer = folder == directory
@@ -176,14 +198,21 @@ jobs:
                   cmd = CommandExecutionReceiptV1(**_read_evidence_json(folder, f"command-{index}.json"))
                   terminal = (command_terminal_custody_proven(cmd) if outer else
                               cmd.termination_state == "DELEGATED_TO_AUTHENTICATED_OUTER;PIPES:EOF")
-                  if (not terminal or cmd.run_id != run_id or cmd.command_index != index or cmd.pid is None
+                  if (not terminal or cmd.platform != "nt" or cmd.pid is None or cmd.pid < 1
+                          or cmd.run_id != run_id or cmd.command_index != index
                           or cmd.phase != (phase if outer else "nested-pytest") or Path(cmd.cwd) != Path.cwd()
                           or cmd.native_exit_code != 0 or cmd.failure_class is not None):
                       raise SystemExit("A native command receipt lacks successful terminal custody")
                   if outer:
+                      original_commands.append(cmd)
                       child_argv = _nested_pytest_command(cmd.argv, Path(cmd.cwd))
                       if child_argv is not None:
                           expected_nested[child_argv] += 1
+                      scope = runner.qku_pytest_command_scope(cmd.argv)
+                      if scope is not None:
+                          if child_argv is None or child_argv in qku_children:
+                              raise SystemExit("Hosted QKU command has no unique supervised pytest child")
+                          qku_children[child_argv] = (scope, index)
                   else:
                       observed_nested[tuple(cmd.argv)] += 1
                   for stream in sizes:
@@ -191,8 +220,24 @@ jobs:
                       if Path(getattr(cmd, stream + "_path")) != path or getattr(cmd, stream + "_byte_count") != info.st_size:
                           raise SystemExit("A native stream differs from its receipt")
                       sizes[stream] += info.st_size
+                      if not outer and stream == "stdout" and tuple(cmd.argv) in qku_children:
+                          qku_streams[tuple(cmd.argv)] = (path, cmd)
           if expected_nested != observed_nested:
               raise SystemExit("Published nested command receipts differ from the supervised helper commands")
+          plan = json.loads(router_path.read_bytes())["hosted_qku_partition"]
+          expected_scope = runner.QKU_HOST_PHASE_SCOPES.get(phase) if plan["enabled"] else None
+          if plan["scope"] != expected_scope or set(qku_children) != set(qku_streams):
+              raise SystemExit("Hosted QKU router decision and supervised pytest children differ")
+          if [scope for scope, _ in qku_children.values()] != ([expected_scope] if expected_scope else []):
+              raise SystemExit("Hosted QKU phase selected the wrong or a duplicate part")
+          for argv, (scope, command_index) in qku_children.items():
+              stdout, nested_receipt = qku_streams[argv]
+              retain_qku_native_part(output, phase=phase, part=scope, run_id=run_id,
+                                     command_index=command_index, receipt=nested_receipt, stdout=stdout)
+          if expected_scope == runner.QKU_REMAINDER_SCOPE:
+              record_qku_collection(Path.cwd(), output, phase=phase)
+          retain_hosted_native_phase(output, router_path, phase=phase, receipt=receipt,
+                                     commands=original_commands, paths=paths, python_executable=sys.executable)
           print(f"QTT_HOSTED_NATIVE_VERIFIED phase={phase} commands={len(indexes)} nested={len(nested)} "
                 f"stdout_bytes={sizes['stdout']} stderr_bytes={sizes['stderr']} process_root_absent=true")
           PY
@@ -202,7 +247,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: validation-timing-${{ matrix.phase }}
-          path: .tmp/qtt-validation-timing/${{ matrix.phase }}.json
+          path: ${{ runner.temp }}/qtt-validation-timing/${{ matrix.phase }}
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
@@ -239,13 +284,14 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: validation-*
-          path: .tmp/qtt-validation-artifacts
+          path: ${{ runner.temp }}/qtt-validation-artifacts
 
       - name: Aggregate validation shard artifacts
         run: >
           python -B tools/validate_pr169_val1.py
           --repo-root .
-          --artifact-root .tmp/qtt-validation-artifacts
+          --artifact-root "${{ runner.temp }}/qtt-validation-artifacts"
+          --hosted
 
       - name: Verify AtomicRows bundle materialized and SHA absent
         run: |
