@@ -4993,6 +4993,13 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     original_positive = (register and not cpu_boundary_witness and review_cut is None
         and requested_case == (selected_math, None, False, cold_native_writer)
         and all(cut is None for cut in (expect_rejection, seal_cut, registration_cut, compilation_cut, attempt_cut, private26_cut)))
+    relative_spread_completion = (
+        original_positive and requested_case == ("MATH-05", None, False, False)
+        and cold_native_writer is False and requested_fixture_cut is None and baseline_currency == "USD"
+        and envelope.component_closure == ("MATH-05",)
+        and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+        and all(value is None for value in (published_kelly_source, measured_edge_source, measured_decay_fit, matched_lp08))
+    )
     calibration_completion = (
         original_positive and requested_case == ("MATH-10", None, False, False)
         and selected_math == "MATH-10" and cold_native_writer is False and register is True
@@ -5202,6 +5209,10 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             if original_positive and selected_math == "MATH-04" and cold_native_writer is False:
                 # Hosted closeout exhausted 36s of measured CPU with 36s still
                 # reserved for both lanes. Allow 48s through closeout readback.
+                aggregate_cpu_ns = 84_000_000_000
+            if relative_spread_completion:
+                # Hosted #880 refused the MATH-05 parent readback while retaining
+                # both 18s lane reservations. Use the same 48s measured allowance.
                 aggregate_cpu_ns = 84_000_000_000
             if bootstrap and original_positive and cold_native_writer is False:
                 # The ordinary MATH-14 closeout includes both retained 18s lane reservations.
@@ -6857,6 +6868,18 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             source_version_pins=tuple(sorted(((published_selection.original_store_id, published_packet.input_version), *actual_envelope.source_version_pins))))
     body = deterministic_json(replace(message, payload=json.loads(deterministic_json(actual_envelope))))
     signed = m.EvidenceSignedMessageV1(body, fixture_keys["owner"].sign(b"QTT-LP03-EVIDENCE-AUTH-V1\0" + body.encode("utf-8")).hex())
+    if selected_math == "MATH-05":
+        signed_limits = json.loads(signed.canonical_message)["payload"]
+        lane_limits = signed_limits["per_attempt_limits"]
+        aggregate_limits = signed_limits["aggregate_execution_limits"]
+        expected_cpu = 72_000_000_000 if completion_cpu else 40_000_000_000
+        if relative_spread_completion:
+            assert completion_cpu
+            expected_cpu = 84_000_000_000
+        assert lane_limits["max_cpu_ns"] == (18_000_000_000 if completion_cpu else 10_000_000_000)
+        assert lane_limits["reserved_failure_cpu_ns"] == 2_000_000_000
+        assert aggregate_limits["max_cpu_ns"] == expected_cpu
+        assert aggregate_limits["reserved_failure_cpu_ns"] == 4_000_000_000
     issuer = AgentOrchService()
     issuer_context = issuer.bind_evidence_authority_v1(issuer_host, control_store=store,
         original_owner_envelopes=(signed,), original_source_registries=sources, original_callback_registry=registry)
@@ -7366,7 +7389,7 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                     _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, current_bindings, adapters,
                         issuer, issuer_context, producer_host, registered, compiler, store, review_cut=review_cut, attempt_cut=attempt_cut,
                         measured_decay_fit=measured_decay_fit, kelly_publication=kelly_publication,
-                        calibration_completion=calibration_completion)
+                        calibration_completion=calibration_completion, relative_spread_completion=relative_spread_completion)
 
                 if cold_native_writer in ("before_data", "data_only", "publication_pending_readback"):
                     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import _EvidenceLaneOperationV1
@@ -9424,7 +9447,8 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
 
 def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, adapters,
                                     issuer, issuer_context, producer_host, registered, compiler, control_store, *, review_cut=None, attempt_cut=None,
-                                    measured_decay_fit=None, kelly_publication=None, calibration_completion=False):
+                                    measured_decay_fit=None, kelly_publication=None, calibration_completion=False,
+                                    relative_spread_completion=False):
     """Original Brier/research profiles through the same native four-ACK path."""
     import json
     from dataclasses import replace
@@ -10782,7 +10806,7 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
         try:
             closed = service.close_measured_bundle_v1(candidate_ref, receiver_ack_refs=tuple(ack_refs))
         except ContractValidationError as error:
-            ordinary_spread = math_id == "MATH-04" and review_cut is attempt_cut is None
+            ordinary_spread = (math_id == "MATH-04" or relative_spread_completion) and review_cut is attempt_cut is None
             if ((bootstrap or kelly_publication is not None or ordinary_spread or calibration_completion)
                     and str(error) == "ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED"):
                 try:
@@ -10808,11 +10832,30 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
         assert closed.receiver_ack_refs == tuple(sorted((row["owner"], row["record"].record_id) for row in acknowledgements))
         assert len({row["record"].signature.signature_hex for row in acknowledgements}) == 4
         assert len(registered.retained_reservations) == 2 and state.operation is None
-        if calibration_completion:
+        if calibration_completion or relative_spread_completion:
             assert tuple(row["owner"] for row in acknowledgements) == ("READINESS1", "PRETRADE1", "AGENT_ORCH1", "SVC1")
             assert len(closeout.parent_readbacks) == 8
             assert closeout.commit_observation is not None and closeout.readback_observation is not None
             assert closeout.commit_observation[1] <= closeout.readback_observation[1]
+        if relative_spread_completion:
+            import pytest
+
+            original_envelope = registered.envelope_entry[3]
+            assert original_envelope.component_closure == ("MATH-05",) and review_cut is attempt_cut is None
+            assert original_envelope.aggregate_execution_limits.max_cpu_ns == 84_000_000_000
+            assert original_envelope.per_attempt_limits.max_cpu_ns == 18_000_000_000
+            retained = registered.retained_reservations
+            assert tuple((entry[0].request.lane.value, entry[1].max_cpu_ns) for entry in retained) == (
+                ("REPLAY", 18_000_000_000), ("PAPER", 18_000_000_000))
+            retained_cpu = sum(entry[1].max_cpu_ns for entry in retained)
+            consumed = dict(registered.consumed)
+            remaining_cpu = original_envelope.aggregate_execution_limits.max_cpu_ns - retained_cpu - consumed["cpu_ns"]
+            _EvidenceRegistrationOperationV1._room_v1(registered, cpu_ns=remaining_cpu)
+            with pytest.raises(ContractValidationError, match="^ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED$"):
+                _EvidenceRegistrationOperationV1._room_v1(registered, cpu_ns=remaining_cpu + 1)
+            assert registered.consumed == consumed and registered.retained_reservations is retained
+            assert registered.envelope_entry[3] is original_envelope and registered.closed_conformance_operation is closeout
+            assert state.operation is None
         if quantum:
             import pytest
             from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
