@@ -160,6 +160,8 @@ class LP08ResearchStoreV1:
         "SCAN_TERMINAL": "commander_agent",
         "LP06_NO_TRADE_KERNEL_ORIGINAL": "LP08::SYN::OWNER",
         "PRIOR_METHOD_VALIDATION": "LP08::SYN::OWNER",
+        "TREASURY_DOCUMENT_NUMBER": "research_agent",
+        "TREASURY_DOCUMENT_REVIEW": "risk_manager_agent",
     }
     _AUTHORITY = "LP08_SOFTWARE_CONFORMANCE_RESEARCH_ONLY"
 

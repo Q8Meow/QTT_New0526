@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from enum import StrEnum
+from hashlib import sha256
 import json
 import os
 import threading
@@ -32,7 +33,8 @@ from .point_in_time import (
     PointInTimePolicyV1,
 )
 from .stage1_launch_graph import Stage1VenueProfileIdV1
-from .source_rights import reject_secret_material
+from .serialization import deterministic_json
+from .source_rights import PublicDocumentSourceProfileV1, reject_secret_material
 
 if TYPE_CHECKING:
     from .persistence import PersistenceAdapterV1
@@ -2209,6 +2211,7 @@ class SourceUseAuthorityV1:
         proposal = _source_use_proposal_v1(raw_proposal)
         action, scope = proposal["action"], proposal["scope"]
         public = type(scope) is PublicDataSourceUseScopeV1
+        treasury = public and scope.profile_id is PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6
         resources = None
         public_inputs = None
         if public and action == "OBSERVE_ONCE":
@@ -2287,10 +2290,15 @@ class SourceUseAuthorityV1:
                 else:
                     requested = proposal["observation"].expires_at_utc if action == "OBSERVE_ONCE" else proposal["requested_expires_at_utc"]
                 _source_use_require_v1(requested <= self._expires)
+                if treasury:
+                    _source_use_require_v1(_native_utc_nanoseconds(requested.isoformat()) <= scope.retention_expires_at_ns)
                 expiry = min(requested, self._expires)
                 if action == "REVIEW_ACCEPT":
                     facts = proposal["review_facts"]
                     _source_use_require_v1(facts.factual_checked_at_utc <= now)
+                    if treasury:
+                        validate_treasury_review_facts_v1(facts)
+                        _source_use_require_v1(self._expires - timedelta(seconds=900) <= facts.available_at_utc)
                     _source_use_require_v1(requested <= facts.source_expires_at_utc)
                     expiry = min(expiry, facts.source_expires_at_utc)
                 else:
@@ -9268,3 +9276,136 @@ class _LP08OfflineSourceUseV1:
             evaluated_at=now,
         )
         return grant, retained
+
+
+# Exact public Treasury text projections for offline LP07 advisory use.
+@dataclass(frozen=True, slots=True)
+class TreasuryDocumentProjectionV1:
+    locator: str
+    payload: bytes
+
+    @property
+    def source_ref(self) -> str:
+        return self.locator.partition("#")[0]
+
+    @property
+    def sha256(self) -> str:
+        return sha256(self.payload).hexdigest()
+
+
+TREASURY_CUSIP_V1 = "91282CMX6"
+TREASURY_DOCUMENT_CONTRACT_V1 = "QTT::TREASURY_FRN_91282CMX6::DOCUMENTS::V1"
+TREASURY_DOCUMENT_STORAGE_V1 = "QTT::SOURCE_USE::PROCESS_LOCAL_PROJECTION::V1"
+TREASURY_REUSE_TERMS_REF_V1 = "https://fiscaldata.treasury.gov/api-documentation/#license-and-authorization"
+TREASURY_REUSE_TERMS_VERSION_V1 = "QTT::FISCAL_DATA::PUBLIC_DATA_REUSE::V1"
+TREASURY_REOPENING_SPREAD_V1 = b"Spread 0.160%"
+
+_AUCTION_RESULTS = "https://fiscaldata.treasury.gov/static-data/published-reports/auctions-query/results/"
+TREASURY_DOCUMENTS_V1 = (
+    TreasuryDocumentProjectionV1(
+        _AUCTION_RESULTS + "R_20250423_2.pdf#page=1",
+        b"CUSIP 91282CMX6\nAuction 2025-04-23\nOriginal issue 2025-04-30\nIssue 2025-04-30\n"
+        b"Spread 0.160%\nHigh discount margin 0.160%\n",
+    ),
+    TreasuryDocumentProjectionV1(
+        _AUCTION_RESULTS + "R_20250625_2.pdf#page=1",
+        b"CUSIP 91282CMX6\nAuction 2025-06-25\nOriginal issue 2025-04-30\nIssue 2025-06-27\n"
+        b"Spread 0.160%\nHigh discount margin 0.157%\n",
+    ),
+    TreasuryDocumentProjectionV1(
+        "https://www.treasurydirect.gov/files/laws-and-regulations/auction-regulations-uoc/frn-term-sheet.pdf#page=3",
+        b"Treasury floating-rate notes\nOriginal issue spread equals the highest accepted discount margin.\n"
+        b"Reopening retains the spread set at original issue.\n",
+    ),
+)
+TREASURY_DOCUMENT_SOURCE_REFS_V1 = tuple(document.source_ref for document in TREASURY_DOCUMENTS_V1)
+TREASURY_DOCUMENT_MATERIAL_V1 = tuple((document.locator, document.sha256) for document in TREASURY_DOCUMENTS_V1)
+TREASURY_DOCUMENT_SET_SHA256_V1 = sha256(deterministic_json(TREASURY_DOCUMENT_MATERIAL_V1).encode("utf-8")).hexdigest()
+TREASURY_DOCUMENT_SET_REF_V1 = "QTT::TREASURY_FRN_91282CMX6::SHA256::" + TREASURY_DOCUMENT_SET_SHA256_V1
+
+# The source authority retains the exact normalized projections and their source locators.
+# This is a reference to projected facts, with the rule recorded as a factual paraphrase.
+TREASURY_DOCUMENT_TEXT_V1 = deterministic_json(tuple(
+    (document.locator, document.payload.decode("ascii")) for document in TREASURY_DOCUMENTS_V1
+))
+_TREASURY_CITATION_LINES_V1 = (
+    b"High discount margin 0.160%",
+    TREASURY_REOPENING_SPREAD_V1,
+    b"Reopening retains the spread set at original issue.",
+)
+TREASURY_DOCUMENT_APPROVED_SPANS_V1 = tuple(
+    (offset, offset + len(line))
+    for document, line in zip(TREASURY_DOCUMENTS_V1, _TREASURY_CITATION_LINES_V1, strict=True)
+    for offset in (document.payload.index(line),)
+)
+
+
+def validate_treasury_original_v1(original, *, review: bool) -> None:
+    if (
+        original.reviewed_document_ref != TREASURY_DOCUMENT_SET_REF_V1
+        or original.reviewed_document_version != TREASURY_DOCUMENT_SET_SHA256_V1
+        or (review and original.original_text != TREASURY_DOCUMENT_TEXT_V1)
+    ):
+        raise SourcePolicyError(ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury record differs from the pinned document set")
+
+
+def validate_treasury_review_facts_v1(facts) -> None:
+    if (
+        facts.document_ref != TREASURY_DOCUMENT_SET_REF_V1
+        or facts.document_version != TREASURY_DOCUMENT_SET_SHA256_V1
+        or facts.agreement_id != TREASURY_REUSE_TERMS_REF_V1
+        or facts.agreement_version != TREASURY_REUSE_TERMS_VERSION_V1
+        or TREASURY_DOCUMENT_SET_REF_V1 not in facts.reviewed_claims
+    ):
+        raise SourcePolicyError(ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "Treasury review differs from the pinned set or reuse terms")
+
+
+def validate_treasury_snapshot_v1(snapshot) -> None:
+    for document, span in zip(TREASURY_DOCUMENTS_V1, TREASURY_DOCUMENT_APPROVED_SPANS_V1, strict=True):
+        if (snapshot.origin_source_ref, snapshot.redacted_bytes, snapshot.approved_spans) == (
+            document.source_ref, document.payload, (span,),
+        ):
+            return
+    raise SourcePolicyError(ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury redaction or approved span differs")
+
+
+def read_admitted_treasury_document_set_v1(*, source_use_authority, source_snapshots, decision_cutoff, evaluated_at):
+    """Read all three pinned excerpts through the original LP07 source-use authority."""
+    from .context import parse_utc
+    from .llm_gateway import LLMRedactedSourceV1, LLMSourceSelectionV1, _LP07SourceReadbackV1
+
+    if type(source_use_authority) is not SourceUseAuthorityV1:
+        raise SourcePolicyError(ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE, "original Treasury source authority required")
+    if (
+        type(source_snapshots) is not tuple or len(source_snapshots) != len(TREASURY_DOCUMENTS_V1)
+        or any(type(snapshot) is not LLMRedactedSourceV1 for snapshot in source_snapshots)
+        or tuple(snapshot.origin_source_ref for snapshot in source_snapshots) != TREASURY_DOCUMENT_SOURCE_REFS_V1
+    ):
+        raise SourcePolicyError(ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury readback requires the complete pinned set")
+    for snapshot in source_snapshots:
+        validate_treasury_snapshot_v1(snapshot)
+    if len({(row.input_lock_ref, row.source_epoch_refs) for row in source_snapshots}) != 1:
+        raise SourcePolicyError(ReasonCode.ST12F_INPUT_LOCK_MISMATCH, "Treasury readback crosses input locks or source epochs")
+    cutoff = parse_utc(decision_cutoff, field_name="decision_cutoff")
+    evaluated = parse_utc(evaluated_at, field_name="evaluated_at")
+    readback = _LP07SourceReadbackV1(source_snapshots, source_use_authority)
+    with source_use_authority._lock:
+        scope = source_use_authority._selected_scope
+        if scope is None or scope.profile_id is not PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6:
+            raise SourcePolicyError(ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "source is outside the Treasury LP07 document scope")
+        scope.__post_init__()
+        for row in source_snapshots:
+            selection = LLMSourceSelectionV1(row.evidence_ref, row.redacted_sha256, row.approved_spans[0])
+            readback.cite(selection, cutoff, evaluated)
+        review, use = source_use_authority._review, source_use_authority._use
+        facts = review.typed_payload.review_facts
+        validate_treasury_review_facts_v1(facts)
+        if any(row.known_at != facts.available_at_utc for row in source_snapshots):
+            raise SourcePolicyError(ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury snapshots differ from the reviewed availability")
+        retention_expiry = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
+            microseconds=scope.retention_expires_at_ns // 1000,
+        )
+        return review.record_id, use.record_id, min(
+            source_use_authority._expires, review.typed_payload.expires_at_utc, use.typed_payload.expires_at_utc,
+            facts.source_expires_at_utc, retention_expiry, *(row.expires_at for row in source_snapshots),
+        )

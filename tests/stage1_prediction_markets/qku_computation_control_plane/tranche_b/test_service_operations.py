@@ -3018,6 +3018,132 @@ def test_lp04_public_terminal_capability_and_fallback_gates(tmp_path):
     _exercise_lp04_kalshi_terminal_schedule(exercise)
 
 
+def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
+    from time import time_ns
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.agent_policy import AgentCapabilityResolverV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.evidence import (
+        ComputationEvidenceServiceV1, IndependentEvidenceReviewV1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.llm_gateway import (
+        GroundedLLMGatewayV1, LLMAdvisoryTaskV1, LLMGroundedTaskV1, LLMSourceSelectionV1,
+        LP07AdvisoryDispositionV1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import (
+        LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import LP08ResearchStoreV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import (
+        PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.source_policy import (
+        TREASURY_DOCUMENT_SET_REF_V1, TREASURY_DOCUMENT_SOURCE_REFS_V1,
+    )
+    from tests.stage1_prediction_markets.qku_computation_control_plane.security.test_deserialization_safety import (
+        _synthetic_source_use_root,
+    )
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_e import policy_store
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_f.test_model_risk_llm_matrix import (
+        _signed_treasury_source_v1,
+    )
+
+    def execute_offline(authority, snapshots, cutoff, *, recorded_output=None):
+        gateway = GroundedLLMGatewayV1.for_lp07_admitted_v1(source_use_authority=authority, snapshots=snapshots)
+        task = LLMGroundedTaskV1(
+            "LP07::PUBLIC_TREASURY_91282CMX6", LLMAdvisoryTaskV1.SUMMARIZE_EVIDENCE, cutoff,
+            tuple(LLMSourceSelectionV1(row.evidence_ref, row.redacted_sha256, row.approved_spans[0]) for row in snapshots),
+        )
+        result = gateway.execute_lp07_v1(task, evaluated_at=datetime.now(UTC), recorded_output=recorded_output)
+        assert result.annotation is None and result.grounded_citations == ()
+        proof = result.no_hotpath_proof
+        assert proof.provider_calls == proof.model_tokens_consumed == proof.provider_cost_microunits == 0
+        assert proof.external_tool_calls == 0 and not proof.risk_mode_order_authority
+        return result
+
+    store, contexts = LP08ResearchStoreV1.for_software_conformance_v1(
+        tmp_path, profile_ref=LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1,
+    )
+    with _synthetic_source_use_root() as wrong_root:
+        authority, snapshots = _signed_treasury_source_v1(wrong_root, consumer=PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1)
+        cutoff = datetime.now(UTC)
+        denied = execute_offline(authority, snapshots, cutoff)
+        assert denied.reason is ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED
+        with pytest.raises(ComputationControlPlaneError) as wrong_purpose:
+            ComputationEvidenceServiceV1.record_treasury_document_number_v1(
+                source_use_authority=authority, source_snapshots=snapshots, decision_cutoff=cutoff,
+                research_store=store, owner_context=contexts.owner,
+            )
+        assert wrong_purpose.value.reason_code is ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED
+
+    with _synthetic_source_use_root() as source_root:
+        authority, snapshots = _signed_treasury_source_v1(source_root)
+        cutoff = datetime.now(UTC)
+        live = source_root.controller.read_status_v1()
+        assert live["state"] == "ACTIVE" and live["action"] == "USE_ADMIT"
+        with pytest.raises(ContractValidationError, match="exact local LP07 document set"):
+            replace(authority._selected_scope, permitted_consumer_ids=(PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1,))
+        assert tuple(row.origin_source_ref for row in snapshots) == TREASURY_DOCUMENT_SOURCE_REFS_V1
+        fallback = execute_offline(authority, snapshots, cutoff)
+        assert fallback.disposition is LP07AdvisoryDispositionV1.DETERMINISTIC_FALLBACK
+        assert fallback.reason is ReasonCode.LLM_INFERENCE_FORBIDDEN and fallback.local_tool_calls == len(snapshots) == 3
+        annotation = execute_offline(authority, snapshots, cutoff, recorded_output=b"not a detached response")
+        assert annotation.reason is ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED
+        assert annotation.local_tool_calls == fallback.local_tool_calls
+        assert annotation.token_estimate_upper_bound == fallback.token_estimate_upper_bound
+
+        source = dict(source_use_authority=authority, source_snapshots=snapshots)
+        production = dict(**source, decision_cutoff=cutoff, research_store=store)
+        with pytest.raises(ContractValidationError):
+            ComputationEvidenceServiceV1.record_treasury_document_number_v1(**production, owner_context=contexts.reviewer)
+        result_ref = ComputationEvidenceServiceV1.record_treasury_document_number_v1(**production, owner_context=contexts.owner)
+        review_inputs = dict(**source, research_store=store, result_ref=result_ref)
+        with pytest.raises(ContractValidationError):
+            IndependentEvidenceReviewV1.review_treasury_documents_v1(**review_inputs, reviewer_context=contexts.owner)
+        review = IndependentEvidenceReviewV1.review_treasury_documents_v1(**review_inputs, reviewer_context=contexts.reviewer)
+        assert review.result_ref == result_ref and review.decision_cutoff == cutoff
+        assert review.decision == "FIXED_SPREAD_UNCHANGED"
+        assert review.fixed_spread_percent == "0.160" and review.reopening_margin_percent == "0.157"
+        assert review.difference_basis_points == "0.3"
+        assert review.document_set_ref == TREASURY_DOCUMENT_SET_REF_V1
+        assert review.input_lock_ref == snapshots[0].input_lock_ref and review.source_epoch_refs == snapshots[0].source_epoch_refs
+        assert review.source_use_ref == live["event_ref"] and review.source_review_ref != review.source_use_ref
+
+        with store._database_v1(read_only=True) as adapter:
+            signed_review, _ = store._read_v1(adapter, "TREASURY_DOCUMENT_REVIEW", review.review_ref)
+            assert adapter._connection.execute("SELECT count(*) FROM receipt_records").fetchone() == (3,)
+            assert adapter._connection.execute("SELECT count(*) FROM outbox_intents").fetchone() == (0,)
+        trust = store.verification_anchor_v1(owner_context=contexts.owner)
+        store.close_issuer_v1(owner_context=contexts.owner)
+        del store, contexts
+        reader_clock = time_ns
+        reopened, reader_context = LP08ResearchStoreV1.open_research_reader_v1(
+            trust=trust, capability_owner=AgentCapabilityResolverV1(policy_store(), {}), source_bindings=(),
+            clock_ns=lambda: reader_clock(),
+        )
+        read_inputs = dict(**source, research_store=reopened, reader_context=reader_context, review_ref=review.review_ref,
+                           evaluated_at=datetime.now(UTC))
+        assert ComputationEvidenceServiceV1.read_treasury_document_review_v1(**read_inputs) == review
+
+        changed = replace(snapshots[1], redacted_bytes=snapshots[1].redacted_bytes.replace(b"0.157%", b"0.159%"))
+        for altered_sources in (snapshots[:-1], (snapshots[0], changed, snapshots[2])):
+            with pytest.raises(ComputationControlPlaneError) as bad_source:
+                ComputationEvidenceServiceV1.read_treasury_document_review_v1(
+                    **dict(read_inputs, source_snapshots=altered_sources, evaluated_at=datetime.now(UTC)),
+                )
+            assert bad_source.value.reason_code is ReasonCode.EVIDENCE_ORIGIN_MISMATCH
+        with pytest.raises(ContractValidationError):
+            ComputationEvidenceServiceV1.read_treasury_document_review_v1(**dict(read_inputs, reader_context=object()))
+        reader_clock = lambda: signed_review.expires_utc_ns
+        with pytest.raises(ContractValidationError, match="LP08_AUTHORITY_CLOCK_EXPIRED_OR_REGRESSED"):
+            ComputationEvidenceServiceV1.read_treasury_document_review_v1(**dict(read_inputs, evaluated_at=datetime.now(UTC)))
+        reader_clock = time_ns
+        source_root.controller.stop_v1()
+        assert source_root.controller.read_status_v1()["state"] == "STOPPED"
+        with pytest.raises(ComputationControlPlaneError) as stopped:
+            ComputationEvidenceServiceV1.read_treasury_document_review_v1(**dict(read_inputs, evaluated_at=datetime.now(UTC)))
+        assert stopped.value.reason_code is ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE
+
+
 class TestLP07ModelIntelligence:
     def test_authenticated_watch_and_owner_preview_survive_restart(self, tmp_path):
         import sqlite3
