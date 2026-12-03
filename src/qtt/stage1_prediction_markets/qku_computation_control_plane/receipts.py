@@ -115,6 +115,55 @@ class EconomicRecordTypeV1(StrEnum):
     PUBLIC_SOURCE_USE_CONTROL = "PUBLIC_SOURCE_USE_CONTROL"
     PUBLIC_NATIVE_CAPTURE = "PUBLIC_NATIVE_CAPTURE"
     PUBLIC_NATIVE_PUBLICATION = "PUBLIC_NATIVE_PUBLICATION"
+    LP08_RESEARCH_CONTROL_V1 = "LP08_RESEARCH_CONTROL_V1"
+
+
+class LP08ResearchRecordKindV1(StrEnum):
+    STORE_ENROLLMENT = "STORE_ENROLLMENT"
+    WORKFLOW_RESERVATION = "WORKFLOW_RESERVATION"
+    ORIGIN_OBSERVED = "ORIGIN_OBSERVED"
+    OP05_RESULT = "OP05_RESULT"
+    INDEPENDENT_CHALLENGE = "INDEPENDENT_CHALLENGE"
+    WORKFLOW_TERMINAL = "WORKFLOW_TERMINAL"
+    RECEIVER_ACCEPTANCE = "RECEIVER_ACCEPTANCE"
+    ARCHIVE_ORIGINAL = "ARCHIVE_ORIGINAL"
+    SCAN_TERMINAL = "SCAN_TERMINAL"
+    LP06_NO_TRADE_KERNEL_ORIGINAL = "LP06_NO_TRADE_KERNEL_ORIGINAL"
+    PRIOR_METHOD_VALIDATION = "PRIOR_METHOD_VALIDATION"
+
+
+@dataclass(frozen=True, slots=True)
+class LP08ResearchControlReceiptRecordV1:
+    """Signed research-only member carried by the existing receipt spine."""
+
+    record_id: str
+    kind: LP08ResearchRecordKindV1
+    issuer_principal: str
+    enrollment_ref: str
+    observed_utc_ns: int
+    expires_utc_ns: int
+    body_json: str
+    signature_hex: str
+
+    def __post_init__(self) -> None:
+        from .idempotency import validate_canonical_request_json_v1
+
+        _native_require(type(self.kind) is LP08ResearchRecordKindV1,
+                        "LP08_RESEARCH_RECEIPT_KIND")
+        for identity in (self.record_id, self.issuer_principal, self.enrollment_ref):
+            _native_ident(identity)
+        _native_require(self.record_id.startswith("LP08_RESEARCH::" + self.kind.value + "::"),
+                        "LP08_RESEARCH_RECEIPT_IDENTITY")
+        _public_nanoseconds_v1(self.observed_utc_ns)
+        _public_nanoseconds_v1(self.expires_utc_ns)
+        _native_require(self.observed_utc_ns < self.expires_utc_ns,
+                        "LP08_RESEARCH_RECEIPT_INTERVAL")
+        _native_require(type(self.body_json) is str and len(self.body_json.encode("utf-8")) <= 65536,
+                        "LP08_RESEARCH_RECEIPT_BODY_BOUND")
+        validate_canonical_request_json_v1(self.body_json)
+        _native_require(type(self.signature_hex) is str and len(self.signature_hex) == 128
+                        and all(character in "0123456789abcdef" for character in self.signature_hex),
+                        "LP08_RESEARCH_RECEIPT_SIGNATURE")
 
 
 class ModeSnapshotControlClassV1(StrEnum):
@@ -531,6 +580,7 @@ class ST12FEvidenceControlReceiptRecordV1:
 ECONOMIC_RECORD_PAYLOAD_CLASS: Mapping[EconomicRecordTypeV1, tuple[str, str]] = MappingProxyType(
     {
         EconomicRecordTypeV1.DURABLE_COMPUTATION_RECEIPT: ("receipts", "DurableComputationExecutionReceiptRecordV1"),
+        EconomicRecordTypeV1.LP08_RESEARCH_CONTROL_V1: ("receipts", "LP08ResearchControlReceiptRecordV1"),
         EconomicRecordTypeV1.ECONOMIC_EVENT: ("receipts", "EconomicEventRecordV1"),
         EconomicRecordTypeV1.JOURNAL_TRANSACTION: ("accounting", "JournalTransactionV1"),
         EconomicRecordTypeV1.JOURNAL_POSTING: ("accounting", "JournalPostingV1"),
@@ -653,6 +703,11 @@ class EconomicReceiptEventSpineV1:
             _private_clock_validate_spine_v1(self)
         if self.record_type is EconomicRecordTypeV1.LP03_EVIDENCE_CONTROL_V1:
             _lp03_validate_spine_v1(self)
+        if self.record_type == EconomicRecordTypeV1.LP08_RESEARCH_CONTROL_V1:
+            _native_require(self.record_id == self.typed_payload.record_id
+                            and self.schema_version == "1"
+                            and self.authority_class == "LP08_SOFTWARE_CONFORMANCE_RESEARCH_ONLY"
+                            and self.no_effect_flags is NO_EFFECTS_V1, "LP08_RESEARCH_SPINE_JOIN")
         if self.record_type in {EconomicRecordTypeV1.PUBLIC_SOURCE_USE_CONTROL,
                                 EconomicRecordTypeV1.PUBLIC_NATIVE_CAPTURE,
                                 EconomicRecordTypeV1.PUBLIC_NATIVE_PUBLICATION}:
@@ -790,6 +845,12 @@ _PUBLIC_OPERATIONS_V1 = MappingProxyType({
 })
 PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1 = "PM-SETTLEMENT-YES-V2"
 PUBLIC_LP07_REDACTED_RESEARCH_CONSUMER_V1 = "QTT::LP07::REDACTED_ADVISORY_RESEARCH::V1"
+PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1 = "QTT::LP08::OFFLINE_RESEARCH::V1"
+_PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1 = (
+    "QTT::LP08::LP03_MARKET_METHOD::V1",
+    "QTT::LP08::PRIOR_METHOD_REVIEW::V1",
+    "QTT::LP08::LP06_NUMERIC_USE::V1",
+)
 PUBLIC_TERMINAL_LEAD_NS_V1 = MappingProxyType({
     name: hours * 3_600_000_000_000 for name, hours in (
         ("LEAD_30D", 720), ("LEAD_7D", 168), ("LEAD_24H", 24), ("LEAD_6H", 6), ("LEAD_1H", 1),
@@ -798,6 +859,8 @@ PUBLIC_TERMINAL_LEAD_NS_V1 = MappingProxyType({
 _PUBLIC_CONSUMERS_V1 = frozenset({
     PUBLIC_TERMINAL_RESEARCH_CONSUMER_V1,
     PUBLIC_LP07_REDACTED_RESEARCH_CONSUMER_V1,
+    PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1,
+    *_PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1,
 }) | frozenset(
     "FormulaExecutionContractV1::MATH-" + number
     for number in ("01", "03", "04", "05", "06", "07", "36", "39")

@@ -1272,6 +1272,32 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
     }
     lp03_ctypes = _lp03_native_ctypes_nodes_v1(relpath, tree)
     exact_storage_nodes = lp03_ctypes
+    if relpath == persistence:
+        lp08_owners = [node for node in tree.body if isinstance(node, ast.ClassDef)
+                       and node.name == "LP08ResearchStoreV1"]
+        if lp08_owners:
+            lp08_caller = "LP08ResearchStoreV1._pin_database_v1"
+            lp08_methods = [node for node, owner in located
+                            if owner == lp08_caller and isinstance(node, ast.FunctionDef)]
+            primitives = {
+                "_storage_pinning_api_v1", "_open_original_storage_object_v1",
+            }
+            original_primitives = {
+                node.name for node, owner in located if isinstance(node, ast.FunctionDef)
+                and owner == "_EvidenceBoundStoreV1." + node.name and id(node) in lp03_ctypes
+                and node.name in primitives
+            }
+            if (len(lp08_owners) != 1 or len(lp08_methods) != 1 or original_primitives != primitives
+                    or sha256(ast.dump(lp08_methods[0], include_attributes=False).encode("utf-8")).hexdigest()
+                    != "075aa1d45bae8ec3aaa91b5358d44a27b219b47f6854d69114f533a5b3780642"):
+                failures.append("SQLITE_NATIVE_PIN_OWNER:" + lp08_caller)
+            else:
+                for primitive in primitives:
+                    storage_callers[primitive].add((persistence, lp08_caller))
+                exact_storage_nodes |= frozenset(
+                    id(node) for node in ast.walk(lp08_methods[0]) if isinstance(node, ast.Call)
+                    and ast.unparse(node.func) in {"_EvidenceBoundStoreV1." + name for name in primitives}
+                )
     if relpath in {persistence, quarantine}:
         storage_node_name, storage_hash = (
             ("_QuarantineStoragePinsV1", "ce54b7c3f4cb4f4165eb22bb833bc0b496820b0022de463ec4d577bf51dba204")

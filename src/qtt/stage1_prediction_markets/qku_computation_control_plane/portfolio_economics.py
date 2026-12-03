@@ -1,6 +1,8 @@
 """Private finite portfolio economics under the ST12 computation owner."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -8,6 +10,7 @@ from fractions import Fraction
 from itertools import combinations, product
 from math import lcm, prod
 from time import monotonic_ns
+from weakref import WeakValueDictionary
 
 from .accounting import (
     AccountingAmountV1, AccountingAndTCAServiceV1, CostEmbeddingV1, JournalAccountV1,
@@ -1572,3 +1575,535 @@ def evaluate_portfolio_economics_v1(projection: JointDecisionPolynomialProjectio
         ),
         ForwardActionValuePackV1(context, projection.axes, values, campaign, marginal_sizes, comparator_ir),
     )
+
+
+LP06_LP08_COMPUTE_AUDIENCE_V1 = "QKU::LP08::MATH-04::PRECOMPUTE"
+_LP06_KERNEL_RECORD_V1 = "LP06_NO_TRADE_KERNEL_ORIGINAL"
+_LP06_KERNEL_PRINCIPAL_V1 = "LP06::LOCAL_TEST::MATCHED_BASELINE_ECONOMICS_OWNER"
+_LP06_BASELINE_INPUT_ROLES_V1 = (
+    ("AP2-G09", "LP06::LOCAL_TEST::ACCOUNTING_OWNER"),
+    ("AP2-G10", "LP06::LOCAL_TEST::RISK_OWNER"),
+    ("AP2-G11", "LP06::LOCAL_TEST::CUSTODY_OWNER"),
+)
+_LP06_BASELINE_OUTCOMES_V1 = ("RESOLVES_YES", "RESOLVES_NO", "VOID", "UNRESOLVED_OR_DELAYED")
+_LP06_ORIGINAL_BASELINE_AUTHORITIES_V1 = WeakValueDictionary()
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06SignedBaselineOriginalV1:
+    body_json: str
+    signature_hex: str
+
+    def __post_init__(self):
+        _require(type(self.body_json) is str and 0 < len(self.body_json) <= 8192
+                 and type(self.signature_hex) is str and len(self.signature_hex) == 128
+                 and all(digit in "0123456789abcdef" for digit in self.signature_hex),
+                 "LP06 malformed signed original")
+
+
+def _lp06_baseline_signature_bytes_v1(purpose, body_json):
+    return b"QTT-LP06-SYNTHETIC-BASELINE-V1\x00" + purpose.encode("ascii") + b"\x00" + body_json.encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06ResearchTrustV1:
+    """Verification data that can be carried into the fresh reader."""
+
+    enrollment_ref: str
+    decision_ref: str
+    subject_ref: str
+    verification_keys: tuple[tuple[str, str], ...]
+    expires_utc_ns: int
+    generation: int
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class _LP06OriginalRevocationAuthorityV1:
+    """Live issuer custody, held separately from the writer and read trust."""
+
+    trust: _LP06ResearchTrustV1
+    publication: object = field(repr=False)
+    _revocation_context: object = field(repr=False, compare=False)
+    _lock: object = field(repr=False, compare=False)
+    _revocations: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
+
+    def _require_current_v1(self, trust, publication):
+        with self._lock:
+            _require(self.trust is trust and self.publication is publication and not self._revocations,
+                     "LP06 original owner scope revoked or outside custody", ReasonCode.CAPABILITY_DENIED)
+
+    def _revoke_v1(self, principal, *, owner_context):
+        _require(owner_context is self._revocation_context and principal in dict(self.trust.verification_keys),
+                 "LP06 original revocation authority required", ReasonCode.CAPABILITY_DENIED)
+        with self._lock:
+            self._revocations.add(principal)
+
+
+@dataclass(frozen=True, slots=True)
+class _LP06ResearchNoTradeReadV1:
+    kernel: EconomicDecisionKernelV1
+    receipt_ref: str
+    input_lock_id: str
+    owner_binding_ref: str
+    evidence_refs: tuple[str, ...]
+    evaluation_utc_ns: int
+    available_utc_ns: int
+    expires_utc_ns: int
+    generation: int
+    owner_input_refs: Mapping[str, tuple[str, ...]]
+    original_current_check: Callable[..., None] = field(repr=False, compare=False)
+
+
+def _lp06_baseline_root_digests_v1(kernel):
+    from dataclasses import fields
+    from hashlib import sha256
+    from .serialization import deterministic_json
+
+    allowed = (
+        PortfolioEconomicsContextV2, NoEffectFlagsV1, BranchCashflowScenarioPackV1, JointScenarioV1,
+        ActionScenarioOutcomeV2, CapitalLockKnotV1, NetCashLCBAndNoTradePackV1,
+        PortfolioExposureAndSizingPackV1, ChoiceFeasibilityV1, ExposureConstraintResultV1, PortfolioConstraintV1,
+        ForwardActionValuePackV1, PortfolioActionV1, ActionValueEvidenceV2, PortfolioQuantumIRProjectionV1,
+    )
+    enums = (PortfolioActionKindV1, PortfolioConstraintKindV1, PortfolioDecisionStateV1, EconomicComponentClassV1,
+             ComparisonBasisV1, PortfolioQuantumIRStateV1)
+
+    def exact(value):
+        if value is None or type(value) in (bool, int, str):
+            return value
+        if type(value) is Fraction:
+            _require(_fraction(value), "LP06 kernel rational scale")
+            return {"numerator": str(value.numerator), "denominator": str(value.denominator)}
+        if type(value) is tuple:
+            return tuple(exact(member) for member in value)
+        if type(value) in enums:
+            return value.value
+        _require(type(value) in allowed,
+                 f"LP06 kernel root leaf outside the fixed no-command roster: {type(value).__name__}")
+        return {"type": type(value).__name__,
+                "fields": {member.name: exact(getattr(value, member.name)) for member in fields(value)}}
+
+    _require(type(kernel) is EconomicDecisionKernelV1 and kernel.no_effect_flags is NO_EFFECTS_V1,
+             "LP06 requires the original typed economic kernel")
+    kernel.__post_init__()
+    return {name: sha256(deterministic_json(exact(getattr(kernel, name))).encode("utf-8")).hexdigest()
+            for name in ("cashflows", "comparison", "exposure", "forward_values")}
+
+
+def _lp06_matching_baseline_projection_v1(context, subject, input_lock_id, source_refs, inputs, evaluated_utc_ns):
+    from .accounting import CashStateClassV1, CashStateProjectionV1, EntrySideV1, ReconciliationRunV1
+
+    cash, risk, custody = inputs
+    cash_fields = {"ledger_basis", "funding_ref", "settled_cash", "reserve_floor", "reserved_cash",
+                   "pending_cash", "protected_cash", "quarantined_cash", "account_balance_cut_ns"}
+    custody_fields = {"ledger_basis", "snapshot_ref", "inventory_closed", "open_orders", "positions", "obligations",
+                      "settled_cash", "account_balance_cut_ns", "scenario_rows", "horizon_ns"}
+    risk_fields = {"ledger_basis", "risk_ref", "constraints", "daily_realized_loss", "weekly_realized_loss"}
+    _require(set(cash) == cash_fields and set(risk) == risk_fields and set(custody) == custody_fields,
+             "LP06 original account, risk or custody roster incomplete", ReasonCode.INPUT_OWNER_MISSING)
+    ledger = cash["ledger_basis"]
+    evidence_time = cash["account_balance_cut_ns"]
+    horizon = custody["horizon_ns"]
+    _require(_text(ledger) and _refs((cash["funding_ref"], risk["risk_ref"], custody["snapshot_ref"]), required=True)
+             and risk["ledger_basis"] == custody["ledger_basis"] == ledger
+             and type(evidence_time) is int and evidence_time == subject.valuation_cutoff_ns <= evaluated_utc_ns
+             and custody["account_balance_cut_ns"] == evidence_time and custody["horizon_ns"] == _NS_PER_SECOND
+             and custody["inventory_closed"] is True
+             and custody["open_orders"] == custody["positions"] == custody["obligations"] == []
+             and custody["settled_cash"] == cash["settled_cash"],
+             "LP06 flat account, matched cash cut or closed custody unavailable", ReasonCode.RECONCILIATION_REQUIRED)
+    _require([cash[name] for name in ("settled_cash", "reserve_floor", "reserved_cash", "pending_cash",
+                                      "protected_cash", "quarantined_cash")]
+             == ["60.00", "50.00", "0.00", "0.00", "0.00", "0.00"],
+             "LP06 cash outside authorized synthetic account", ReasonCode.INPUT_SCOPE_MISMATCH)
+    _require(type(custody["scenario_rows"]) is list
+             and custody["scenario_rows"] == [
+                {"outcome": outcome, "opening_cash": cash["settled_cash"], "closing_cash": cash["settled_cash"],
+                 "capital_locked": "0.00", "obligations": []} for outcome in _LP06_BASELINE_OUTCOMES_V1
+             ], "LP06 disclosed owner scenarios do not conserve the complete incumbent state")
+
+    def usd(value):
+        return AccountingAmountV1(value, "USD", "CURRENCY", ledger, 2, "EXACT_MINOR_UNIT")
+
+    from .persistence import _lp08_utc_v1
+
+    observed = _lp08_utc_v1(evidence_time)
+    funding = cash["funding_ref"]
+    account_roles = ((NormalBalanceV1.DEBIT, EntrySideV1.DEBIT, "CASH"),
+                     (NormalBalanceV1.CREDIT, EntrySideV1.CREDIT, "FUNDING_EQUITY"))
+    accounts = {name: JournalAccountV1(name, name, balance, "CURRENCY", "USD", ledger, "ACTIVE")
+                for balance, _, name in account_roles}
+    postings = tuple(JournalPostingV1(funding + "::" + name, funding, name, side, cash["settled_cash"],
+                                       "CURRENCY", "USD", ledger, 2, observed, observed, funding)
+                     for _, side, name in account_roles)
+    journal = JournalTransactionV1(funding, "SOFTWARE_CONFORMANCE_FUNDING", (funding,),
+                                   tuple(posting.posting_id for posting in postings),
+                                   observed, observed, "SYNTHETIC_OPENING_CASH", "LOCAL_TEST_ONLY")
+    AccountingAndTCAServiceV1.validate_journal(journal, postings, accounts)
+    cash_state = CashStateProjectionV1(funding + "::CASH_STATE", CashStateClassV1.SETTLED_SPENDABLE_CASH,
+        cash["settled_cash"], "USD", ledger, (funding,), (journal.journal_transaction_id,),
+        observed, observed, ReconciliationStateV1.RECONCILED)
+    reconciliation = ReconciliationRunV1(funding + "::RECONCILIATION", (cash_state.projection_id,),
+        custody["snapshot_ref"], observed, (), ReconciliationStateV1.RECONCILED, False)
+    settled, floor, reserved, pending, protected, quarantined = (
+        usd(cash[key]) for key in ("settled_cash", "reserve_floor", "reserved_cash", "pending_cash",
+                                 "protected_cash", "quarantined_cash")
+    )
+    AccountingAndTCAServiceV1.validate_reserve_conservation(
+        available_cash=settled, reserved_cash=reserved, pending_cash=pending, owner_protected_cash=protected,
+        quarantined_cash=quarantined, accepted_cash_basis=usd(custody["settled_cash"]),
+    )
+    deployable = derive_portfolio_deployable_cash_v1(
+        settled_spendable=settled, reserve_floor=floor, owner_protected=protected, quarantined=quarantined,
+        reconciliation=reconciliation.terminal_state, reservations=(),
+    )
+    expected_controls = [
+        [kind.value, "USD" if kind in _CASH_CONSTRAINTS else "CONTRACT" if kind is PortfolioConstraintKindV1.EXPOSURE else "COUNT",
+         "0", "10" if kind in (PortfolioConstraintKindV1.CASH_TOTAL, PortfolioConstraintKindV1.CASH_PARTITION_TIME_SCENARIO) else "0"]
+        for kind in PortfolioConstraintKindV1
+    ]
+    _require(risk["constraints"] == expected_controls and risk["daily_realized_loss"] == risk["weekly_realized_loss"] == "0"
+             and deployable == 10, "LP06 original risk limits or deployable cash incomplete")
+    constraints = tuple(PortfolioConstraintV1(risk["risk_ref"] + "::" + name, PortfolioConstraintKindV1(name),
+        ledger, unit, Fraction(lower), Fraction(upper), risk["risk_ref"]) for name, unit, lower, upper in risk["constraints"])
+    scenario_ref = custody["snapshot_ref"] + "::INVARIANT_NO_TRADE"
+    portfolio = PortfolioEconomicsContextV2(context.context_id, input_lock_id, subject.venue_profile_id, "USD", ledger,
+        horizon, tuple(dict.fromkeys((*source_refs, reconciliation.run_id, scenario_ref))), evaluated_at_ns=evaluated_utc_ns)
+    action = PortfolioActionV1("LP06::LOCAL_TEST::LP08::NO_TRADE", PortfolioActionKindV1.NO_TRADE, 0, False)
+    branch = ActionScenarioInputV1(scenario_ref, (), (CapitalLockKnotV1(0, _ZERO), CapitalLockKnotV1(horizon, _ZERO)))
+    choice = PortfolioChoiceInputV1((action.action_id,), (branch,), tuple((row.constraint_id, _ZERO) for row in constraints))
+    return JointDecisionPolynomialProjectionV36(
+        portfolio, (JointScenarioV1(scenario_ref, Fraction(1)),), ((action,),), (choice,), constraints, choice.choice,
+        (), cash_state_known=True, risk_state_known=True, custody_known=True, cash_hurdle=_ZERO,
+        maximum_choices=1, work_budget=100, exact_distribution_ref=scenario_ref,
+    )
+
+
+def _lp06_matching_baseline_kernel_v1(projection):
+    kernel = evaluate_portfolio_economics_v1(projection)
+    feasible, = kernel.exposure.choices
+    _require(kernel.comparison.state is PortfolioDecisionStateV1.NO_TRADE_ONLY_INCUMBENT_FEASIBLE
+             and kernel.comparison.comparison_basis is ComparisonBasisV1.UNAVAILABLE and not kernel.comparison.comparisons
+             and not feasible.failures and not feasible.increases_exposure
+             and tuple(row.constraint.kind for row in feasible.constraints) == tuple(PortfolioConstraintKindV1)
+             and all(row.passed for row in feasible.constraints)
+             and kernel.forward_values.values[0].expected_incremental_cash_over_no_trade == _ZERO,
+             "LP06 original no-command kernel is incomplete or not feasible")
+    return kernel
+
+
+class _LP06ResearchNoTradeOwnerV1:
+    """Original isolated economic owner for one licensed, zero-command LP08 subject."""
+
+    def __init__(self, store, publication, context, trust, *, signer=None, owner_context=None):
+        from .persistence import LP08ResearchStoreV1
+
+        roles = (_LP06_KERNEL_PRINCIPAL_V1, *(principal for _, principal in _LP06_BASELINE_INPUT_ROLES_V1))
+        authority = (_LP06_ORIGINAL_BASELINE_AUTHORITIES_V1.get((trust.enrollment_ref, trust.decision_ref))
+                     if type(trust) is _LP06ResearchTrustV1 else None)
+        _require(type(self) is _LP06ResearchNoTradeOwnerV1 and type(store) is LP08ResearchStoreV1
+                 and type(trust) is _LP06ResearchTrustV1
+                 and trust.enrollment_ref == store._enrollment and trust.generation == store._generation
+                 and authority is not None and authority.trust is trust and authority.publication is publication
+                 and trust.expires_utc_ns <= store._expires
+                 and tuple(principal for principal, _ in trust.verification_keys) == roles
+                 and len({value for _, value in trust.verification_keys}) == len(roles)
+                 and not ({value for _, value in trust.verification_keys} & {value for _, value in store._roster}),
+                 "LP06 exact isolated role enrollment required", ReasonCode.CAPABILITY_DENIED)
+        self._store = store
+        self._publication = publication
+        self._context = context
+        self._trust = trust
+        self._signer = signer
+        self._owner_context = owner_context
+        authority._require_current_v1(trust, publication)
+
+    @classmethod
+    def _bind_lp08_kernel_issuer_v1(cls, store, *, publication, context, decision_ref, subject,
+                                   verification_keys, signer, expires_utc_ns, owner_context):
+        from .source_policy import _public_response_expiry_ns_v1
+
+        _require(owner_context is store._contexts.owner and bool(store._keys)
+                 and type(verification_keys) is tuple and len(verification_keys) == 3,
+                 "LP06 original issuer enrollment required", ReasonCode.CAPABILITY_DENIED)
+        with store._lock, store._source_fence_v1(decision_ref) as (entry, original_context):
+            _require(entry[0] is publication and original_context == context,
+                     "LP06 original portfolio source enrollment differs")
+            expiry = min(expires_utc_ns, store._expires, _public_response_expiry_ns_v1(entry[14]))
+            store._now_v1(expiry)
+            roster = ((_LP06_KERNEL_PRINCIPAL_V1, signer.public_key().public_bytes_raw().hex()), *verification_keys)
+            trust = _LP06ResearchTrustV1(store._enrollment, decision_ref, subject.subject_ref, roster, expiry,
+                                        store._generation)
+            authority = _LP06OriginalRevocationAuthorityV1(trust, publication, owner_context, store._lock)
+            scope = (store._enrollment, decision_ref)
+            _require(scope not in _LP06_ORIGINAL_BASELINE_AUTHORITIES_V1,
+                     "LP06 already enrolled a live authority for this decision", ReasonCode.CAPABILITY_DENIED)
+            _LP06_ORIGINAL_BASELINE_AUTHORITIES_V1[scope] = authority
+            try:
+                owner = cls(store, publication, context, trust, signer=signer, owner_context=owner_context)
+                owner._check_subject_v1(subject, context)
+            except BaseException:
+                del _LP06_ORIGINAL_BASELINE_AUTHORITIES_V1[scope]
+                raise
+            return owner, trust, authority
+
+    @classmethod
+    def _open_lp08_kernel_reader_v1(cls, store, *, trust, decision_ref, publication, context):
+        _require(not store._keys and type(trust) is _LP06ResearchTrustV1 and trust.decision_ref == decision_ref,
+                 "LP06 requires an independent verification-only store")
+        return cls(store, publication, context, trust)
+
+    def _check_subject_v1(self, subject, context):
+        from .input_resolver import _LP08OfflineMarketSubjectV1, _resolve_lp08_offline_market_subject_v1
+
+        _require(type(subject) is _LP08OfflineMarketSubjectV1 and subject.subject_ref == self._trust.subject_ref
+                 and context == self._context and subject.context_ref == context.context_id
+                 and subject == _resolve_lp08_offline_market_subject_v1(self._publication, context=context)
+                 and subject.venue_profile_id == "KALSHI_US_DCM_DIRECT" and subject.outcome_side == "YES"
+                 and any(Fraction(low) <= Fraction(subject.yes_bid_text) < Fraction(high)
+                         and Fraction(tick) == Fraction(1, 200) for low, high, tick in subject.price_bands)
+                 and subject.implementation_ref == "MATH-04::1.1R1" and subject.output_schema_ref == "MATH-04::OUTPUT"
+                 and tuple(Fraction(value) for value in (
+                     subject.yes_bid_text, subject.yes_bid_quantity_text, subject.native_no_bid_text,
+                     subject.native_no_bid_quantity_text, subject.derived_yes_ask_text, subject.payout_text,
+                 )) == (Fraction(99, 200), Fraction(1, 10), Fraction(49, 100), Fraction(1, 5), Fraction(51, 100), Fraction(1)),
+                 "LP06 original LP08 subject, units, grid or scope changed", ReasonCode.INPUT_SCOPE_MISMATCH)
+
+    def _now_v1(self, expiry=None):
+        scope = (self._trust.enrollment_ref, self._trust.decision_ref)
+        authority = _LP06_ORIGINAL_BASELINE_AUTHORITIES_V1.get(scope)
+        _require(authority is not None, "LP06 original owner authority unavailable", ReasonCode.CAPABILITY_DENIED)
+        authority._require_current_v1(self._trust, self._publication)
+        due = self._trust.expires_utc_ns if expiry is None else min(self._trust.expires_utc_ns, expiry)
+        return self._store._now_v1(due)
+
+    @contextmanager
+    def _current_source_v1(self, expiry=None):
+        with self._store._lock:
+            self._now_v1(expiry)
+            with self._store._source_fence_v1(self._trust.decision_ref):
+                yield
+            self._now_v1(expiry)
+
+    def _identity_v1(self, subject, context):
+        return dict(enrollment_ref=self._trust.enrollment_ref, decision_ref=self._trust.decision_ref,
+                    subject_ref=subject.subject_ref, context_ref=context.context_id,
+                    source_publication_ref=subject.publication_record_ref, source_use_action_ref=subject.source_use_action_ref,
+                    source_use_generation=subject.source_use_generation, valuation_cutoff_ns=subject.valuation_cutoff_ns,
+                    profile_ref=self._store._profile_ref, generation=self._trust.generation)
+
+    def _verify_signed_v1(self, signed, purpose, principal):
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from .serialization import deterministic_json
+
+        _require(type(signed) is _LP06SignedBaselineOriginalV1, "LP06 expects an original signed owner envelope")
+        key = dict(self._trust.verification_keys)[principal]
+        try:
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)).verify(
+                bytes.fromhex(signed.signature_hex), _lp06_baseline_signature_bytes_v1(purpose, signed.body_json),
+            )
+        except (InvalidSignature, ValueError) as error:
+            raise ContractValidationError(ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE, "LP06 original owner signature rejected") from error
+        body = safe_json_loads(signed.body_json)
+        _require(type(body) is dict and deterministic_json(body) == signed.body_json
+                 and body.get("principal") == principal and body.get("key_ref") == key
+                 and body.get("purpose") == purpose and body.get("audience") == LP06_LP08_COMPUTE_AUDIENCE_V1,
+                 "LP06 wrong original owner purpose, key or audience", ReasonCode.CAPABILITY_DENIED)
+        return body
+
+    def _signed_kernel_record_v1(self, purpose, body):
+        from .serialization import deterministic_json
+
+        key = dict(self._trust.verification_keys)[_LP06_KERNEL_PRINCIPAL_V1]
+        payload = deterministic_json(dict(body, principal=_LP06_KERNEL_PRINCIPAL_V1, key_ref=key,
+                                          purpose=purpose, audience=LP06_LP08_COMPUTE_AUDIENCE_V1))
+        signature = self._signer.sign(_lp06_baseline_signature_bytes_v1(purpose, payload))
+        return _LP06SignedBaselineOriginalV1(payload, signature.hex())
+
+    def _control_inputs_v1(self, signed_inputs, identity):
+        from .persistence import _lp08_ref_v1
+
+        _require(type(signed_inputs) is tuple and len(signed_inputs) == len(_LP06_BASELINE_INPUT_ROLES_V1),
+                 "LP06 original G09 G10 G11 inputs required", ReasonCode.INPUT_OWNER_MISSING)
+        now = self._now_v1()
+        results = []
+        for (gate, principal), signed in zip(_LP06_BASELINE_INPUT_ROLES_V1, signed_inputs, strict=True):
+            body = self._verify_signed_v1(signed, gate, principal)
+            available, expires = body.get("available_utc_ns"), body.get("expires_utc_ns")
+            _require(set(body) == {*identity, "principal", "key_ref", "purpose", "audience", "available_utc_ns",
+                                  "expires_utc_ns", "original"}
+                     and all(body[field] == value for field, value in identity.items())
+                     and type(body["original"]) is dict and type(available) is type(expires) is int
+                     and identity["valuation_cutoff_ns"] <= available <= now < expires <= self._trust.expires_utc_ns,
+                     "LP06 original input context, cutoff or exclusive expiry changed", ReasonCode.INPUT_SCOPE_MISMATCH)
+            results.append((_lp08_ref_v1("LP06_" + gate, signed.body_json, signed.signature_hex),
+                            available, expires, body["original"]))
+        return tuple(results)
+
+    def _register_lp08_inputs_v1(self, *, subject, context, signed_inputs, owner_context):
+        from dataclasses import asdict
+        from .persistence import _lp08_ref_v1
+
+        _require(self._signer is not None and owner_context is self._owner_context,
+                 "LP06 original inputs registration required", ReasonCode.CAPABILITY_DENIED)
+        store, decision = self._store, self._trust.decision_ref
+        with self._current_source_v1():
+            self._check_subject_v1(subject, context)
+            identity = self._identity_v1(subject, context)
+            inputs = self._control_inputs_v1(signed_inputs, identity)
+            ref = _lp08_ref_v1(_LP06_KERNEL_RECORD_V1, "INPUTS", self._trust.enrollment_ref, decision)
+            expiry = min(row[2] for row in inputs)
+            self._projection_v1(subject, context, ref, self._now_v1(expiry), inputs)
+            store._write_v1(_LP06_KERNEL_RECORD_V1, ref, decision,
+                dict(form="INPUTS", originals=tuple(asdict(row) for row in signed_inputs)), expires=expiry,
+                current=lambda: self._now_v1(expiry))
+            return ref
+
+    def _original_row_v1(self, ref, form, *, allow_missing=False):
+        with self._store._database_v1(read_only=True) as reader:
+            retained = self._store._read_v1(reader, _LP06_KERNEL_RECORD_V1, ref, allow_missing=allow_missing)
+        if retained is not None:
+            _, body = retained
+            _require(set(body) == {"form", "originals"} and body["form"] == form and type(body["originals"]) is list
+                     and len(body["originals"]) == (3 if form == "INPUTS" else 1)
+                     and all(type(row) is dict and set(row) == {"body_json", "signature_hex"} for row in body["originals"]),
+                     "LP06 encoded original row form changed", ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE)
+        return retained
+
+    def _kernel_record_ref_v1(self, form):
+        from .persistence import _lp08_ref_v1
+
+        return _lp08_ref_v1(_LP06_KERNEL_RECORD_V1, form, self._trust.enrollment_ref, self._trust.decision_ref)
+
+    def _projection_v1(self, subject, context, input_envelope_ref, evaluated, originals):
+        from .persistence import _lp08_ref_v1
+
+        refs = tuple(row[0] for row in originals)
+        lock = _lp08_ref_v1("LP06_BASELINE_LOCK", self._identity_v1(subject, context), input_envelope_ref, refs, evaluated)
+        source_refs = tuple(dict.fromkeys((subject.publication_record_ref, subject.source_use_action_ref,
+                                          input_envelope_ref, *refs)))
+        return _lp06_matching_baseline_projection_v1(context, subject, lock, source_refs,
+                                                     tuple(row[3] for row in originals), evaluated), refs
+
+    def _build_kernel_v1(self, subject, context, input_envelope_ref, evaluated):
+        _require(input_envelope_ref == self._kernel_record_ref_v1("INPUTS"),
+                 "LP06 foreign input receipt", ReasonCode.INPUT_SCOPE_MISMATCH)
+        input_record, input_body = self._original_row_v1(input_envelope_ref, "INPUTS")
+        identity = self._identity_v1(subject, context)
+        signed = tuple(_LP06SignedBaselineOriginalV1(**row) for row in input_body["originals"])
+        originals = self._control_inputs_v1(signed, identity)
+        expiry = min(row[2] for row in originals)
+        _require(max(row[1] for row in originals) <= input_record.observed_utc_ns <= evaluated < expiry
+                 and expiry == input_record.expires_utc_ns,
+                 "LP06 original owner inputs were unavailable at evaluation", ReasonCode.TASK_ENVELOPE_STALE)
+        projection, refs = self._projection_v1(subject, context, input_envelope_ref, evaluated, originals)
+        return _lp06_matching_baseline_kernel_v1(projection), refs, expiry, (input_record, input_body)
+
+    def _issue_lp08_kernel_v1(self, *, subject, context, input_envelope_ref, owner_context):
+        from dataclasses import asdict
+        from .persistence import _lp08_ref_v1
+
+        _require(self._signer is not None and owner_context is self._owner_context,
+                 "LP06 original evaluation issuer required", ReasonCode.CAPABILITY_DENIED)
+        _require(input_envelope_ref == self._kernel_record_ref_v1("INPUTS"),
+                 "LP06 foreign input receipt", ReasonCode.INPUT_SCOPE_MISMATCH)
+        store, decision = self._store, self._trust.decision_ref
+        kernel_ref, release_ref = (self._kernel_record_ref_v1(form) for form in ("KERNEL", "AVAILABLE"))
+        with self._current_source_v1():
+            self._check_subject_v1(subject, context)
+            identity = self._identity_v1(subject, context)
+            if self._original_row_v1(release_ref, "AVAILABLE", allow_missing=True) is not None:
+                self._require_current_lp08_kernel_v1(receipt_ref=release_ref, subject=subject, context=context,
+                                                    consumer_ref=LP06_LP08_COMPUTE_AUDIENCE_V1)
+                return release_ref
+            original = self._original_row_v1(kernel_ref, "KERNEL", allow_missing=True)
+            if original is None:
+                evaluated = self._now_v1()
+                kernel, owner_refs, expiry, _ = self._build_kernel_v1(subject, context, input_envelope_ref, evaluated)
+                evidence = self._signed_kernel_record_v1("KERNEL", dict(identity,
+                    input_envelope_ref=input_envelope_ref, owner_input_refs=owner_refs,
+                    input_lock_id=kernel.context.input_lock_id, evaluated_utc_ns=evaluated,
+                    expires_utc_ns=expiry, root_digests=_lp06_baseline_root_digests_v1(kernel),
+                    decision_state=kernel.comparison.state.value, baseline=kernel.comparison.baseline_choice,
+                    comparison_basis=kernel.comparison.comparison_basis.value, paired_predecessor="ABSENT",
+                    authorized_effect="DETERMINISTIC_MATH04_RESEARCH_ONLY"))
+                store._write_v1(_LP06_KERNEL_RECORD_V1, kernel_ref, decision,
+                    dict(form="KERNEL", originals=(asdict(evidence),)), expires=expiry,
+                    current=lambda: self._now_v1(expiry))
+            _, kernel_row = self._original_row_v1(kernel_ref, "KERNEL")
+            signed_kernel, = (_LP06SignedBaselineOriginalV1(**row) for row in kernel_row["originals"])
+            verified = self._verify_signed_v1(signed_kernel, "KERNEL", _LP06_KERNEL_PRINCIPAL_V1)
+            expiry = verified["expires_utc_ns"]
+            _require(verified["input_envelope_ref"] == input_envelope_ref,
+                     "LP06 cannot attach another input receipt to the same kernel")
+            available = self._now_v1(expiry)
+            release = self._signed_kernel_record_v1("AVAILABLE", dict(identity, kernel_ref=kernel_ref,
+                kernel_signature_ref=_lp08_ref_v1("LP06_ORIGINAL_KERNEL_SIGNATURE", signed_kernel.signature_hex),
+                available_utc_ns=available, expires_utc_ns=expiry))
+            store._write_v1(_LP06_KERNEL_RECORD_V1, release_ref, decision,
+                dict(form="AVAILABLE", originals=(asdict(release),)), expires=expiry,
+                current=lambda: self._now_v1(expiry))
+            return release_ref
+
+    def _require_current_lp08_kernel_v1(self, *, receipt_ref, subject, context, consumer_ref):
+        from types import MappingProxyType
+        from .persistence import _lp08_ref_v1
+
+        _require(consumer_ref == LP06_LP08_COMPUTE_AUDIENCE_V1 and receipt_ref == self._kernel_record_ref_v1("AVAILABLE"),
+                 "LP06 original kernel audience or receipt denied", ReasonCode.CAPABILITY_DENIED)
+        with self._current_source_v1():
+            self._check_subject_v1(subject, context)
+            identity = self._identity_v1(subject, context)
+            available_record, available_row = self._original_row_v1(receipt_ref, "AVAILABLE")
+            available_signed, = (_LP06SignedBaselineOriginalV1(**row) for row in available_row["originals"])
+            release = self._verify_signed_v1(available_signed, "AVAILABLE", _LP06_KERNEL_PRINCIPAL_V1)
+            kernel_ref = self._kernel_record_ref_v1("KERNEL")
+            kernel_record, kernel_row = self._original_row_v1(kernel_ref, "KERNEL")
+            signed_kernel, = (_LP06SignedBaselineOriginalV1(**row) for row in kernel_row["originals"])
+            verified = self._verify_signed_v1(signed_kernel, "KERNEL", _LP06_KERNEL_PRINCIPAL_V1)
+            expiry = verified["expires_utc_ns"]
+            evaluated, available = verified["evaluated_utc_ns"], release["available_utc_ns"]
+            now = self._now_v1(expiry)
+            signed_fields = {*identity, "audience", "purpose", "principal", "key_ref", "expires_utc_ns"}
+            _require(set(release) == signed_fields | {"kernel_ref", "kernel_signature_ref", "available_utc_ns"}
+                     and set(verified) == signed_fields | {"input_envelope_ref", "owner_input_refs", "input_lock_id",
+                        "evaluated_utc_ns", "root_digests", "decision_state", "baseline", "comparison_basis",
+                        "paired_predecessor", "authorized_effect"}
+                     and all(release.get(field) == verified.get(field) == value for field, value in identity.items())
+                     and release["kernel_ref"] == kernel_ref
+                     and release["kernel_signature_ref"] == _lp08_ref_v1(
+                         "LP06_ORIGINAL_KERNEL_SIGNATURE", signed_kernel.signature_hex,
+                     )
+                     and expiry == release["expires_utc_ns"] == kernel_record.expires_utc_ns == available_record.expires_utc_ns
+                     and type(evaluated) is type(available) is int
+                     and subject.valuation_cutoff_ns <= evaluated <= kernel_record.observed_utc_ns <= available
+                     <= available_record.observed_utc_ns <= now < expiry,
+                     "LP06 original kernel publication clock, digest or scope changed", ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE)
+            input_ref = verified["input_envelope_ref"]
+            kernel, owner_refs, input_expiry, original_inputs = self._build_kernel_v1(subject, context, input_ref, evaluated)
+            _require(expiry == input_expiry and verified["owner_input_refs"] == list(owner_refs)
+                     and verified["input_lock_id"] == kernel.context.input_lock_id
+                     and verified["root_digests"] == _lp06_baseline_root_digests_v1(kernel)
+                     and verified["decision_state"] == kernel.comparison.state.value
+                     and verified["baseline"] == list(kernel.comparison.baseline_choice)
+                     and verified["comparison_basis"] == kernel.comparison.comparison_basis.value
+                     and verified["paired_predecessor"] == "ABSENT"
+                     and verified["authorized_effect"] == "DETERMINISTIC_MATH04_RESEARCH_ONLY",
+                     "LP06 positive proof requires all four exact original roots", ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE)
+
+        def current_check(*, validate_parents=False):
+            _require(type(validate_parents) is bool, "LP06 original read scope required")
+            with self._current_source_v1(expiry):
+                self._check_subject_v1(subject, context)
+                _require(self._original_row_v1(receipt_ref, "AVAILABLE") == (available_record, available_row),
+                         "LP06 original current availability row changed", ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE)
+                if validate_parents:
+                    _require(self._original_row_v1(kernel_ref, "KERNEL") == (kernel_record, kernel_row)
+                             and self._original_row_v1(input_ref, "INPUTS") == original_inputs,
+                             "LP06 original kernel or owner inputs changed", ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE)
+
+        refs_by_gate = MappingProxyType({gate: (ref,) for (gate, _), ref in zip(_LP06_BASELINE_INPUT_ROLES_V1, owner_refs, strict=True)})
+        return _LP06ResearchNoTradeReadV1(kernel, receipt_ref, kernel.context.input_lock_id, kernel_ref,
+            (receipt_ref, kernel_ref, *kernel.context.source_refs), evaluated, available, expiry,
+            self._trust.generation, refs_by_gate, current_check)

@@ -561,6 +561,10 @@ def test_st12_owner_authorized_branches_are_exactly_validation_only(
         assert_selected_branch(*LP06_BRANCH_CASE, generic_pr_authority=False)
         assert context.S1_LP07_GROUNDED_LLM_BRANCH == LP07_BRANCH_CASE[0]
         assert_selected_branch(*LP07_BRANCH_CASE, generic_pr_authority=False)
+        lp08 = "s1-lp08-bounded-research-scouting"
+        assert context.S1_LP08_BOUNDED_RESEARCH_BRANCH == lp08
+        assert_selected_branch(lp08, (lp08.upper(), lp08 + "-copy", lp08 + "/"), generic_pr_authority=False)
+        assert context.is_owner_authorized_validation_branch("refs/heads/" + lp08)
         assert not context.is_pr_or_later_branch("refs/heads/" + lp05, 1)
         scheduled = "s1-kalshi-scheduled-fee-scenario"
         assert context.S1_KALSHI_SCHEDULED_FEE_SCENARIO_BRANCH == scheduled

@@ -24,9 +24,75 @@ from tools.ci_branch_context import (
     S1_LP05_EXECUTION_SCIENCE_BRANCH,
     S1_LP06_PORTFOLIO_ECONOMICS_BRANCH,
     S1_LP07_GROUNDED_LLM_BRANCH,
+    S1_LP08_BOUNDED_RESEARCH_BRANCH,
     S1_LAUNCH_GRAPH_IMPLEMENTATION_BRANCH,
     S1_PIT_DATA_PHASE_A_01_IMPLEMENTATION_BRANCH,
     S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH,
+)
+
+
+S1_LP08_MARKET_ALPHA_PATH = (
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/market_alpha_intelligence.py"
+)
+S1_LP08_BOUNDED_RESEARCH_ALLOWED_EXACT_PATHS = frozenset(
+    {
+        "docs/master_plan/generated/PR152_GrandGlobalDebugLogicalConsistencyAuditEntireQTTRepo.report.json",
+        "src/qtt/agents/pr169_agent_orch1_resolvers.py",
+        "src/qtt/memory/pr168_mem1/query_api.py",
+        "src/qtt/plugins/source_intake.py",
+        "src/qtt/service/owner_source_use.py",
+        "src/qtt/service/pr169_svc1_resolvers.py",
+        "src/qtt/stage1_prediction_markets/pr168_rp5e_stack_generator/stack_generator.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/__init__.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/agent_policy.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/input_resolver.py",
+        S1_LP08_MARKET_ALPHA_PATH,
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/models.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/parameter_policy.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/persistence.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/point_in_time.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/portfolio_economics.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/receipts.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/serialization.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/service.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/source_policy.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/sqlite_reference.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/stage1_launch_graph.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/validation.py",
+        "tests/fail_closed/test_run_validation_gates.py",
+        "tests/pr162e/test_pr162e_external_candidate_intake.py",
+        "tests/pr168_mem1/test_mem1_drift_cooldown_retest.py",
+        "tests/pr168_mem1/test_mem1_no_global_formula_ban.py",
+        "tests/pr168_rp5e/test_budget_policy.py",
+        "tests/pr168_rp5e/test_context_pool_selector.py",
+        "tests/pr169_agent_orch1/test_dag_task_receipts.py",
+        "tests/pr169_svc1/test_pr169_svc1.py",
+        "tests/source_evidence/test_s1_pit_data_phase_a_01.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/accounting/test_contract_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/architecture/test_repository_file_closure.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/operations/test_runtime_topology.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/test_integration_snapshot_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/test_policy_state_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_b/test_service_operations.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_e/test_adversarial_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_e/test_integration_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_e/test_policy_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_model_risk_llm_matrix.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_replay_paper_evidence_matrix.py",
+        "tests/tools/test_changed_area_validation_router.py",
+        "tests/tools/test_ci_branch_context.py",
+        "tests/tools/test_validate_repair_pr_changed_file_scope.py",
+        "tests/tools/test_validation_inventory.py",
+        "tests/tools/test_validation_scope_registry.py",
+        "tools/changed_area_validation_router.py",
+        "tools/ci_branch_context.py",
+        "tools/independent_validate_qku_computation_control_plane_architecture.py",
+        "tools/independent_validate_qku_computation_control_plane_e.py",
+        "tools/independent_validate_qku_computation_control_plane_execution.py",
+        "tools/validate_no_runtime_artifacts.py",
+        "tools/validation_inventory.py",
+        "tools/validation_scope_registry.py",
+    }
 )
 
 
@@ -3413,6 +3479,16 @@ def explain_pr_scope_decision(branch: str, path: str) -> dict[str, object]:
             "pr_id": None,
             "matched_rule": forbidden_reason,
             "reason": "forbidden_path",
+        }
+    if normalize_branch_context(branch_name) == S1_LP08_BOUNDED_RESEARCH_BRANCH:
+        allowed = normalized in S1_LP08_BOUNDED_RESEARCH_ALLOWED_EXACT_PATHS
+        return {
+            "allowed": allowed,
+            "branch": S1_LP08_BOUNDED_RESEARCH_BRANCH,
+            "normalized_path": normalized,
+            "pr_id": "S1-LP08-BOUNDED-RESEARCH",
+            "matched_rule": f"exact:{normalized}" if allowed else "no_s1_lp08_exact_scope_rule",
+            "reason": "registered_exact_path" if allowed else "path_not_registered_for_pr_scope",
         }
     if normalize_branch_context(branch_name) == S1_LP07_GROUNDED_LLM_BRANCH:
         allowed = normalized in S1_LP07_GROUNDED_LLM_ALLOWED_EXACT_PATHS

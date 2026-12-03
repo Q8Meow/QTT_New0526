@@ -255,6 +255,7 @@ def test_qku_shared_integration_paths_use_the_exact_allowlists() -> None:
                 inventory.S1_LP05_EXECUTION_SCIENCE_PATH,
                 inventory.S1_LP06_PORTFOLIO_ECONOMICS_PATH,
                 *inventory.S1_LP07_MODEL_INTELLIGENCE_PATHS,
+                inventory.S1_LP08_MARKET_ALPHA_PATH,
             )
         )
     for path in inventory.QKU_ALLOWED_EXACT_PATHS:

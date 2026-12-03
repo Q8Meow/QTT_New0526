@@ -1450,6 +1450,95 @@ def validate_domain(domain: str) -> list[str]:
     return failures
 
 
+def _validate_ap2_policy_contract() -> tuple[str, ...]:
+    """Independently read the resident policy topology and operation matrix."""
+    tree = ast.parse((PACKAGE / "agent_policy.py").read_text(encoding="utf-8"))
+    values = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            identifier = node.targets[0].id
+            if identifier in {
+                "_AP2_TASK_ROWS_V2", "_AP2_EDGE_ROWS_V2", "_AP2_OPERATION_PROFILE_ROWS_V2",
+                "_AP2_GATE_ROWS_V2", "_AP2_PREDECESSOR_ROWS_V2", "AP2_PUBLIC_ROOT_NAMES_V2",
+            }:
+                values[identifier] = ast.literal_eval(node.value)
+    failures = []
+    tasks = values.get("_AP2_TASK_ROWS_V2", ())
+    edges = values.get("_AP2_EDGE_ROWS_V2", ())
+    expected_tasks = tuple(f"AP2-T{ordinal:02}" for ordinal in range(1, 12))
+    expected_edges = (
+        (1,2,"REQUIRED_PASS_BARRIER"), (2,3,"REQUIRED_PASS_BARRIER"),
+        (3,4,"REQUIRED_TERMINAL_EVIDENCE"), (3,5,"REQUIRED_TERMINAL_EVIDENCE"),
+        (4,5,"REQUIRED_TERMINAL_EVIDENCE"), (4,6,"OPTIONAL_EVIDENCE_NO_BLOCK"),
+        (2,7,"REQUIRED_TERMINAL_EVIDENCE"), (3,7,"REQUIRED_TERMINAL_EVIDENCE"),
+        (4,7,"REQUIRED_TERMINAL_EVIDENCE"), (5,7,"REQUIRED_TERMINAL_EVIDENCE"),
+        (6,7,"OPTIONAL_EVIDENCE_NO_BLOCK"), (2,8,"REQUIRED_TERMINAL_EVIDENCE"),
+        (3,8,"REQUIRED_TERMINAL_EVIDENCE"), (4,8,"REQUIRED_TERMINAL_EVIDENCE"),
+        (5,8,"REQUIRED_TERMINAL_EVIDENCE"), (6,8,"OPTIONAL_EVIDENCE_NO_BLOCK"),
+        (7,8,"REQUIRED_TERMINAL_EVIDENCE"), (8,9,"REQUIRED_TERMINAL_EVIDENCE"),
+        (2,9,"REQUIRED_PASS_BARRIER"), (9,10,"PROJECTION_ONLY"), (9,11,"REQUIRED_TERMINAL_EVIDENCE"),
+    )
+    if tuple(row[0] for row in tasks) != expected_tasks or edges != tuple(
+        (f"AP2-E{i:02}", f"AP2-T{a:02}", f"AP2-T{b:02}", kind)
+        for i, (a, b, kind) in enumerate(expected_edges, 1)
+    ):
+        failures.append("AP2 producer-to-consumer graph differs from the current 11-node contract")
+    profiles = values.get("_AP2_OPERATION_PROFILE_ROWS_V2", ())
+    expected_operations = (
+        "resolve_identity", "resolve_contextual_computability", "resolve_applicable_stack", "resolve_required_inputs",
+        "compute_component", "compute_stack", "compare_with_no_trade", "evaluate_trade_plan", "get_snapshot_view",
+        "explain_resolution", "submit_candidate_proposal", "request_materialization_work_order",
+        "compile_replay_paper_cohort", "register_replay_paper_result", "build_evidence_bundle",
+    )
+    diag, compute, record = "DIAGNOSTIC", "COMPUTE", "RECORD"
+    expected_classes = (diag, diag, diag, diag, compute, compute, compute, compute, diag, diag, record, diag, compute, record, record)
+    for i, (operation, class_ref) in enumerate(zip(expected_operations, expected_classes, strict=True), 1):
+        admission = tuple(range(1, 5))
+        domain = (5, 6, 7, 12)
+        conditional = (("accounting_material", 9), ("custody_material", 11),
+                       ("execution_material", 8), ("risk_material", 10))
+        if i in (1, 9, 10):
+            required, conditional = admission, ()
+        elif i in (7, 8, 11, 14):
+            required, conditional = tuple(range(1, 13)), ()
+        elif i == 12:
+            required = (*admission, 5, 6, 7)
+            conditional = (*conditional[:3], ("numeric_material", 12), conditional[-1])
+        else:
+            required = (*admission, *domain)
+        expected = (
+            operation, f"AP2-OPPROFILE-{i:02}", class_ref,
+            tuple(f"AP2-G{gate:02}" for gate in required),
+            tuple((key, f"AP2-G{gate:02}") for key, gate in conditional),
+        )
+        if len(profiles) != len(expected_operations) or profiles[i-1] != expected:
+            failures.append(f"AP2 operation profile {i} does not bind {operation} with its declared gates")
+    gate_ids = tuple(row[0] for row in values.get("_AP2_GATE_ROWS_V2", ()))
+    predecessor_rows = values.get("_AP2_PREDECESSOR_ROWS_V2", ())
+    if gate_ids != tuple(f"AP2-G{i:02}" for i in range(1, 13)) or tuple(
+        row[0] for row in predecessor_rows
+    ) != tuple(f"AP2-PRED-{i:03}" for i in range(1, 26)) or any(
+        not set(row[2]) <= set(gate_ids) for row in predecessor_rows
+    ):
+        failures.append("AP2 gate or predecessor custody roster is incomplete")
+    expected_roots = (
+        "LaunchAgentTaskDAGV1", "DecisionFusionPolicyBindingV1", "TypedDisagreementRegistryV1",
+        "AgentBudgetAndTerminationPolicyV1", "AgentCapabilityReceiptV1",
+    )
+    if values.get("AP2_PUBLIC_ROOT_NAMES_V2") != expected_roots:
+        failures.append("AP2 immutable terminal roots do not match the owner specification")
+    r_types = {
+        node.name for node in tree.body if isinstance(node, ast.ClassDef)
+        and any(isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Name)
+                and decorator.func.id == "dataclass"
+                and {keyword.arg: ast.literal_eval(keyword.value) for keyword in decorator.keywords}
+                    == {"frozen": True, "slots": True} for decorator in node.decorator_list)
+    }
+    if not set((*expected_roots, "AgentPolicyEvaluationBundleV2", "AgentPolicyContextV2")) <= r_types:
+        failures.append("AP2 terminal projections must remain fixed immutable closed types")
+    return tuple(failures)
+
+
 def main(domain: str | None = None) -> int:
     selected = domain or "all"
     domains = tuple(DOMAIN_PREFIXES) if selected == "all" else (selected,)
@@ -1458,6 +1547,8 @@ def main(domain: str | None = None) -> int:
         for current_domain in domains
         for failure in validate_domain(current_domain)
     ]
+    if "agent" in domains:
+        failures.extend(_validate_ap2_policy_contract())
     if failures:
         print("\n".join(dict.fromkeys(failures)), file=sys.stderr)
         return 1

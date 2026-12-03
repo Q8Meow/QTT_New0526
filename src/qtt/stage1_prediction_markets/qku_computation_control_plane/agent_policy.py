@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 from enum import StrEnum
+from hashlib import sha256
+from secrets import token_hex
 import json
 import math
 from pathlib import Path
 import re
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Literal, Mapping
 
 from src.qtt.agents.pr169_agent_orch1_resolvers import (
     AgentOrchPolicySnapshotV1,
@@ -956,12 +959,12 @@ class AgentCapabilityDecisionV1:
         component_or_template_ref: str,
     ) -> bool:
         required_scope = {
-            "independent_review_only",
-            f"context_ref={context_ref}".casefold(),
-            f"input_lock_id={input_lock_id}".casefold(),
-            f"component_or_template_ref={component_or_template_ref}".casefold(),
+            "INDEPENDENT_REVIEW_ONLY",
+            f"context_ref={context_ref}",
+            f"input_lock_id={input_lock_id}",
+            f"component_or_template_ref={component_or_template_ref}",
         }
-        actual_scope = {ref.casefold() for ref in self.scope_refs}
+        actual_scope = set(self.scope_refs)
         return (
             self.eligible
             and self.operation_id == "build_evidence_bundle"
@@ -2170,6 +2173,72 @@ class AgentCapabilityResolverV1:
             )
         return row
 
+    def _require_current_launch_agent_invocation_v1(
+        self,
+        *,
+        capability_bundle_id: str,
+        principal_id: str,
+        operation_id: str,
+        observed_at_utc: datetime,
+        context_ref: str,
+    ) -> datetime:
+        """Recheck the scope and lease of an independently verified original invocation."""
+        _require_ap2_v2(
+            all(_ap2_text_v2(value) for value in (capability_bundle_id, principal_id, operation_id, context_ref))
+            and _ap2_utc_v2(observed_at_utc),
+            ReasonCode.TASK_SCOPE_MISMATCH, "AP2 original invocation locator is invalid",
+        )
+        bundle = self._bundles.get(capability_bundle_id)
+        snapshot = self.policy_store.snapshot
+        _require_ap2_v2(
+            bundle is not None
+            and principal_id == bundle.principal_id and bundle.quarantined is False
+            and bundle.trust_state == "SUFFICIENT_FOR_NO_EFFECT_REVIEW",
+            ReasonCode.CAPABILITY_DENIED, "AP2 original invocation not current",
+        )
+        envelope = bundle.task_envelope
+        _require_ap2_v2(
+            envelope.get("principal_id") == principal_id
+            and envelope.get("current_agent_id") == bundle.current_agent_id
+            and envelope.get("role_ref") == bundle.role_ref and envelope.get("duty_ref") == bundle.duty_ref
+            and operation_id in _AP2_OPERATION_PROFILES_V2 and envelope.get("operation_id") == operation_id
+            and envelope.get("context_ref") == context_ref
+            and envelope.get("policy_version") == snapshot.policy_version == POLICY_VERSION
+            and envelope.get("registry_version") == snapshot.registry_version
+            and envelope.get("no_effect_profile_ref") == NO_EFFECT_PROFILE_REF,
+            ReasonCode.TASK_SCOPE_MISMATCH, "AP2 original invocation binding changed",
+        )
+        memberships = tuple(snapshot.identity_map.resolve(source_id) for source_id in bundle.certified_source_agent_ids)
+        _require_ap2_v2(
+            any(bundle.current_agent_id in member.current_principal_refs and bundle.role_ref in member.current_role_refs
+                and bundle.duty_ref in member.current_duty_refs and set(bundle.permission_scope) <= set(member.intersection_scope)
+                for member in memberships),
+            ReasonCode.DUTY_MISMATCH, "AP2 original invocation duty or permissions changed",
+        )
+        task = snapshot.agent_orch_task_rows.get(envelope.get("task_id"))
+        _require_ap2_v2(
+            task is not None and task.get("object_type") == "AgentTaskEnvelopeV1"
+            and task.get("object_version") == snapshot.registry_version
+            and task.get("runtime_side_effect_allowed") is False
+            and set(bundle.permission_scope) <= set(task.get("allowed_actions", ())),
+            ReasonCode.TASK_ENVELOPE_STALE, "AP2 original agent task changed",
+        )
+        boundary = bundle.boundary_state
+        _require_ap2_v2(boundary.state is AgentSafetyStateV1.GREEN, ReasonCode.SAFETY_STATE_STALE,
+                       "AP2 original invocation has no current green safety state")
+        try:
+            observed = datetime.fromisoformat(boundary.observed_at.replace("Z", "+00:00"))
+            expiry = datetime.fromisoformat(boundary.valid_until.replace("Z", "+00:00"))
+            deadline = datetime.fromisoformat(envelope["deadline"].replace("Z", "+00:00"))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise AuthorityDeniedError(ReasonCode.TASK_ENVELOPE_STALE, "AP2 original lease is malformed") from exc
+        _require_ap2_v2(
+            all(_ap2_utc_v2(item) for item in (observed, expiry, deadline))
+            and observed <= observed_at_utc < min(expiry, deadline),
+            ReasonCode.DEADLINE_EXCEEDED, "AP2 original invocation lease expired or unavailable",
+        )
+        return min(expiry, deadline)
+
     def _decision(
         self,
         *,
@@ -3118,3 +3187,1774 @@ def no_effect_authority_is_closed() -> bool:
             "llm_inference_allowed",
         )
     )
+
+# AP2 closed shapes and registries from the active Stage-1 agent policy contract.
+
+class AgentPolicyAuthorityDispositionV2(StrEnum):
+    ELIGIBLE_NO_EFFECT = "ELIGIBLE_NO_EFFECT"
+    OWNER_ESCALATION_REQUIRED = "OWNER_ESCALATION_REQUIRED"
+    DENIED = "DENIED"
+    QUARANTINED = "QUARANTINED"
+
+
+class AgentPolicyActionDispositionV2(StrEnum):
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    CONTINUE_NO_EFFECT = "CONTINUE_NO_EFFECT"
+    MORE_EVIDENCE_REQUIRED = "MORE_EVIDENCE_REQUIRED"
+    UNAVAILABLE = "UNAVAILABLE"
+    NO_TRADE = "NO_TRADE"
+    SAFE_HOLD = "SAFE_HOLD"
+    SUBMIT_DISABLED = "SUBMIT_DISABLED"
+
+
+class AgentPolicyOptionalLaneDispositionV2(StrEnum):
+    NOT_REQUESTED = "NOT_REQUESTED"
+    ADMITTED_EVIDENCE_ONLY = "ADMITTED_EVIDENCE_ONLY"
+    CLASSICAL_ONLY = "CLASSICAL_ONLY"
+
+
+class AgentPolicyResearchDispositionV2(StrEnum):
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    CONTINUE_OWNER_RESEARCH_REQUEST = "CONTINUE_OWNER_RESEARCH_REQUEST"
+    STOP_RESEARCH = "STOP_RESEARCH"
+
+
+class AgentPolicyOwnerViewDispositionV2(StrEnum):
+    AVAILABLE = "AVAILABLE"
+    UNAVAILABLE = "UNAVAILABLE"
+
+
+class AgentPolicyTaskRequirementV2(StrEnum):
+    REQUIRED_HARD_GATE = "REQUIRED_HARD_GATE"
+    REQUIRED = "REQUIRED"
+    REQUIRED_WHEN_MATERIAL = "REQUIRED_WHEN_MATERIAL"
+    REQUIRED_FOR_MODEL_MATERIAL_ACTION = "REQUIRED_FOR_MODEL_MATERIAL_ACTION"
+    REQUIRED_FOR_ECONOMIC_ACTION = "REQUIRED_FOR_ECONOMIC_ACTION"
+    REQUIRED_FOR_OWNER_VIEW = "REQUIRED_FOR_OWNER_VIEW"
+    OPTIONAL_ASYNC_CHALLENGER = "OPTIONAL_ASYNC_CHALLENGER"
+
+
+class AgentPolicyEdgeKindV2(StrEnum):
+    REQUIRED_PASS_BARRIER = "REQUIRED_PASS_BARRIER"
+    REQUIRED_TERMINAL_EVIDENCE = "REQUIRED_TERMINAL_EVIDENCE"
+    OPTIONAL_EVIDENCE_NO_BLOCK = "OPTIONAL_EVIDENCE_NO_BLOCK"
+    PROJECTION_ONLY = "PROJECTION_ONLY"
+
+
+class AgentPolicyGateStateV2(StrEnum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    NOT_APPLICABLE_WITH_PROOF = "NOT_APPLICABLE_WITH_PROOF"
+
+
+class AgentPolicyTaskStateV2(StrEnum):
+    NOT_STARTED = "NOT_STARTED"
+    BLOCKED_BY_PREDECESSOR = "BLOCKED_BY_PREDECESSOR"
+    RUNNING_LOCAL_NO_EFFECT = "RUNNING_LOCAL_NO_EFFECT"
+    TERMINAL_PASS = "TERMINAL_PASS"
+    TERMINAL_RESTRICTIVE = "TERMINAL_RESTRICTIVE"
+    TERMINAL_OPTIONAL_ABSENT = "TERMINAL_OPTIONAL_ABSENT"
+    TERMINAL_CANCELED_OR_REVOKED = "TERMINAL_CANCELED_OR_REVOKED"
+
+
+class DisagreementResolutionStateV2(StrEnum):
+    OPEN = "OPEN"
+    RESOLVED_CANONICAL_OWNER = "RESOLVED_CANONICAL_OWNER"
+    RESOLVED_INDEPENDENT_ORACLE = "RESOLVED_INDEPENDENT_ORACLE"
+    OWNER_ESCALATION_REQUIRED = "OWNER_ESCALATION_REQUIRED"
+    SUPERSEDED_CORRECTION = "SUPERSEDED_CORRECTION"
+
+
+class AgentContentTaintClassV2(StrEnum):
+    TRUSTED_TYPED = "TRUSTED_TYPED"
+    UNTRUSTED_DATA = "UNTRUSTED_DATA"
+    PROHIBITED_SECRET_OR_PRIVATE = "PROHIBITED_SECRET_OR_PRIVATE"
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyDiagnosticsV1:
+    ordered_reason_codes: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    limitation_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentInvocationBindingV1:
+    invocation_id: str
+    base_capability_decision_ref: str
+    worker_principal_id: str
+    service_audience: Literal["QKUComputationControlPlaneV1"]
+    operation_id: str
+    resource_refs: tuple[str, ...]
+    sender_binding_ref: str
+    sender_binding_kind: Literal["IN_PROCESS_ADMITTED_CONTEXT"]
+    policy_revocation_epoch: int
+    delegation_context: Literal["ABSENT_NOT_AUTHORIZED"]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPredecessorEvidenceBindingV1:
+    binding_id: str
+    producer_contract_name: str
+    producer_owner_ref: str
+    producer_bundle_ref: str
+    producer_root_ref: str
+    producer_receipt_ref: str
+    producer_semantic_version: str
+    context_ref: str
+    input_lock_id: str
+    profile_ids: tuple[str, ...]
+    source_epoch_refs: tuple[str, ...]
+    snapshot_version_refs: tuple[str, ...]
+    parameter_policy_ref: str
+    evaluated_at_utc: datetime
+    valid_until_utc: datetime
+    policy_revocation_epoch: int
+    evidence_state: Literal["VALIDATED_NO_EFFECT", "UNAVAILABLE", "INVALID", "STALE", "CONFLICT"]
+    validation_receipt_refs: tuple[str, ...]
+    runtime_effect_authorized: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyContextV2:
+    context_id: str
+    input_lock_id: str
+    selected_profile_ids: tuple[str, ...]
+    market_scope_ref: str
+    venue_scope_ref: str
+    candidate_scope_ref: str
+    portfolio_scope_ref_or_explicit_absence: str
+    operation_profile_ref: str
+    policy_version: str
+    registry_version: str
+    implementation_version_requirements: tuple[str, ...]
+    source_epoch_refs: tuple[str, ...]
+    snapshot_version_refs: tuple[str, ...]
+    parameter_policy_ref: str
+    evaluated_at_utc: datetime
+    valid_until_utc: datetime
+    policy_revocation_epoch: int
+    no_effect_profile_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPrincipalSelectorV2:
+    selector_id: str
+    required_current_role_refs: tuple[str, ...]
+    required_current_duty_refs: tuple[str, ...]
+    excluded_principal_refs: tuple[str, ...]
+    excluded_evidence_cluster_refs: tuple[str, ...]
+    review_purpose: Literal["NUMERICAL_RECONSTRUCTION", "SOURCE_CORROBORATION"]
+    tie_break: str
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchAgentTaskTemplateV2:
+    task_id: str
+    task_class: str
+    principal_selector: AgentPrincipalSelectorV2
+    evidence_producer_operation_id: str
+    internal_surface: str
+    requirement: AgentPolicyTaskRequirementV2
+    required_evidence_classes: tuple[str, ...]
+    hard_gate_ids: tuple[str, ...]
+    input_contract_refs: tuple[str, ...]
+    output_contract_refs: tuple[str, ...]
+    failure_rule_refs: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchAgentTaskEdgeV2:
+    edge_id: str
+    producer_task_id: str
+    consumer_task_id: str
+    edge_kind: AgentPolicyEdgeKindV2
+    satisfaction_rule_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTaskInstanceReceiptV2:
+    instance_id: str
+    evaluation_id: str
+    task_id: str
+    resolved_principal_id: str | None
+    resolved_current_agent_id: str | None
+    resolved_role_ref: str | None
+    resolved_duty_ref: str | None
+    base_capability_decision_ref: str | None
+    invocation_binding_ref: str | None
+    state: AgentPolicyTaskStateV2
+    context_ref: str
+    predecessor_receipt_refs: tuple[str, ...]
+    output_refs: tuple[str, ...]
+    ordered_reason_codes: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    started_duration_ns: int | None
+    completed_duration_ns: int | None
+    recorded_at_utc: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchAgentTaskDAGV1:
+    schema_version: str
+    dag_id: str
+    context: AgentPolicyContextV2
+    diagnostics: AgentPolicyDiagnosticsV1
+    task_templates: tuple[LaunchAgentTaskTemplateV2, ...]
+    edges: tuple[LaunchAgentTaskEdgeV2, ...]
+    topological_order: tuple[str, ...]
+    root_task_ids: tuple[str, ...]
+    terminal_task_ids: tuple[str, ...]
+    optional_task_ids: tuple[str, ...]
+    gate_applicability_matrix_ref: str
+    policy_revocation_epoch: int
+    no_effect_profile_ref: str
+    runtime_effect_authorized: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
+class GateApplicabilityProofV2:
+    proof_id: str
+    operation_profile_ref: str
+    gate_id: str
+    state: Literal["NOT_APPLICABLE_WITH_PROOF"]
+    canonical_owner_ref: str
+    context_ref: str
+    evidence_refs: tuple[str, ...]
+    valid_until_utc: datetime
+    policy_revocation_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyHardGateResultV2:
+    gate_id: str
+    state: AgentPolicyGateStateV2
+    canonical_owner_ref: str
+    context_ref: str
+    applicability_proof_ref_or_explicit_absence: str
+    evidence_refs: tuple[str, ...]
+    reason_codes: tuple[str, ...]
+    authority_disposition: AgentPolicyAuthorityDispositionV2
+    action_disposition: AgentPolicyActionDispositionV2
+    research_disposition: AgentPolicyResearchDispositionV2
+    valid_until_utc: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionFusionPolicyBindingV1:
+    schema_version: str
+    binding_id: str
+    context: AgentPolicyContextV2
+    diagnostics: AgentPolicyDiagnosticsV1
+    base_capability_decision_ref: str
+    gate_results: tuple[AgentPolicyHardGateResultV2, ...]
+    economic_decision_receipt_ref_or_explicit_absence: str
+    no_trade_alternative_ref: str
+    admissible_alternative_refs: tuple[str, ...]
+    disagreement_registry_ref: str
+    optional_quantum_challenger_ref_or_explicit_absence: str
+    authority_disposition: AgentPolicyAuthorityDispositionV2
+    action_disposition: AgentPolicyActionDispositionV2
+    optional_lane_disposition: AgentPolicyOptionalLaneDispositionV2
+    research_disposition: AgentPolicyResearchDispositionV2
+    required_restrictive_controls: tuple[str, ...]
+    ordered_reason_codes: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    policy_revocation_epoch: int
+    runtime_effect_authorized: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
+class TypedDisagreementClaimV2:
+    claim_id: str
+    principal_id: str
+    current_agent_id: str
+    duty_ref: str
+    subject_ref: str
+    claimed_value_ref: str
+    unit_ref: str
+    basis_ref: str
+    context_ref: str
+    input_lock_id: str
+    observed_at_utc: datetime
+    available_at_utc: datetime
+    evidence_refs: tuple[str, ...]
+    evidence_lineage_cluster_ref: str
+    limitation_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TypedDisagreementRecordV2:
+    disagreement_id: str
+    class_id: str
+    subject_ref: str
+    context_ref: str
+    input_lock_id: str
+    claims: tuple[TypedDisagreementClaimV2, ...]
+    canonical_owner_ref: str
+    canonical_owner_receipt_ref_or_explicit_absence: str
+    independent_oracle_ref_or_explicit_absence: str
+    resolution_state: DisagreementResolutionStateV2
+    authority_disposition: AgentPolicyAuthorityDispositionV2
+    action_disposition: AgentPolicyActionDispositionV2
+    optional_lane_disposition: AgentPolicyOptionalLaneDispositionV2
+    research_disposition: AgentPolicyResearchDispositionV2
+    evidence_refs: tuple[str, ...]
+    correction_of_ref_or_explicit_absence: str
+    superseded_by_ref_or_explicit_absence: str
+    recorded_at_utc: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TypedDisagreementRegistryV1:
+    schema_version: str
+    registry_id: str
+    context: AgentPolicyContextV2
+    diagnostics: AgentPolicyDiagnosticsV1
+    class_ids: tuple[str, ...]
+    records: tuple[TypedDisagreementRecordV2, ...]
+    evidence_lineage_graph_ref: str
+    unresolved_record_ids: tuple[str, ...]
+    resolved_record_ids: tuple[str, ...]
+    correction_chain_refs: tuple[str, ...]
+    policy_revocation_epoch: int
+    runtime_effect_authorized: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetDimensionGrantV2:
+    dimension_id: str
+    granted_units: int
+    unit_ref: str
+    authority_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTaskBudgetProfileV2:
+    profile_id: str
+    task_id: str
+    grants: tuple[BudgetDimensionGrantV2, ...]
+    duration_budget_ns: int
+    deadline_utc: datetime
+    automatic_retry_count: int
+    explicit_retry_policy_ref_or_explicit_absence: str
+    parent_budget_ref_or_explicit_absence: str
+
+
+@dataclass(frozen=True, slots=True)
+class AgentBudgetConsumptionReceiptV2:
+    receipt_id: str
+    profile_ref: str
+    task_instance_ref: str
+    granted_units: tuple[tuple[str, int], ...]
+    consumed_units: tuple[tuple[str, int], ...]
+    available_units: tuple[tuple[str, int], ...]
+    reserved_units: tuple[tuple[str, int], ...]
+    child_reservation_refs: tuple[str, ...]
+    duration_consumed_ns: int
+    effective_remaining_time_ns: int
+    recorded_at_utc: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AgentBudgetAndTerminationPolicyV1:
+    schema_version: str
+    policy_id: str
+    context: AgentPolicyContextV2
+    diagnostics: AgentPolicyDiagnosticsV1
+    budget_dimension_registry: tuple[tuple[str, str], ...]
+    task_budget_profiles: tuple[AgentTaskBudgetProfileV2, ...]
+    duration_clock_id: str
+    parent_cancellation_ref_or_explicit_absence: str
+    effective_remaining_time_rule: str
+    evi_math_ref: Literal["MATH-26"]
+    evi_uncertainty_policy_ref: str
+    evi_cost_classes: tuple[str, ...]
+    continuation_comparator: Literal["CONSERVATIVE_NET_EVI_LCB_STRICTLY_GREATER_THAN_ZERO"]
+    research_disposition: AgentPolicyResearchDispositionV2
+    policy_revocation_epoch: int
+    runtime_effect_authorized: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
+class DelegatedAuthorityContextV1:
+    delegation_id: str
+    parent_capability_decision_ref: str
+    sender_binding_ref: str
+    audience_ref: str
+    resource_refs: tuple[str, ...]
+    action_refs: tuple[str, ...]
+    issued_at_utc: datetime
+    expires_at_utc: datetime
+    delegation_depth: int
+    fanout_ordinal: int
+    redelegation_allowed: Literal[False]
+
+
+@dataclass(frozen=True, slots=True)
+class TraceContextReceiptV2:
+    receipt_id: str
+    handling_mode: Literal["FORWARDED", "PARTICIPATED_CHILD", "INVALID_DISCARDED_NEW_ROOT"]
+    input_traceparent_or_explicit_absence: str
+    input_tracestate_or_explicit_absence: str
+    output_traceparent: str
+    output_tracestate_or_explicit_absence: str
+    correlation_only: Literal[True]
+    authority_created: Literal[False]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentCapabilityReceiptV1:
+    schema_version: str
+    receipt_id: str
+    base_decision: AgentCapabilityDecisionV1
+    invocation_binding: AgentInvocationBindingV1
+    context: AgentPolicyContextV2
+    diagnostics: AgentPolicyDiagnosticsV1
+    task_instance: AgentTaskInstanceReceiptV2
+    delegation_context_or_explicit_absence: DelegatedAuthorityContextV1 | Literal["ABSENT_NOT_AUTHORIZED"]
+    budget_receipt: AgentBudgetConsumptionReceiptV2
+    hard_gate_results: tuple[AgentPolicyHardGateResultV2, ...]
+    disagreement_refs: tuple[str, ...]
+    economic_decision_receipt_ref_or_explicit_absence: str
+    authority_disposition: AgentPolicyAuthorityDispositionV2
+    action_disposition: AgentPolicyActionDispositionV2
+    optional_lane_disposition: AgentPolicyOptionalLaneDispositionV2
+    research_disposition: AgentPolicyResearchDispositionV2
+    owner_view_disposition: AgentPolicyOwnerViewDispositionV2
+    required_restrictive_controls: tuple[str, ...]
+    ordered_reason_codes: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    limitation_codes: tuple[str, ...]
+    idempotency_key: str
+    trace_context: TraceContextReceiptV2
+    policy_revocation_epoch: int
+    no_effect_profile_ref: str
+    runtime_effect_authorized: Literal[False] = False
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyEvaluationBundleV2:
+    bundle_id: str
+    context: AgentPolicyContextV2
+    task_dag: LaunchAgentTaskDAGV1
+    fusion: DecisionFusionPolicyBindingV1
+    disagreements: TypedDisagreementRegistryV1
+    budgets: AgentBudgetAndTerminationPolicyV1
+    capability_receipt: AgentCapabilityReceiptV1
+    public_root_names: tuple[str, ...]
+    predecessor_evidence_bindings: tuple[AgentPredecessorEvidenceBindingV1, ...]
+    runtime_effect_authorized: Literal[False] = False
+
+    # Private execution trace. The five public projections keep their exact shapes.
+    task_instances: tuple[AgentTaskInstanceReceiptV2, ...] = field(default=(), repr=False)
+    record_eligible: bool = field(default=False, repr=False)
+
+    @property
+    def root_refs(self) -> tuple[str, ...]:
+        return (
+            self.task_dag.dag_id,
+            self.fusion.binding_id,
+            self.disagreements.registry_id,
+            self.budgets.policy_id,
+            self.capability_receipt.receipt_id,
+        )
+
+AGENT_POLICY_SCHEMA_V2 = 'QTT_S1_AGENT_POLICY_CONSOLIDATED_V3_4'
+AGENT_POLICY_EXPLICIT_ABSENCE_V2 = "ABSENT_NOT_AUTHORIZED"
+AP2_PUBLIC_ROOT_NAMES_V2 = (
+    'LaunchAgentTaskDAGV1',
+    'DecisionFusionPolicyBindingV1',
+    'TypedDisagreementRegistryV1',
+    'AgentBudgetAndTerminationPolicyV1',
+    'AgentCapabilityReceiptV1',
+)
+
+_AP2_TASK_ROWS_V2 = (
+    ('AP2-T01', 'ADMISSION_CONTEXT_LOCK', 'CURRENT_REQUEST_PRINCIPAL', 'resolve_identity', 'REQUIRED_HARD_GATE', ('CURRENT_AGENT_CAPABILITY_SNAPSHOT', 'AGENT_ORCH_IDENTITY_DUTY_RECEIPT', 'INPUT_LOCK', 'POLICY_VERSION_SET'), ('AP2-G01',), ('AgentCapabilityBundleV1', 'AgentCapabilityPolicySnapshotV1'), ('AgentPolicyContextV2', 'AgentTaskInstanceV2'), ('AP2-F001', 'AP2-F002', 'AP2-F003', 'AP2-F004', 'AP2-F005')),
+    ('AP2-T02', 'AUTHORITY_SECURITY_MODE_KILL_PREFLIGHT', 'CURRENT_GOVERNANCE_PRINCIPAL', 'get_snapshot_view', 'REQUIRED_HARD_GATE', ('AUTHORITY_NO_EFFECT', 'SECURITY_CONDUCT', 'MODE_KILL_SNAPSHOT', 'ROUTER_BOUNDARY'), ('AP2-G02', 'AP2-G03', 'AP2-G04'), ('AgentPolicyContextV2', 'AgentBoundaryStateViewV1'), ('AgentPolicyHardGateResultV2',), ('AP2-F006', 'AP2-F007', 'AP2-F008', 'AP2-F009', 'AP2-F010')),
+    ('AP2-T03', 'SOURCE_RIGHTS_PIT_VENUE_REVIEW', 'CURRENT_RESEARCH_PRINCIPAL', 'resolve_required_inputs', 'REQUIRED_HARD_GATE', ('SOURCE_CURRENTIZATION', 'RIGHTS', 'PIT_FRESHNESS', 'VENUE_SEMANTICS'), ('AP2-G05', 'AP2-G06'), ('SelectedPITPublicDataContractV2', 'Stage1VenueSemanticsBundleV1'), ('AgentPolicyHardGateResultV2', 'SourceScopeEvidenceReviewV2'), ('AP2-F011', 'AP2-F012', 'AP2-F013')),
+    ('AP2-T04', 'MODEL_PARAMETER_EVIDENCE_REVIEW', 'CURRENT_PARAMETER_SELECTOR_PRINCIPAL', 'resolve_applicable_stack', 'REQUIRED_FOR_MODEL_MATERIAL_ACTION', ('MODEL_RISK_USE_LIMIT', 'PARAMETER_POLICY', 'CALIBRATION_UNCERTAINTY', 'EVIDENCE_TIER'), ('AP2-G07',), ('ProbabilityModelKernelV2', 'ComputationParameterPolicyV1', 'ModelRiskDecisionV1'), ('AgentPolicyHardGateResultV2', 'ModelParameterEvidenceReviewV2'), ('AP2-F014', 'AP2-F015')),
+    ('AP2-T05', 'EXECUTION_PORTFOLIO_ACCOUNTING_RISK_CUSTODY_REVIEW', 'CURRENT_RISK_REVIEW_PRINCIPAL', 'evaluate_trade_plan', 'REQUIRED_FOR_ECONOMIC_ACTION', ('EXECUTION_SCIENCE', 'PORTFOLIO_ECONOMICS', 'ACCOUNTING_CASH', 'RISK_EXPOSURE', 'CUSTODY_SETTLEMENT'), ('AP2-G08', 'AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12'), ('ExecutionSciencePackV1', 'EconomicDecisionKernelV1', 'AccountingAndTCAServiceV1', 'OrderCustodyStateV2_OR_CURRENT_BOUNDARY'), ('AgentPolicyHardGateResultV2', 'EconomicDecisionKernelReceiptBindingV2'), ('AP2-F016', 'AP2-F017', 'AP2-F018', 'AP2-F019', 'AP2-F020')),
+    ('AP2-T06', 'QUANTUM_CHALLENGER_REVIEW', 'CURRENT_QUANTUM_CHALLENGER_PRINCIPAL', 'resolve_contextual_computability', 'OPTIONAL_ASYNC_CHALLENGER', ('SAME_FORMULATION_CLASSICAL_COMPARATOR', 'ORIGINAL_MODEL_FEASIBILITY', 'COST_LATENCY_TTL'), (), ('QuantumBenchmarkEvidenceV1', 'AgentPolicyContextV2'), ('OptionalLaneEvidenceV2',), ('AP2-F021',)),
+    ('AP2-T07', 'INDEPENDENT_PEER_CHALLENGE', 'INDEPENDENT_PEER_SELECTOR', 'explain_resolution', 'REQUIRED_WHEN_MATERIAL', ('INDEPENDENT_PRINCIPAL_DUTY', 'PURPOSE_SPECIFIC_INDEPENDENCE', 'SEPARATE_PRODUCER_RUN'), ('AP2-G01', 'AP2-G03', 'AP2-G07', 'AP2-G12'), ('AgentPolicyContextV2', 'EvidenceLineageGraphV2'), ('IndependentPeerChallengeReceiptV2',), ('AP2-F022', 'AP2-F023')),
+    ('AP2-T08', 'TYPED_DISAGREEMENT_COMPILATION', 'CURRENT_GOVERNANCE_PRINCIPAL', 'evaluate_trade_plan', 'REQUIRED', ('ALL_MATERIAL_CLAIMS', 'EVIDENCE_LINEAGE_GRAPH', 'CANONICAL_OWNER_MAP'), (), ('TypedDisagreementClaimV2', 'EvidenceLineageGraphV2'), ('TypedDisagreementRegistryV1',), ('AP2-F024', 'AP2-F025')),
+    ('AP2-T09', 'DETERMINISTIC_DECISION_BINDING', 'CURRENT_COMMANDER_PRINCIPAL', 'evaluate_trade_plan', 'REQUIRED', ('BASE_CAPABILITY_DECISION', 'ALL_HARD_GATES', 'ECONOMIC_DECISION_RECEIPT', 'DISAGREEMENT_REGISTRY'), ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G08', 'AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12'), ('AgentCapabilityDecisionV1', 'EconomicDecisionKernelV1', 'TypedDisagreementRegistryV1'), ('DecisionFusionPolicyBindingV1',), ('AP2-F026', 'AP2-F027', 'AP2-F028')),
+    ('AP2-T10', 'REDACTED_OWNER_EXPLANATION_PROJECTION', 'CURRENT_DASHBOARD_PRINCIPAL', 'explain_resolution', 'REQUIRED_FOR_OWNER_VIEW', ('DECISION_BINDING', 'REDACTION_POLICY', 'LIMITATIONS'), (), ('DecisionFusionPolicyBindingV1', 'AgentCapabilityReceiptV1'), ('RedactedOwnerExplanationV2',), ('AP2-F029',)),
+    ('AP2-T11', 'DOWNSTREAM_NO_EFFECT_ROUTE', 'CURRENT_COMMANDER_PRINCIPAL', 'submit_candidate_proposal', 'REQUIRED', ('DECISION_BINDING', 'CAPABILITY_RECEIPT', 'NO_EFFECT_PROFILE'), ('AP2-G02', 'AP2-G04'), ('DecisionFusionPolicyBindingV1', 'AgentCapabilityReceiptV1'), ('NO_EFFECT_CANDIDATE_OR_ABSTENTION',), ('AP2-F030', 'AP2-F031')),
+)
+
+_AP2_EDGE_ROWS_V2 = (
+    ('AP2-E01', 'AP2-T01', 'AP2-T02', 'REQUIRED_PASS_BARRIER'),
+    ('AP2-E02', 'AP2-T02', 'AP2-T03', 'REQUIRED_PASS_BARRIER'),
+    ('AP2-E03', 'AP2-T03', 'AP2-T04', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E04', 'AP2-T03', 'AP2-T05', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E05', 'AP2-T04', 'AP2-T05', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E06', 'AP2-T04', 'AP2-T06', 'OPTIONAL_EVIDENCE_NO_BLOCK'),
+    ('AP2-E07', 'AP2-T02', 'AP2-T07', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E08', 'AP2-T03', 'AP2-T07', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E09', 'AP2-T04', 'AP2-T07', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E10', 'AP2-T05', 'AP2-T07', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E11', 'AP2-T06', 'AP2-T07', 'OPTIONAL_EVIDENCE_NO_BLOCK'),
+    ('AP2-E12', 'AP2-T02', 'AP2-T08', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E13', 'AP2-T03', 'AP2-T08', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E14', 'AP2-T04', 'AP2-T08', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E15', 'AP2-T05', 'AP2-T08', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E16', 'AP2-T06', 'AP2-T08', 'OPTIONAL_EVIDENCE_NO_BLOCK'),
+    ('AP2-E17', 'AP2-T07', 'AP2-T08', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E18', 'AP2-T08', 'AP2-T09', 'REQUIRED_TERMINAL_EVIDENCE'),
+    ('AP2-E19', 'AP2-T02', 'AP2-T09', 'REQUIRED_PASS_BARRIER'),
+    ('AP2-E20', 'AP2-T09', 'AP2-T10', 'PROJECTION_ONLY'),
+    ('AP2-E21', 'AP2-T09', 'AP2-T11', 'REQUIRED_TERMINAL_EVIDENCE'),
+)
+
+_AP2_OPERATION_PROFILE_ROWS_V2 = (
+    ('resolve_identity', 'AP2-OPPROFILE-01', 'DIAGNOSTIC', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04'), ()),
+    ('resolve_contextual_computability', 'AP2-OPPROFILE-02', 'DIAGNOSTIC', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G12'), (('accounting_material', 'AP2-G09'), ('custody_material', 'AP2-G11'), ('execution_material', 'AP2-G08'), ('risk_material', 'AP2-G10'))),
+    ('resolve_applicable_stack', 'AP2-OPPROFILE-03', 'DIAGNOSTIC', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G12'), (('accounting_material', 'AP2-G09'), ('custody_material', 'AP2-G11'), ('execution_material', 'AP2-G08'), ('risk_material', 'AP2-G10'))),
+    ('resolve_required_inputs', 'AP2-OPPROFILE-04', 'DIAGNOSTIC', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G12'), (('accounting_material', 'AP2-G09'), ('custody_material', 'AP2-G11'), ('execution_material', 'AP2-G08'), ('risk_material', 'AP2-G10'))),
+    ('compute_component', 'AP2-OPPROFILE-05', 'COMPUTE', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G12'), (('accounting_material', 'AP2-G09'), ('custody_material', 'AP2-G11'), ('execution_material', 'AP2-G08'), ('risk_material', 'AP2-G10'))),
+    ('compute_stack', 'AP2-OPPROFILE-06', 'COMPUTE', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G12'), (('accounting_material', 'AP2-G09'), ('custody_material', 'AP2-G11'), ('execution_material', 'AP2-G08'), ('risk_material', 'AP2-G10'))),
+    ('compare_with_no_trade', 'AP2-OPPROFILE-07', 'COMPUTE', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G08', 'AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12'), ()),
+    ('evaluate_trade_plan', 'AP2-OPPROFILE-08', 'COMPUTE', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G08', 'AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12'), ()),
+    ('get_snapshot_view', 'AP2-OPPROFILE-09', 'DIAGNOSTIC', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04'), ()),
+    ('explain_resolution', 'AP2-OPPROFILE-10', 'DIAGNOSTIC', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04'), ()),
+    ('submit_candidate_proposal', 'AP2-OPPROFILE-11', 'RECORD', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G08', 'AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12'), ()),
+    ('request_materialization_work_order', 'AP2-OPPROFILE-12', 'DIAGNOSTIC', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07'), (('accounting_material', 'AP2-G09'), ('custody_material', 'AP2-G11'), ('execution_material', 'AP2-G08'), ('numeric_material', 'AP2-G12'), ('risk_material', 'AP2-G10'))),
+    ('compile_replay_paper_cohort', 'AP2-OPPROFILE-13', 'COMPUTE', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G12'), (('accounting_material', 'AP2-G09'), ('custody_material', 'AP2-G11'), ('execution_material', 'AP2-G08'), ('risk_material', 'AP2-G10'))),
+    ('register_replay_paper_result', 'AP2-OPPROFILE-14', 'RECORD', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G08', 'AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12'), ()),
+    ('build_evidence_bundle', 'AP2-OPPROFILE-15', 'RECORD', ('AP2-G01', 'AP2-G02', 'AP2-G03', 'AP2-G04', 'AP2-G05', 'AP2-G06', 'AP2-G07', 'AP2-G12'), (('accounting_material', 'AP2-G09'), ('custody_material', 'AP2-G11'), ('execution_material', 'AP2-G08'), ('risk_material', 'AP2-G10'))),
+)
+
+_AP2_GATE_ROWS_V2 = (
+    ('AP2-G01', 'IDENTITY_DELEGATION_VERSION_SCOPE', 'AgentCapabilityResolverV1 and AGENT-ORCH current owner', ('NOT_APPLICABLE', 'DENIED', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G02', 'NO_EFFECT_OPERATION_TOOL_CAPABILITY', 'AgentCapabilityResolverV1', ('SUBMIT_DISABLED', 'DENIED', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G03', 'SECURITY_CONDUCT_TAINT_DATA_MINIMIZATION', 'Security/conduct owner through current capability boundary', ('SUBMIT_DISABLED', 'QUARANTINED', 'NOT_REQUESTED', 'UNAVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G04', 'MODE_KILL_SNAPSHOT_ROUTER', 'Mode/snapshot/authority owners', ('SUBMIT_DISABLED', 'DENIED', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G05', 'SOURCE_RIGHTS_PIT_FRESHNESS', 'Source/PIT/currentization owner', ('UNAVAILABLE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G06', 'SELECTED_VENUE_CONTRACT_SEMANTICS', 'Venue semantics owner and launch graph', ('UNAVAILABLE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G07', 'MODEL_RISK_USE_LIMIT_EVIDENCE', 'Model-risk/evidence/parameter owners', ('MORE_EVIDENCE_REQUIRED', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'STOP_RESEARCH')),
+    ('AP2-G08', 'EXECUTION_FILL_LATENCY_CAPACITY', 'Execution-science owner', ('NO_TRADE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G09', 'ACCOUNTING_CASH_RECONCILIATION', 'Accounting/cash owner', ('SUBMIT_DISABLED', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G10', 'HARD_RISK_EXPOSURE_DRAWDOWN', 'Capital-risk owner', ('NO_TRADE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G11', 'CUSTODY_SETTLEMENT_FINALITY', 'Custody/settlement owner', ('SAFE_HOLD', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-G12', 'NUMERIC_UNIT_CONSERVATION_ECONOMIC_OWNER', 'QKU math/accounting/Portfolio Economics owner', ('NO_TRADE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+)
+
+_AP2_PREDECESSOR_ROWS_V2 = (
+    ('AP2-PRED-001', 'SelectedFeatureAndLabelContractV1', ('AP2-G07',)),
+    ('AP2-PRED-002', 'ProbabilityAndFairValueModelPackV1', ('AP2-G07',)),
+    ('AP2-PRED-003', 'CalibrationAndUncertaintyPackV1', ('AP2-G07',)),
+    ('AP2-PRED-004', 'ModelArtifactLineageAndEnvironmentV1', ('AP2-G07',)),
+    ('AP2-PRED-005', 'AbstentionOODDriftAndFallbackPolicyV1', ('AP2-G07',)),
+    ('AP2-PRED-006', 'SelectedVenueRealityBindingV1', ('AP2-G06',)),
+    ('AP2-PRED-007', 'FeeAndRebateBindingV1', ('AP2-G06',)),
+    ('AP2-PRED-008', 'OrderLifecycleSemanticBindingV1', ('AP2-G06',)),
+    ('AP2-PRED-009', 'SettlementResolutionBindingV1', ('AP2-G06',)),
+    ('AP2-PRED-010', 'ExecutionSciencePackV1', ('AP2-G08',)),
+    ('AP2-PRED-011', 'FillAndQueueModelPackV1', ('AP2-G08',)),
+    ('AP2-PRED-012', 'TCAAndMarkoutPackV1', ('AP2-G08',)),
+    ('AP2-PRED-013', 'CapacityFrontierPackV1', ('AP2-G08',)),
+    ('AP2-PRED-014', 'ExecutionModelAbstentionPolicyV1', ('AP2-G08',)),
+    ('AP2-PRED-015', 'EconomicDecisionKernelV1', ('AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12')),
+    ('AP2-PRED-016', 'BranchCashflowScenarioPackV1', ('AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12')),
+    ('AP2-PRED-017', 'NetCashLCBAndNoTradePackV1', ('AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12')),
+    ('AP2-PRED-018', 'PortfolioExposureAndSizingPackV1', ('AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12')),
+    ('AP2-PRED-019', 'ForwardActionValuePackV1', ('AP2-G09', 'AP2-G10', 'AP2-G11', 'AP2-G12')),
+    ('AP2-PRED-020', 'selected profiles', ('AP2-G01', 'AP2-G06')),
+    ('AP2-PRED-021', 'AgentCapabilityDecisionV1', ('AP2-G01', 'AP2-G02')),
+    ('AP2-PRED-022', 'competing-risk fill conservation', ('AP2-G08',)),
+    ('AP2-PRED-023', 'unattributed queue cancellation', ('AP2-G08',)),
+    ('AP2-PRED-024', 'state-aware NO_TRADE', ('AP2-G12',)),
+    ('AP2-PRED-025', 'pairwise robust action comparison', ('AP2-G12',)),
+)
+
+_AP2_DISAGREEMENT_ROWS_V2 = (
+    ('AP2-D01', 'IDENTITY_SCOPE', 'Identity/capability owner', ('NOT_APPLICABLE', 'DENIED', 'NOT_REQUESTED', 'UNAVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D02', 'SOURCE_CURRENTNESS', 'Source/PIT owner', ('UNAVAILABLE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D03', 'VENUE_SEMANTICS', 'Selected venue-semantics owner', ('UNAVAILABLE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D04', 'UNIT_BASIS_PRECISION', 'Accounting/QKU owner', ('NO_TRADE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D05', 'NUMERIC_VALUE', 'Certified math/oracle owner', ('NO_TRADE', 'QUARANTINED', 'NOT_REQUESTED', 'UNAVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D06', 'MODEL_EVIDENCE', 'Model-risk/evidence owner', ('MORE_EVIDENCE_REQUIRED', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'STOP_RESEARCH')),
+    ('AP2-D07', 'EXECUTION_FILL_LATENCY', 'Execution-science owner', ('NO_TRADE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D08', 'ACCOUNTING_CASH', 'Accounting/cash owner', ('SUBMIT_DISABLED', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D09', 'RISK', 'Capital-risk owner', ('NO_TRADE', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D10', 'SECURITY_CONDUCT_TAINT', 'Security/conduct owner', ('SUBMIT_DISABLED', 'QUARANTINED', 'NOT_REQUESTED', 'UNAVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D11', 'MODE_KILL_SNAPSHOT', 'Mode/snapshot owner', ('SUBMIT_DISABLED', 'DENIED', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D12', 'CUSTODY_SETTLEMENT', 'Custody/settlement owner', ('SAFE_HOLD', 'ELIGIBLE_NO_EFFECT', 'NOT_REQUESTED', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D13', 'QUANTUM_FEASIBILITY_UTILITY', 'Quantum benchmark owner', ('CONTINUE_NO_EFFECT', 'ELIGIBLE_NO_EFFECT', 'CLASSICAL_ONLY', 'AVAILABLE', 'NOT_APPLICABLE')),
+    ('AP2-D14', 'ACTION_EXPLANATION', 'Economic decision owner, then owner review', ('NO_TRADE', 'OWNER_ESCALATION_REQUIRED', 'NOT_REQUESTED', 'UNAVAILABLE', 'NOT_APPLICABLE')),
+)
+
+
+
+AP2_GATE_OWNERS_V2 = MappingProxyType({row[0]: row[2] for row in _AP2_GATE_ROWS_V2})
+_AP2_GATE_IDS_V2 = tuple(AP2_GATE_OWNERS_V2)
+_AP2_OPERATION_PROFILES_V2 = MappingProxyType({row[0]: row[1:] for row in _AP2_OPERATION_PROFILE_ROWS_V2})
+_AP2_ADMISSION_GATES_V2 = frozenset(_AP2_GATE_IDS_V2[:4])
+_AP2_PURE_RECEIPT_REDUCER_V2 = "PURE_RECEIPT_CONSUMPTION_OR_REDUCER_NO_PUBLIC_RECURSION"
+
+
+def _require_ap2_v2(condition: bool, reason: ReasonCode, detail: str) -> None:
+    if not condition:
+        raise AuthorityDeniedError(reason, detail)
+
+
+def _ap2_text_v2(value: object) -> bool:
+    from .parameter_policy import _launch_agent_text_v2
+
+    return _launch_agent_text_v2(value)
+
+
+def _ap2_utc_v2(value: object) -> bool:
+    return type(value) is datetime and value.tzinfo is timezone.utc
+
+
+def _ap2_refs_v2(values: object, *, nonempty: bool = False) -> bool:
+    return (
+        type(values) is tuple and (not nonempty or bool(values))
+        and all(_ap2_text_v2(value) for value in values) and len(values) == len(set(values))
+    )
+
+
+def _ap2_count_v2(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _ap2_id_v2(kind: str, *identity: object) -> str:
+    from .serialization import deterministic_json
+
+    return f"AP2::{kind}::{sha256(deterministic_json(identity).encode('utf-8')).hexdigest()}"
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyGateOwnerEvidenceV2:
+    """A readback from a canonical owner, with binding and availability separated."""
+
+    gate_id: str
+    canonical_owner_ref: str
+    context_ref: str
+    input_lock_id: str
+    evaluated_at_utc: datetime
+    available_at_utc: datetime
+    valid_until_utc: datetime
+    policy_revocation_epoch: int
+    evidence_refs: tuple[str, ...]
+    passed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyPeerEvidenceV2:
+    review_purpose: Literal["NUMERICAL_RECONSTRUCTION", "SOURCE_CORROBORATION"]
+    input_lock_id: str
+    producer_principal_id: str
+    producer_duty_ref: str
+    producer_run_ref: str
+    producer_method_ref: str
+    producer_origin_ref: str
+    reviewer_principal_id: str
+    reviewer_duty_ref: str
+    reviewer_run_ref: str
+    reviewer_method_ref: str
+    reviewer_origin_ref: str
+    receipt_ref: str
+    available_at_utc: datetime
+    valid_until_utc: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyPredecessorValidationV2:
+    receipt_id: str
+    validation_owner_ref: str
+    validation_method_ref: str
+    available_at_utc: datetime
+    valid_until_utc: datetime
+    accepted: bool
+    producer_projection: AgentPredecessorEvidenceBindingV1
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyPredecessorPinV2:
+    binding_id: str
+    owner_ref: str
+    producer_semantic_version: str
+    authority_ref: str
+    policy_revocation_epoch: int
+    valid_until_utc: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyPredecessorViewsV2:
+    """Separately read owner projections from the original aggregate and receipt indexes."""
+
+    binding: AgentPredecessorEvidenceBindingV1
+    root: AgentPredecessorEvidenceBindingV1
+    receipt: AgentPredecessorEvidenceBindingV1
+    validations: tuple[AgentPolicyPredecessorValidationV2, ...]
+    pin: AgentPolicyPredecessorPinV2 | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentResearchEVIInputV2:
+    action_ids: tuple[str, ...]
+    current_action_values: tuple[Decimal, ...]
+    scenarios: tuple[tuple[Decimal, tuple[Decimal, ...]], ...]
+    acquisition_costs: tuple[tuple[str, Decimal], ...]
+    uncertainty_reserve: Decimal
+    coherence_tolerance: Decimal
+    remaining_ns: int
+    policy_ref: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyEvidenceViewV2:
+    """Private projection assembled by the existing producer/receiver owners."""
+
+    gate_evidence: tuple[AgentPolicyGateOwnerEvidenceV2, ...] = ()
+    inapplicability_proofs: tuple[GateApplicabilityProofV2, ...] = ()
+    material_dependencies: tuple[str, ...] = ()
+    predecessors: tuple[AgentPolicyPredecessorViewsV2, ...] = ()
+    independent_peer: AgentPolicyPeerEvidenceV2 | None = None
+    require_independent_review: bool = False
+    budget: AgentBudgetConsumptionReceiptV2 | None = None
+    budget_profile: AgentTaskBudgetProfileV2 | None = None
+    evi_input: AgentResearchEVIInputV2 | None = None
+    quantum_requested: bool = False
+    optional_quantum_ref: str | None = None
+    economic_decision_ref: str | None = None
+    no_trade_alternative_ref: str | None = None
+    admissible_alternative_refs: tuple[str, ...] = ()
+    disagreements: tuple[TypedDisagreementRecordV2, ...] = ()
+    accepted_owner_receipt_refs: tuple[str, ...] = ()
+    blocking_reason_codes: tuple[str, ...] = ()
+    restrictive_controls: tuple[str, ...] = ()
+    parent_cancel_ref: str | None = None
+    parent_remaining_ns: int | None = None
+    deadline_uncertainty_ns: int = 0
+    owner_view_available: bool = True
+    traceparent: str | None = None
+    tracestate: str | None = None
+    trace_participates: bool = False
+    record_integrity_ref: str | None = None
+
+
+def _preflight_launch_agent_policy_v1(
+    base: AgentCapabilityDecisionV1,
+    context: AgentPolicyContextV2,
+    current_owner_state: Callable[[], tuple[datetime, int]],
+) -> tuple[datetime, tuple]:
+    from .stage1_launch_graph import STAGE1_SELECTED_PROFILE_IDS_V2
+
+    _require_ap2_v2(
+        type(base) is AgentCapabilityDecisionV1 and type(context) is AgentPolicyContextV2,
+        ReasonCode.CAPABILITY_DENIED, "AP2 requires its current admission and context",
+    )
+    profile = _AP2_OPERATION_PROFILES_V2.get(base.operation_id)
+    _require_ap2_v2(
+        profile is not None and context.operation_profile_ref == profile[0]
+        and base.policy_version == context.policy_version == POLICY_VERSION
+        and base.no_effect_profile_ref == context.no_effect_profile_ref == NO_EFFECT_PROFILE_REF
+        and base.runtime_effect_authorized is False
+        and all(_ap2_text_v2(value) for value in (
+            context.context_id, context.input_lock_id, context.market_scope_ref, context.venue_scope_ref,
+            context.candidate_scope_ref, context.portfolio_scope_ref_or_explicit_absence,
+            context.registry_version, context.parameter_policy_ref, base.principal_id,
+            base.current_agent_id, base.decision_id, base.idempotency_key,
+        ))
+        and type(context.selected_profile_ids) is tuple
+        and all(type(profile_id) is str for profile_id in context.selected_profile_ids)
+        and context.selected_profile_ids == tuple(profile_id.value for profile_id in STAGE1_SELECTED_PROFILE_IDS_V2)
+        and all(_ap2_refs_v2(refs) for refs in (
+            context.implementation_version_requirements, context.source_epoch_refs, context.snapshot_version_refs,
+        ))
+        and _ap2_count_v2(context.policy_revocation_epoch)
+        and _ap2_utc_v2(context.evaluated_at_utc) and _ap2_utc_v2(context.valid_until_utc)
+        and context.evaluated_at_utc < context.valid_until_utc,
+        ReasonCode.TASK_SCOPE_MISMATCH, "AP2 exact invocation context mismatch",
+    )
+    evaluated, epoch = current_owner_state()
+    _require_ap2_v2(
+        _ap2_count_v2(epoch) and epoch == context.policy_revocation_epoch
+        and _ap2_utc_v2(evaluated) and context.evaluated_at_utc <= evaluated < context.valid_until_utc,
+        ReasonCode.TASK_ENVELOPE_STALE, "AP2 owner time or revocation epoch is stale",
+    )
+    return evaluated, profile
+
+
+def _ap2_gate_evidence_current_v2(
+    owner_view: AgentPolicyGateOwnerEvidenceV2, context: AgentPolicyContextV2, current: datetime,
+) -> bool:
+    return (
+        type(owner_view) is AgentPolicyGateOwnerEvidenceV2
+        and AP2_GATE_OWNERS_V2.get(owner_view.gate_id) == owner_view.canonical_owner_ref
+        and owner_view.context_ref == context.context_id and owner_view.input_lock_id == context.input_lock_id
+        and _ap2_count_v2(owner_view.policy_revocation_epoch)
+        and owner_view.policy_revocation_epoch == context.policy_revocation_epoch
+        and _ap2_refs_v2(owner_view.evidence_refs, nonempty=True)
+        and type(owner_view.passed) is bool
+        and all(_ap2_utc_v2(value) for value in (
+            owner_view.evaluated_at_utc, owner_view.available_at_utc, owner_view.valid_until_utc,
+        ))
+        and owner_view.evaluated_at_utc <= owner_view.available_at_utc <= context.evaluated_at_utc
+        and current < owner_view.valid_until_utc
+    )
+
+
+def _bind_agent_predecessor_evidence_v2(
+    views: tuple[AgentPolicyPredecessorViewsV2, ...], context: AgentPolicyContextV2, current: datetime,
+) -> tuple[AgentPredecessorEvidenceBindingV1, ...]:
+    """An unavailable owner root is retained as absence, never as synthetic proof."""
+    subjects = {binding_id: subject for binding_id, subject, _ in _AP2_PREDECESSOR_ROWS_V2}
+    accepted: dict[str, AgentPredecessorEvidenceBindingV1] = {}
+    for view in views:
+        _require_ap2_v2(type(view) is AgentPolicyPredecessorViewsV2, ReasonCode.INPUT_OWNER_MISMATCH,
+                       "invalid AP2 owner view")
+        binding = view.binding
+        _require_ap2_v2(
+            type(binding) is AgentPredecessorEvidenceBindingV1
+            and binding.binding_id in subjects and binding.binding_id not in accepted
+            and binding.producer_contract_name == subjects[binding.binding_id],
+            ReasonCode.INPUT_SCHEMA_MISMATCH, "unknown or duplicate AP2 predecessor binding",
+        )
+        accepted[binding.binding_id] = replace(binding, evidence_state="UNAVAILABLE", validation_receipt_refs=())
+        pin = view.pin
+        if (
+            type(pin) is not AgentPolicyPredecessorPinV2 or pin.binding_id != binding.binding_id
+            or not _ap2_text_v2(pin.authority_ref) or pin.owner_ref != binding.producer_owner_ref
+            or pin.producer_semantic_version != binding.producer_semantic_version
+            or not _ap2_count_v2(pin.policy_revocation_epoch)
+            or pin.policy_revocation_epoch != binding.policy_revocation_epoch
+            or not _ap2_utc_v2(pin.valid_until_utc) or current >= pin.valid_until_utc
+            or type(view.root) is not AgentPredecessorEvidenceBindingV1
+            or type(view.receipt) is not AgentPredecessorEvidenceBindingV1
+            or view.root is binding or view.receipt is binding or view.root is view.receipt
+            or view.root != binding or view.receipt != binding
+            or any(type(item.policy_revocation_epoch) is not int or item.runtime_effect_authorized is not False
+                   for item in (binding, view.root, view.receipt))
+            or not all(_ap2_text_v2(value) for value in (
+                binding.producer_owner_ref, binding.producer_bundle_ref, binding.producer_root_ref,
+                binding.producer_receipt_ref, binding.producer_semantic_version,
+            ))
+            or binding.context_ref != context.context_id or binding.input_lock_id != context.input_lock_id
+            or binding.profile_ids != context.selected_profile_ids
+            or binding.source_epoch_refs != context.source_epoch_refs
+            or binding.snapshot_version_refs != context.snapshot_version_refs
+            or binding.parameter_policy_ref != context.parameter_policy_ref
+            or binding.policy_revocation_epoch != context.policy_revocation_epoch
+            or binding.evidence_state != "VALIDATED_NO_EFFECT"
+            or not _ap2_utc_v2(binding.evaluated_at_utc) or not _ap2_utc_v2(binding.valid_until_utc)
+            or not binding.evaluated_at_utc <= context.evaluated_at_utc <= current < binding.valid_until_utc
+            or not _ap2_refs_v2(binding.validation_receipt_refs, nonempty=True)
+            or type(view.validations) is not tuple
+        ):
+            continue
+        receipts = []
+        for validation in view.validations:
+            if (
+                type(validation) is AgentPolicyPredecessorValidationV2
+                and validation.accepted is True
+                and validation.producer_projection is not binding
+                and type(validation.producer_projection) is AgentPredecessorEvidenceBindingV1
+                and validation.producer_projection == binding
+                and type(validation.producer_projection.policy_revocation_epoch) is int
+                and validation.producer_projection.runtime_effect_authorized is False
+                and _ap2_text_v2(validation.receipt_id)
+                and _ap2_text_v2(validation.validation_owner_ref)
+                and _ap2_text_v2(validation.validation_method_ref)
+                and _ap2_utc_v2(validation.available_at_utc) and _ap2_utc_v2(validation.valid_until_utc)
+                and binding.evaluated_at_utc <= validation.available_at_utc <= context.evaluated_at_utc
+                and current < validation.valid_until_utc
+            ):
+                receipts.append(validation.receipt_id)
+        if tuple(receipts) == binding.validation_receipt_refs:
+            accepted[binding.binding_id] = binding
+    return tuple(accepted[row[0]] for row in _AP2_PREDECESSOR_ROWS_V2 if row[0] in accepted)
+
+
+def _select_launch_agent_principal_v1(
+    peers: tuple[AgentPolicyPeerEvidenceV2, ...], context: AgentPolicyContextV2, current: datetime,
+) -> AgentPolicyPeerEvidenceV2 | None:
+    eligible = []
+    for peer in peers:
+        if (
+            type(peer) is not AgentPolicyPeerEvidenceV2 or peer.input_lock_id != context.input_lock_id
+            or peer.review_purpose not in ("NUMERICAL_RECONSTRUCTION", "SOURCE_CORROBORATION")
+            or not all(_ap2_text_v2(value) for value in (
+                peer.producer_principal_id, peer.producer_duty_ref, peer.producer_run_ref,
+                peer.producer_method_ref, peer.producer_origin_ref, peer.reviewer_principal_id,
+                peer.reviewer_duty_ref, peer.reviewer_run_ref, peer.reviewer_method_ref,
+                peer.reviewer_origin_ref, peer.receipt_ref,
+            ))
+            or not _ap2_utc_v2(peer.available_at_utc) or not _ap2_utc_v2(peer.valid_until_utc)
+            or not peer.available_at_utc <= context.evaluated_at_utc <= current < peer.valid_until_utc
+        ):
+            continue
+        producer = (peer.producer_principal_id, peer.producer_duty_ref, peer.producer_run_ref, peer.producer_method_ref)
+        reviewer = (peer.reviewer_principal_id, peer.reviewer_duty_ref, peer.reviewer_run_ref, peer.reviewer_method_ref)
+        if any(left == right for left, right in zip(producer, reviewer, strict=True)):
+            continue
+        if peer.review_purpose == "SOURCE_CORROBORATION" and peer.producer_origin_ref == peer.reviewer_origin_ref:
+            continue
+        eligible.append(peer)
+    return min(eligible, key=lambda item: (item.reviewer_duty_ref, item.reviewer_principal_id, item.receipt_ref),
+               default=None)
+
+
+def _resolve_launch_agent_gate_applicability_v1(
+    gate_id: str, *, required: frozenset[str], proof: GateApplicabilityProofV2 | None,
+    context: AgentPolicyContextV2, current: datetime,
+) -> bool:
+    """True only for an exact not-applicable proof from the current policy owner."""
+    return (
+        gate_id not in required and type(proof) is GateApplicabilityProofV2
+        and proof.gate_id == gate_id and proof.operation_profile_ref == context.operation_profile_ref
+        and proof.canonical_owner_ref == "CURRENT_OPERATION_PROFILE_OWNER"
+        and proof.context_ref == context.context_id and proof.state == "NOT_APPLICABLE_WITH_PROOF"
+        and _ap2_count_v2(proof.policy_revocation_epoch) and proof.policy_revocation_epoch == context.policy_revocation_epoch
+        and _ap2_text_v2(proof.proof_id) and _ap2_refs_v2(proof.evidence_refs, nonempty=True)
+        and _ap2_utc_v2(proof.valid_until_utc) and current < proof.valid_until_utc
+    )
+
+
+
+def _operation_profile_gate_proofs_v2(base, context, profile):
+    """Project exclusions declared by the fixed, current operation profile."""
+    if profile is not _AP2_OPERATION_PROFILES_V2.get(base.operation_id) or profile[0] != context.operation_profile_ref:
+        return ()
+    _, _, mandatory, conditional = profile
+    # A conditional gate needs an owner assessment of the exact dependency.
+    # The profile alone establishes only exclusions outside both lists.
+    declared = frozenset((*mandatory, *(gate_id for _, gate_id in conditional)))
+    owner_refs = (context.operation_profile_ref, context.policy_version, base.decision_id)
+    return tuple(
+        GateApplicabilityProofV2(
+            _ap2_id_v2("OPERATION_PROFILE_EXCLUSION", *owner_refs, context.context_id, gate_id),
+            context.operation_profile_ref, gate_id, "NOT_APPLICABLE_WITH_PROOF", "CURRENT_OPERATION_PROFILE_OWNER",
+            context.context_id, owner_refs, context.valid_until_utc, context.policy_revocation_epoch,
+        )
+        for gate_id in _AP2_GATE_IDS_V2 if gate_id not in declared
+    )
+
+
+def _ap2_diagnostics_v2(
+    reasons: Iterable[str] = (), refs: Iterable[str] = (), limits: Iterable[str] = (),
+) -> AgentPolicyDiagnosticsV1:
+    return AgentPolicyDiagnosticsV1(tuple(dict.fromkeys(reasons)), tuple(dict.fromkeys(refs)),
+                                    tuple(dict.fromkeys(limits)))
+
+
+def _compile_launch_agent_task_dag_v1(
+    context: AgentPolicyContextV2, diagnostics: AgentPolicyDiagnosticsV1,
+    templates: tuple[LaunchAgentTaskTemplateV2, ...] | None = None,
+    edges: tuple[LaunchAgentTaskEdgeV2, ...] | None = None,
+) -> LaunchAgentTaskDAGV1:
+    if templates is None:
+        templates = tuple(
+            LaunchAgentTaskTemplateV2(
+                task_id, task_class,
+                AgentPrincipalSelectorV2(selector, (), (), (), (), "NUMERICAL_RECONSTRUCTION",
+                                         "DUTY_THEN_PRINCIPAL_ASCENDING"),
+                operation, _AP2_PURE_RECEIPT_REDUCER_V2, AgentPolicyTaskRequirementV2(requirement), evidence,
+                gates, inputs, outputs, failures,
+            ) for task_id, task_class, selector, operation, requirement, evidence, gates, inputs, outputs, failures
+            in _AP2_TASK_ROWS_V2
+        )
+    if edges is None:
+        edges = tuple(LaunchAgentTaskEdgeV2(edge_id, producer, consumer, AgentPolicyEdgeKindV2(kind), edge_id)
+                      for edge_id, producer, consumer, kind in _AP2_EDGE_ROWS_V2)
+    ids = [task.task_id for task in templates]
+    _require_ap2_v2(len(ids) == len(set(ids)) and all(_ap2_text_v2(task_id) for task_id in ids),
+                   ReasonCode.INVALID_CONTRACT, "duplicate or invalid AP2 task")
+    degree = dict.fromkeys(ids, 0)
+    successors: dict[str, list[str]] = {task_id: [] for task_id in ids}
+    edge_ids = set()
+    for edge in edges:
+        _require_ap2_v2(
+            type(edge.edge_kind) is AgentPolicyEdgeKindV2 and edge.edge_id not in edge_ids
+            and edge.producer_task_id in degree and edge.consumer_task_id in degree
+            and edge.producer_task_id != edge.consumer_task_id,
+            ReasonCode.INVALID_CONTRACT, "duplicate or invalid AP2 dependency",
+        )
+        edge_ids.add(edge.edge_id)
+        degree[edge.consumer_task_id] += 1
+        successors[edge.producer_task_id].append(edge.consumer_task_id)
+    roots = tuple(sorted(task for task, count in degree.items() if count == 0))
+    ready = list(roots)
+    order = []
+    while ready:
+        task = ready.pop(0)
+        order.append(task)
+        for dependent in successors[task]:
+            degree[dependent] -= 1
+            if degree[dependent] == 0:
+                ready.append(dependent)
+        ready.sort()
+    _require_ap2_v2(len(order) == len(templates), ReasonCode.DEPENDENCY_CLOSURE_FAILED, "cyclic AP2 task graph")
+    return LaunchAgentTaskDAGV1(
+        AGENT_POLICY_SCHEMA_V2, _ap2_id_v2("DAG", context.context_id, context.input_lock_id, context.operation_profile_ref,
+                                         context.policy_revocation_epoch),
+        context, diagnostics, templates, edges, tuple(order), roots,
+        tuple(sorted(task for task, children in successors.items() if not children)),
+        tuple(task.task_id for task in templates if task.requirement is AgentPolicyTaskRequirementV2.OPTIONAL_ASYNC_CHALLENGER),
+        context.operation_profile_ref, context.policy_revocation_epoch, context.no_effect_profile_ref,
+    )
+
+
+def _ap2_duration_until_ns_v2(current: datetime, expiry: datetime) -> int:
+    delta = expiry - current
+    return (delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds) * 1000
+
+
+def build_lp08_agent_budget_consumption_v1(
+    *, context: AgentPolicyContextV2, receipt_ref: str, reserved_units: int, consumed_units: int,
+    duration_consumed_ns: int, remaining_ns: int, observed_at_utc: datetime,
+) -> AgentBudgetConsumptionReceiptV2:
+    from .parameter_policy import (
+        AP2_BUDGET_DIMENSIONS_V2, lp08_research_conformance_limits_v1,
+    )
+
+    limits = lp08_research_conformance_limits_v1(context.parameter_policy_ref)
+    cap = limits["compute_units_reserved"]
+    duration_cap = limits["active_local_processing_elapsed_ns"]
+    _require_ap2_v2(
+        all(_ap2_count_v2(value) for value in (reserved_units, consumed_units, duration_consumed_ns, remaining_ns))
+        and _ap2_utc_v2(observed_at_utc) and _ap2_text_v2(receipt_ref)
+        and reserved_units + consumed_units <= cap and duration_consumed_ns + remaining_ns <= duration_cap,
+        ReasonCode.BUDGET_EXCEEDED, "invalid exact LP08 reservation settlement",
+    )
+    def amounts(local_units: int) -> tuple[tuple[str, int], ...]:
+        return tuple((dimension, local_units if dimension == "local_compute_units" else 0)
+                     for dimension in AP2_BUDGET_DIMENSIONS_V2)
+
+    return AgentBudgetConsumptionReceiptV2(
+        receipt_ref, context.parameter_policy_ref, context.input_lock_id, amounts(cap), amounts(consumed_units),
+        amounts(cap - consumed_units - reserved_units), amounts(reserved_units), (), duration_consumed_ns,
+        remaining_ns, observed_at_utc,
+    )
+
+
+def _evaluate_launch_agent_budget_v1(
+    context: AgentPolicyContextV2, evidence: AgentPolicyEvidenceViewV2, current_utc: datetime,
+) -> tuple[AgentBudgetAndTerminationPolicyV1, AgentBudgetConsumptionReceiptV2]:
+    from .parameter_policy import (
+        AP2_BUDGET_DIMENSIONS_V2, AP2_EVI_COST_CLASSES_V2, AP2_PHASE_A_ZERO_BUDGET_DIMENSIONS_V2,
+        LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1, lp08_research_conformance_limits_v1,
+    )
+
+    absent = AGENT_POLICY_EXPLICIT_ABSENCE_V2
+    actual = evidence.budget
+    profile = evidence.budget_profile
+    _require_ap2_v2(profile is None or type(profile) is AgentTaskBudgetProfileV2, ReasonCode.BUDGET_EXCEEDED,
+                    "invalid exact AP2 task budget profile")
+    dimensions = tuple((dimension, "count") for dimension in AP2_BUDGET_DIMENSIONS_V2)
+    zero = tuple((dimension, 0) for dimension in AP2_BUDGET_DIMENSIONS_V2)
+    if actual is None:
+        actual = AgentBudgetConsumptionReceiptV2(
+            _ap2_id_v2("NO_BUDGET", context.input_lock_id), absent, context.input_lock_id,
+            zero, zero, zero, zero, (), 0, 0, context.evaluated_at_utc,
+        )
+    else:
+        _require_ap2_v2(type(actual) is AgentBudgetConsumptionReceiptV2, ReasonCode.BUDGET_EXCEEDED,
+                       "invalid AP2 budget receipt type")
+        rows = (actual.granted_units, actual.consumed_units, actual.reserved_units, actual.available_units)
+        _require_ap2_v2(
+            all(type(row) is tuple and all(type(cell) is tuple and len(cell) == 2 and _ap2_count_v2(cell[1])
+                                          for cell in row) and tuple(cell[0] for cell in row) == AP2_BUDGET_DIMENSIONS_V2
+                for row in rows)
+            and _ap2_count_v2(actual.duration_consumed_ns) and _ap2_count_v2(actual.effective_remaining_time_ns)
+            and _ap2_utc_v2(actual.recorded_at_utc) and actual.recorded_at_utc <= context.evaluated_at_utc
+            and actual.profile_ref == context.parameter_policy_ref and _ap2_refs_v2(actual.child_reservation_refs),
+            ReasonCode.BUDGET_EXCEEDED, "AP2 budget dimensions or owner do not match",
+        )
+        for grant, used, reserved, available in zip(*rows, strict=True):
+            _require_ap2_v2(
+                grant[1] == used[1] + reserved[1] + available[1]
+                and (grant[0] not in AP2_PHASE_A_ZERO_BUDGET_DIMENSIONS_V2 or grant[1] == 0),
+                ReasonCode.BUDGET_EXCEEDED, "AP2 grant must conserve exactly; Phase-A effects stay zero",
+            )
+        if profile is None and actual.profile_ref == LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1:
+            fixture = lp08_research_conformance_limits_v1(actual.profile_ref)
+            _require_ap2_v2(
+                dict(actual.granted_units)["local_compute_units"] == fixture["compute_units_reserved"]
+                and dict(actual.granted_units)["local_service_calls"] == 0
+                and actual.duration_consumed_ns + actual.effective_remaining_time_ns <= fixture["active_local_processing_elapsed_ns"],
+                ReasonCode.BUDGET_EXCEEDED, "LP08 conformance budget exceeded",
+            )
+        else:
+            _require_ap2_v2(
+                type(profile) is AgentTaskBudgetProfileV2 and profile.profile_id == actual.profile_ref
+                and type(profile.automatic_retry_count) is int and profile.automatic_retry_count == 0
+                and profile.task_id and _ap2_count_v2(profile.duration_budget_ns) and profile.duration_budget_ns > 0
+                and _ap2_utc_v2(profile.deadline_utc) and current_utc < profile.deadline_utc
+                and type(profile.grants) is tuple and all(type(grant) is BudgetDimensionGrantV2
+                    and _ap2_count_v2(grant.granted_units) and _ap2_text_v2(grant.authority_ref)
+                    and grant.unit_ref == "count" for grant in profile.grants)
+                and tuple((grant.dimension_id, grant.granted_units) for grant in profile.grants) == actual.granted_units
+                and actual.duration_consumed_ns + actual.effective_remaining_time_ns <= profile.duration_budget_ns,
+                ReasonCode.BUDGET_EXCEEDED, "AP2 current authorized local-operation profile absent or stale",
+            )
+    remaining = min(actual.effective_remaining_time_ns, _ap2_duration_until_ns_v2(current_utc, context.valid_until_utc))
+    if profile is not None and _ap2_utc_v2(profile.deadline_utc):
+        remaining = min(remaining, _ap2_duration_until_ns_v2(current_utc, profile.deadline_utc))
+    _require_ap2_v2(
+        _ap2_count_v2(evidence.deadline_uncertainty_ns)
+        and (evidence.parent_remaining_ns is None or _ap2_count_v2(evidence.parent_remaining_ns)),
+        ReasonCode.DEADLINE_EXCEEDED, "AP2 lacks comparable monotonic remaining-time authority",
+    )
+    if evidence.parent_remaining_ns is not None:
+        remaining = min(remaining, evidence.parent_remaining_ns)
+    if evidence.parent_cancel_ref is not None:
+        remaining = 0
+    actual = replace(actual, effective_remaining_time_ns=max(0, remaining - evidence.deadline_uncertainty_ns))
+
+    disposition = AgentPolicyResearchDispositionV2.NOT_APPLICABLE
+    reasons = ()
+    if evidence.evi_input is not None:
+        disposition = AgentPolicyResearchDispositionV2.STOP_RESEARCH
+        score = _evaluate_launch_agent_evi_v2(evidence.evi_input)
+        if score is None:
+            reasons = ("AP2_EVI_UNAVAILABLE",)
+        elif score <= 0 or actual.effective_remaining_time_ns <= 0 or evidence.evi_input.remaining_ns <= 0:
+            reasons = ("AP2_RESEARCH_VALUE_OR_TIME_EXHAUSTED",)
+        elif not any(units for dimension, units in actual.available_units if dimension not in AP2_PHASE_A_ZERO_BUDGET_DIMENSIONS_V2):
+            reasons = (ReasonCode.BUDGET_EXCEEDED.value,)
+        else:
+            disposition = AgentPolicyResearchDispositionV2.CONTINUE_OWNER_RESEARCH_REQUEST
+    if evidence.budget is None:
+        reasons = (*reasons, "AP2_CURRENT_LOCAL_BUDGET_UNAVAILABLE")
+    return AgentBudgetAndTerminationPolicyV1(
+        AGENT_POLICY_SCHEMA_V2, _ap2_id_v2("BUDGET", context.context_id, actual.receipt_id,
+                                         context.policy_revocation_epoch),
+        context, _ap2_diagnostics_v2(reasons), dimensions, () if profile is None else (profile,),
+        "LOCAL_MONOTONIC_DURATION", evidence.parent_cancel_ref or absent,
+        "MINIMUM_PARENT_TASK_DEADLINE_INPUT_ARTIFACT_EXPIRY_LESS_CLOCK_UNCERTAINTY",
+        "MATH-26", (evidence.evi_input.policy_ref or absent) if evidence.evi_input is not None else absent,
+        AP2_EVI_COST_CLASSES_V2, "CONSERVATIVE_NET_EVI_LCB_STRICTLY_GREATER_THAN_ZERO",
+        disposition, context.policy_revocation_epoch,
+    ), actual
+
+
+def _evaluate_launch_agent_evi_v2(inputs: AgentResearchEVIInputV2) -> Decimal | None:
+    from decimal import DecimalException, localcontext
+    from .context import decimal_context_v1
+    from .errors import NumericDomainError
+    from .economic_math import expected_value_of_information_v1
+    from .parameter_policy import AP2_EVI_COST_CLASSES_V2
+
+    finite = lambda value: type(value) is Decimal and value.is_finite()
+    if (
+        type(inputs) is not AgentResearchEVIInputV2 or not _ap2_text_v2(inputs.policy_ref)
+        or not _ap2_refs_v2(inputs.action_ids, nonempty=True)
+        or type(inputs.current_action_values) is not tuple or len(inputs.action_ids) != len(inputs.current_action_values)
+        or not all(finite(value) for value in inputs.current_action_values)
+        or not _ap2_count_v2(inputs.remaining_ns)
+        or not finite(inputs.uncertainty_reserve) or inputs.uncertainty_reserve < 0
+        or not finite(inputs.coherence_tolerance) or inputs.coherence_tolerance < 0
+        or type(inputs.acquisition_costs) is not tuple
+        or any(type(item) is not tuple or len(item) != 2 or not finite(item[1]) or item[1] < 0
+               for item in inputs.acquisition_costs)
+        or tuple(item[0] for item in inputs.acquisition_costs) != AP2_EVI_COST_CLASSES_V2
+        or type(inputs.scenarios) is not tuple or not inputs.scenarios
+        or any(type(case) is not tuple or len(case) != 2 or not finite(case[0]) or not 0 <= case[0] <= 1
+               or type(case[1]) is not tuple or len(case[1]) != len(inputs.action_ids)
+               or not all(finite(value) for value in case[1]) for case in inputs.scenarios)
+    ):
+        return None
+    try:
+        with localcontext(decimal_context_v1()):
+            if sum(weight for weight, _ in inputs.scenarios) != 1:
+                return None
+            for index, prior in enumerate(inputs.current_action_values):
+                preposterior = sum(weight * utilities[index] for weight, utilities in inputs.scenarios)
+                if abs(preposterior - prior) > inputs.coherence_tolerance:
+                    return None
+            cost = sum(amount for _, amount in inputs.acquisition_costs)
+            net_value = expected_value_of_information_v1(inputs.current_action_values, inputs.scenarios, cost)
+            return net_value - inputs.uncertainty_reserve
+    except (DecimalException, NumericDomainError):
+        return None
+
+
+
+def _ap2_current_gates_v2(
+    base: AgentCapabilityDecisionV1, context: AgentPolicyContextV2, profile: tuple,
+    evidence: AgentPolicyEvidenceViewV2, current: datetime,
+    predecessors: tuple[AgentPredecessorEvidenceBindingV1, ...], *,
+    preflight_only: bool = False,
+    preflight_results: tuple[AgentPolicyHardGateResultV2, ...] = (),
+) -> tuple[AgentPolicyHardGateResultV2, ...]:
+    _, _, mandatory, conditional = profile
+    conditional_map = dict(conditional)
+    _require_ap2_v2(_ap2_refs_v2(evidence.material_dependencies), ReasonCode.TASK_SCOPE_MISMATCH,
+                    "AP2 material dependency IDs must be exact")
+    _require_ap2_v2(set(evidence.material_dependencies) <= set(conditional_map),
+                   ReasonCode.TASK_SCOPE_MISMATCH, "AP2 unknown conditional dependency")
+    required = frozenset((*mandatory, *(conditional_map[key] for key in evidence.material_dependencies)))
+    proofs: dict[str, GateApplicabilityProofV2] = {}
+    for proof in () if preflight_only else evidence.inapplicability_proofs:
+        _require_ap2_v2(
+            type(proof) is GateApplicabilityProofV2 and proof.gate_id in _AP2_GATE_IDS_V2 and proof.gate_id not in proofs,
+            ReasonCode.INPUT_SCHEMA_MISMATCH, "invalid or duplicate AP2 applicability proof",
+        )
+        proofs[proof.gate_id] = proof
+    supplied: dict[str, AgentPolicyGateOwnerEvidenceV2] = {}
+    for view in evidence.gate_evidence:
+        if preflight_only and (type(view) is not AgentPolicyGateOwnerEvidenceV2 or view.gate_id not in _AP2_ADMISSION_GATES_V2):
+            continue
+        _require_ap2_v2(
+            type(view) is AgentPolicyGateOwnerEvidenceV2 and view.gate_id in _AP2_GATE_IDS_V2 and view.gate_id not in supplied,
+            ReasonCode.INPUT_SCHEMA_MISMATCH, "invalid or duplicate AP2 gate owner evidence",
+        )
+        supplied[view.gate_id] = view
+    by_gate = {
+        gate_id: {binding_id for binding_id, _, gates in _AP2_PREDECESSOR_ROWS_V2 if gate_id in gates}
+        for gate_id in _AP2_GATE_IDS_V2
+    }
+    validated = {binding.binding_id: binding for binding in predecessors if binding.evidence_state == "VALIDATED_NO_EFFECT"}
+    result = list(preflight_results)
+    rows = _AP2_GATE_ROWS_V2[:4] if preflight_only else _AP2_GATE_ROWS_V2[len(preflight_results):]
+    A = AgentPolicyAuthorityDispositionV2
+    X = AgentPolicyActionDispositionV2
+    R = AgentPolicyResearchDispositionV2
+    G = AgentPolicyGateStateV2
+    absent = AGENT_POLICY_EXPLICIT_ABSENCE_V2
+    for gate_id, name, owner, (action, authority, _optional, _owner_view, research) in rows:
+        state, proof_ref, refs, reasons, expires = G.FAIL, absent, (), (f"{gate_id}::{name}",), context.valid_until_utc
+        proof = proofs.get(gate_id)
+        view = supplied.get(gate_id)
+        if _resolve_launch_agent_gate_applicability_v1(
+            gate_id, required=required, proof=proof, context=context, current=current,
+        ):
+            state, proof_ref, refs, expires = G.NOT_APPLICABLE_WITH_PROOF, proof.proof_id, proof.evidence_refs, proof.valid_until_utc
+        elif gate_id in _AP2_ADMISSION_GATES_V2:
+            if base.eligible and not base.reason_codes and base.runtime_effect_authorized is False:
+                state, refs = G.PASS, (base.decision_id,)
+            if view is not None:
+                if _ap2_gate_evidence_current_v2(view, context, current):
+                    state, refs, expires = (G.PASS if view.passed and state is G.PASS else G.FAIL,
+                                             view.evidence_refs, view.valid_until_utc)
+                else:
+                    state, refs = G.FAIL, ()
+        elif view is not None:
+            if _ap2_gate_evidence_current_v2(view, context, current):
+                state, refs, expires = (G.PASS if view.passed else G.FAIL), view.evidence_refs, view.valid_until_utc
+        elif by_gate[gate_id] and by_gate[gate_id] <= validated.keys():
+            state = G.PASS
+            rows = tuple(validated[key] for key in sorted(by_gate[gate_id]))
+            refs = tuple(dict.fromkeys(item.producer_receipt_ref for item in rows))
+            expires = min(item.valid_until_utc for item in rows)
+        if state is not G.FAIL:
+            reasons = ()
+            action, authority, research = X.NOT_APPLICABLE.value, A.ELIGIBLE_NO_EFFECT.value, R.NOT_APPLICABLE.value
+        result.append(AgentPolicyHardGateResultV2(
+            gate_id, state, owner, context.context_id, proof_ref, refs, reasons,
+            A(authority), X(action), R(research), min(expires, context.valid_until_utc),
+        ))
+    return tuple(result)
+
+
+def _compile_typed_disagreement_registry_v1(
+    context: AgentPolicyContextV2, evidence: AgentPolicyEvidenceViewV2,
+    peer: AgentPolicyPeerEvidenceV2 | None,
+) -> TypedDisagreementRegistryV1:
+    classes = {row[0]: row[2:] for row in _AP2_DISAGREEMENT_ROWS_V2}
+    accepted = frozenset(evidence.accepted_owner_receipt_refs)
+    by_id = {}
+    corrected = set()
+    for row in evidence.disagreements:
+        _require_ap2_v2(
+            type(row) is TypedDisagreementRecordV2 and row.class_id in classes
+            and row.disagreement_id not in by_id and _ap2_text_v2(row.disagreement_id)
+            and _ap2_text_v2(row.subject_ref) and row.context_ref == context.context_id
+            and row.input_lock_id == context.input_lock_id
+            and row.canonical_owner_ref == classes[row.class_id][0]
+            and type(row.resolution_state) is DisagreementResolutionStateV2
+            and _ap2_utc_v2(row.recorded_at_utc) and row.recorded_at_utc <= context.evaluated_at_utc
+            and _ap2_refs_v2(row.evidence_refs, nonempty=True) and set(row.evidence_refs) <= accepted
+            and type(row.claims) is tuple and len(row.claims) >= 2,
+            ReasonCode.INVALID_CONTRACT, "AP2 disagreement shape, scope or owner mismatch",
+        )
+        by_claim = set()
+        for claim in row.claims:
+            _require_ap2_v2(
+                type(claim) is TypedDisagreementClaimV2 and claim.claim_id not in by_claim
+                and all(_ap2_text_v2(value) for value in (
+                    claim.claim_id, claim.principal_id, claim.current_agent_id, claim.duty_ref, claim.claimed_value_ref,
+                    claim.unit_ref, claim.basis_ref, claim.evidence_lineage_cluster_ref,
+                )) and claim.context_ref == context.context_id and claim.input_lock_id == context.input_lock_id
+                and claim.subject_ref == row.subject_ref and _ap2_utc_v2(claim.observed_at_utc)
+                and _ap2_utc_v2(claim.available_at_utc)
+                and claim.observed_at_utc <= claim.available_at_utc <= row.recorded_at_utc
+                and _ap2_refs_v2(claim.evidence_refs, nonempty=True) and set(claim.evidence_refs) <= accepted
+                and _ap2_refs_v2(claim.limitation_codes),
+                ReasonCode.POINT_IN_TIME_VIOLATION, "AP2 claim does not bind concurrent accepted lineage",
+            )
+            by_claim.add(claim.claim_id)
+        if row.correction_of_ref_or_explicit_absence != AGENT_POLICY_EXPLICIT_ABSENCE_V2:
+            prior = by_id.get(row.correction_of_ref_or_explicit_absence)
+            _require_ap2_v2(
+                prior is not None and prior.disagreement_id not in corrected and prior.subject_ref == row.subject_ref
+                and prior.class_id == row.class_id and prior.recorded_at_utc <= row.recorded_at_utc,
+                ReasonCode.APPEND_ONLY_VIOLATION, "AP2 correction must reference a prior same-subject claim",
+            )
+            corrected.add(prior.disagreement_id)
+        absent = AGENT_POLICY_EXPLICIT_ABSENCE_V2
+        if row.resolution_state is DisagreementResolutionStateV2.RESOLVED_CANONICAL_OWNER:
+            _require_ap2_v2(row.canonical_owner_receipt_ref_or_explicit_absence in accepted,
+                            ReasonCode.INPUT_OWNER_MISSING, "AP2 canonical disagreement resolution absent")
+        elif row.resolution_state is DisagreementResolutionStateV2.RESOLVED_INDEPENDENT_ORACLE:
+            clusters = {claim.evidence_lineage_cluster_ref for claim in row.claims}
+            oracle = row.independent_oracle_ref_or_explicit_absence
+            numerical = row.class_id == "AP2-D05"
+            independent = (
+                peer is not None and peer.receipt_ref == oracle
+                and peer.review_purpose == ("NUMERICAL_RECONSTRUCTION" if numerical else "SOURCE_CORROBORATION")
+                and (numerical or len(clusters) > 1)
+            )
+            _require_ap2_v2(
+                oracle != absent and oracle in accepted and independent,
+                ReasonCode.ORACLE_NOT_INDEPENDENT, "AP2 independent disagreement resolution absent",
+            )
+        elif row.resolution_state is DisagreementResolutionStateV2.SUPERSEDED_CORRECTION:
+            # Supersession is recorded by a succeeding immutable correction, never asserted by rewriting a row.
+            raise AuthorityDeniedError(ReasonCode.APPEND_ONLY_VIOLATION, "AP2 in-place disagreement supersession")
+        action, authority, optional, _owner_view, research = classes[row.class_id][1]
+        _require_ap2_v2(
+            row.action_disposition is AgentPolicyActionDispositionV2(action)
+            and row.authority_disposition is AgentPolicyAuthorityDispositionV2(authority)
+            and row.optional_lane_disposition is AgentPolicyOptionalLaneDispositionV2(optional)
+            and row.research_disposition is AgentPolicyResearchDispositionV2(research),
+            ReasonCode.INVALID_CONTRACT, "AP2 dispute must preserve its exact restrictive dispositions",
+        )
+        by_id[row.disagreement_id] = row
+    ordered = tuple(by_id.values())
+    resolved = tuple(row.disagreement_id for row in ordered if row.resolution_state in (
+        DisagreementResolutionStateV2.RESOLVED_CANONICAL_OWNER, DisagreementResolutionStateV2.RESOLVED_INDEPENDENT_ORACLE,
+    ))
+    unresolved = tuple(row.disagreement_id for row in ordered if row.disagreement_id not in resolved)
+    refs = tuple(ref for row in ordered for ref in row.evidence_refs)
+    return TypedDisagreementRegistryV1(
+        AGENT_POLICY_SCHEMA_V2, _ap2_id_v2("DISAGREEMENT", context.context_id, context.input_lock_id, tuple(by_id)),
+        context, _ap2_diagnostics_v2(refs=refs), tuple(classes), ordered,
+        _ap2_id_v2("LINEAGE", context.input_lock_id,
+                   tuple((claim.claim_id, claim.evidence_lineage_cluster_ref) for row in ordered for claim in row.claims)),
+        unresolved, resolved, tuple(row.disagreement_id for row in ordered
+                                    if row.correction_of_ref_or_explicit_absence != AGENT_POLICY_EXPLICIT_ABSENCE_V2),
+        context.policy_revocation_epoch,
+    )
+
+
+def _restrict_ap2_enum_v2(enum, values: Iterable) -> StrEnum:
+    order = {value: ordinal for ordinal, value in enumerate(enum)}
+    return max(values, key=order.__getitem__)
+
+
+def _reduce_launch_agent_dispositions_v1(
+    gates: tuple[AgentPolicyHardGateResultV2, ...], disagreements: TypedDisagreementRegistryV1,
+    evidence: AgentPolicyEvidenceViewV2, budgets: AgentBudgetAndTerminationPolicyV1,
+    peer_missing: bool,
+) -> tuple[
+    AgentPolicyAuthorityDispositionV2, AgentPolicyActionDispositionV2, AgentPolicyOptionalLaneDispositionV2,
+    AgentPolicyResearchDispositionV2, AgentPolicyOwnerViewDispositionV2, tuple[str, ...],
+]:
+    A, X = AgentPolicyAuthorityDispositionV2, AgentPolicyActionDispositionV2
+    O, R, V = AgentPolicyOptionalLaneDispositionV2, AgentPolicyResearchDispositionV2, AgentPolicyOwnerViewDispositionV2
+    failed = tuple(gate for gate in gates if gate.state is AgentPolicyGateStateV2.FAIL)
+    unresolved = tuple(row for row in disagreements.records if row.disagreement_id in disagreements.unresolved_record_ids)
+    selected = (*failed, *unresolved)
+    authority = _restrict_ap2_enum_v2(A, (
+        A.OWNER_ESCALATION_REQUIRED if peer_missing else A.ELIGIBLE_NO_EFFECT,
+        *(item.authority_disposition for item in selected),
+    ))
+    candidate_blocked = bool(evidence.blocking_reason_codes or peer_missing or evidence.parent_cancel_ref)
+    action = _restrict_ap2_enum_v2(X, (
+        X.UNAVAILABLE if candidate_blocked else X.CONTINUE_NO_EFFECT, *(item.action_disposition for item in selected),
+    ))
+    quantum = O.NOT_REQUESTED
+    if evidence.quantum_requested:
+        quantum = O.ADMITTED_EVIDENCE_ONLY if evidence.optional_quantum_ref in evidence.accepted_owner_receipt_refs else O.CLASSICAL_ONLY
+    if any(row.optional_lane_disposition is O.CLASSICAL_ONLY for row in unresolved):
+        quantum = O.CLASSICAL_ONLY
+    research = _restrict_ap2_enum_v2(R, (
+        budgets.research_disposition,
+        R.STOP_RESEARCH if candidate_blocked or failed else R.NOT_APPLICABLE,
+        *(item.research_disposition for item in selected),
+    ))
+    owner_view = V.AVAILABLE if evidence.owner_view_available else V.UNAVAILABLE
+    if any(gate.gate_id == "AP2-G03" for gate in failed) or any(
+        row.authority_disposition is A.QUARANTINED for row in unresolved
+    ):
+        owner_view = V.UNAVAILABLE
+    controls = set(evidence.restrictive_controls)
+    if any(item.action_disposition is X.SAFE_HOLD for item in selected):
+        controls.update(("KEEP_RESERVATIONS", "KEEP_OBLIGATIONS", "NO_NEW_EXPOSURE"))
+    if any(item.action_disposition is X.SUBMIT_DISABLED for item in selected):
+        controls.add("SUBMIT_DISABLED")
+    return authority, action, quantum, research, owner_view, tuple(sorted(controls))
+
+
+_AP2_TRACE_PARENT_V2 = re.compile(r"([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(.*)")
+_AP2_TRACE_STATE_KEY_V2 = re.compile(r"(?:[a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13})")
+
+
+def _project_launch_trace_context_v1(
+    invocation_id: str, traceparent: str | None, tracestate: str | None, participates: bool,
+) -> TraceContextReceiptV2:
+    absent = AGENT_POLICY_EXPLICIT_ABSENCE_V2
+    match = _AP2_TRACE_PARENT_V2.fullmatch(traceparent) if type(traceparent) is str and len(traceparent) <= 512 else None
+    output_state = absent
+    if (
+        match is None or match[1] == "ff" or match[2] == "0" * 32 or match[3] == "0" * 16
+        or match[1] == "00" and match[5] or match[5] and not match[5].startswith("-")
+    ):
+        trace_id, parent_id = token_hex(16), token_hex(8)
+        return TraceContextReceiptV2(
+            _ap2_id_v2("TRACE", invocation_id, trace_id), "INVALID_DISCARDED_NEW_ROOT",
+            absent, absent, f"00-{trace_id}-{parent_id}-00", absent, True, False,
+        )
+    if type(tracestate) is str and len(tracestate) <= 512:
+        members = [item.strip(" \t").split("=", 1) for item in tracestate.split(",")]
+        if (
+            len(members) <= 32 and all(len(pair) == 2 and _AP2_TRACE_STATE_KEY_V2.fullmatch(pair[0])
+               and 1 <= len(pair[1]) <= 256 and not pair[1].endswith(" ")
+               and all(32 <= ord(char) <= 126 and char not in ",=" for char in pair[1]) for pair in members)
+            and len(set(pair[0] for pair in members)) == len(members)
+        ):
+            output_state = tracestate
+    output = traceparent
+    if participates:
+        new_parent = token_hex(8)
+        while new_parent == match[3] or new_parent == "0" * 16:
+            new_parent = token_hex(8)
+        output = f"00-{match[2]}-{new_parent}-{match[4]}"
+    return TraceContextReceiptV2(
+        _ap2_id_v2("TRACE", invocation_id, output), "PARTICIPATED_CHILD" if participates else "FORWARDED",
+        traceparent, output_state, output, output_state, True, False,
+    )
+
+
+def _reduce_launch_agent_policy_v1(
+    graph: LaunchAgentTaskDAGV1, gates: tuple[AgentPolicyHardGateResultV2, ...],
+    base: AgentCapabilityDecisionV1, invocation: AgentInvocationBindingV1, evidence: AgentPolicyEvidenceViewV2,
+    peer: AgentPolicyPeerEvidenceV2 | None, owner_view: AgentPolicyOwnerViewDispositionV2, record_eligible: bool,
+) -> tuple[AgentTaskInstanceReceiptV2, ...]:
+    G, T = AgentPolicyGateStateV2, AgentPolicyTaskStateV2
+    fail = {gate.gate_id: gate for gate in gates if gate.state is G.FAIL}
+    templates = {template.task_id: template for template in graph.task_templates}
+    instances: dict[str, AgentTaskInstanceReceiptV2] = {}
+    for task_id in graph.topological_order:
+        task = templates[task_id]
+        incoming = tuple(edge for edge in graph.edges if edge.consumer_task_id == task_id)
+        predecessors = tuple(instances[edge.producer_task_id] for edge in incoming if (
+            edge.edge_kind not in (AgentPolicyEdgeKindV2.OPTIONAL_EVIDENCE_NO_BLOCK, AgentPolicyEdgeKindV2.PROJECTION_ONLY)
+            or instances[edge.producer_task_id].state is T.TERMINAL_PASS
+        ))
+        reasons = tuple(reason for gate_id in task.hard_gate_ids if gate_id in fail for reason in fail[gate_id].reason_codes)
+        principal = base.principal_id if task_id == "AP2-T01" else None
+        current_agent = base.current_agent_id if task_id == "AP2-T01" else None
+        duty = None
+        result = T.TERMINAL_PASS
+        if any(
+            edge.edge_kind is AgentPolicyEdgeKindV2.REQUIRED_PASS_BARRIER
+            and instances[edge.producer_task_id].state is not T.TERMINAL_PASS for edge in incoming
+        ):
+            result, reasons = T.BLOCKED_BY_PREDECESSOR, ("BLOCKED_BY_PREDECESSOR",)
+        elif evidence.parent_cancel_ref is not None and task_id != "AP2-T01":
+            result, reasons = T.TERMINAL_CANCELED_OR_REVOKED, ("AP2_PARENT_CANCELED",)
+        elif reasons or task_id == "AP2-T11" and not record_eligible:
+            result = T.TERMINAL_RESTRICTIVE
+        elif task_id == "AP2-T06" and evidence.optional_quantum_ref not in evidence.accepted_owner_receipt_refs:
+            result = T.TERMINAL_OPTIONAL_ABSENT
+        elif task_id == "AP2-T07":
+            if peer is not None:
+                principal, duty = peer.reviewer_principal_id, peer.reviewer_duty_ref
+            elif evidence.require_independent_review:
+                result, reasons = T.TERMINAL_RESTRICTIVE, (ReasonCode.PEER_CHALLENGE_REQUIRED.value,)
+        elif task_id == "AP2-T10" and (not predecessors or owner_view is AgentPolicyOwnerViewDispositionV2.UNAVAILABLE):
+            result, reasons = T.TERMINAL_RESTRICTIVE, ("AP2_OWNER_VIEW_UNAVAILABLE",)
+        refs = tuple(dict.fromkeys(ref for gate in gates if gate.gate_id in task.hard_gate_ids for ref in gate.evidence_refs))
+        if result is T.BLOCKED_BY_PREDECESSOR:
+            refs = ()
+        elif task_id == "AP2-T07" and peer is not None:
+            refs = (*refs, peer.receipt_ref)
+        instances[task_id] = AgentTaskInstanceReceiptV2(
+            _ap2_id_v2("TASK", invocation.invocation_id, task_id), invocation.invocation_id, task_id,
+            principal, current_agent, None, duty, base.decision_id if task_id == "AP2-T01" else None,
+            invocation.invocation_id if task_id == "AP2-T01" else None, result, graph.context.context_id,
+            tuple(item.instance_id for item in predecessors), (), reasons, refs, None, None, graph.context.evaluated_at_utc,
+        )
+    return tuple(instances.values())
+
+
+def _compose_agent_policy_evaluation_v1(
+    base_decision: AgentCapabilityDecisionV1, *,
+    context: AgentPolicyContextV2,
+    evidence: AgentPolicyEvidenceViewV2,
+    current_owner_state: Callable[[], tuple[datetime, int]],
+) -> AgentPolicyEvaluationBundleV2:
+    """Reduce one admitted operation's local evidence inside the receiving owner's fence."""
+    current, profile = _preflight_launch_agent_policy_v1(base_decision, context, current_owner_state)
+    if not base_decision.eligible:
+        # A known valid denied context gets terminal roots only from already pinned admission.
+        evidence = AgentPolicyEvidenceViewV2(blocking_reason_codes=tuple(reason.value for reason in base_decision.reason_codes))
+    _require_ap2_v2(
+        type(evidence) is AgentPolicyEvidenceViewV2
+        and all(type(value) is tuple for value in (
+            evidence.gate_evidence, evidence.inapplicability_proofs, evidence.predecessors, evidence.disagreements,
+        ))
+        and all(_ap2_refs_v2(refs) for refs in (
+            evidence.accepted_owner_receipt_refs, evidence.admissible_alternative_refs,
+            evidence.blocking_reason_codes, evidence.restrictive_controls,
+        ))
+        and all(type(flag) is bool for flag in (
+            evidence.require_independent_review, evidence.quantum_requested,
+            evidence.owner_view_available, evidence.trace_participates,
+        ))
+        and all(ref is None or _ap2_text_v2(ref) for ref in (
+            evidence.economic_decision_ref, evidence.record_integrity_ref, evidence.no_trade_alternative_ref,
+            evidence.optional_quantum_ref, evidence.parent_cancel_ref,
+        )),
+        ReasonCode.INPUT_SCHEMA_MISMATCH, "invalid AP2 private owner evidence view",
+    )
+    preflight = _ap2_current_gates_v2(base_decision, context, profile, evidence, current, (), preflight_only=True)
+    admission_ok = all(gate.state is AgentPolicyGateStateV2.PASS for gate in preflight)
+    if admission_ok:
+        bindings = _bind_agent_predecessor_evidence_v2(evidence.predecessors, context, current)
+    else:
+        # Do not consume any domain evidence after a failed admitted hard preflight.
+        evidence = AgentPolicyEvidenceViewV2(blocking_reason_codes=evidence.blocking_reason_codes)
+        bindings = ()
+    gates = _ap2_current_gates_v2(
+        base_decision, context, profile, evidence, current, bindings, preflight_results=preflight,
+    )
+    peer = _select_launch_agent_principal_v1(
+        () if evidence.independent_peer is None else (evidence.independent_peer,), context, current,
+    )
+    peer_missing = evidence.require_independent_review and peer is None
+    disputes = _compile_typed_disagreement_registry_v1(context, evidence, peer)
+    budgets, budget_receipt = _evaluate_launch_agent_budget_v1(context, evidence, current)
+    A, X, Q, R, V, controls = _reduce_launch_agent_dispositions_v1(gates, disputes, evidence, budgets, peer_missing)
+    absent = AGENT_POLICY_EXPLICIT_ABSENCE_V2
+    economic = evidence.economic_decision_ref
+    if economic not in evidence.accepted_owner_receipt_refs:
+        economic = absent
+    eligible = (
+        profile[1] == "RECORD" and admission_ok and base_decision.eligible
+        and not evidence.blocking_reason_codes and evidence.parent_cancel_ref is None and not peer_missing
+        and A is AgentPolicyAuthorityDispositionV2.ELIGIBLE_NO_EFFECT
+        and evidence.record_integrity_ref in evidence.accepted_owner_receipt_refs
+        and budget_receipt.profile_ref != absent and budget_receipt.effective_remaining_time_ns > 0
+    )
+    reasons = _ap2_diagnostics_v2((
+        *(reason.value for reason in base_decision.reason_codes), *evidence.blocking_reason_codes,
+        *(reason for gate in gates for reason in gate.reason_codes),
+        *((ReasonCode.PEER_CHALLENGE_REQUIRED.value,) if peer_missing else ()),
+        *budgets.diagnostics.ordered_reason_codes,
+    ), (
+        *(ref for gate in gates for ref in gate.evidence_refs),
+        *((peer.receipt_ref,) if peer is not None else ()),
+    ), (*base_decision.limitation_codes, "NO_RUNTIME_EFFECTS"))
+    invocation_id = _ap2_id_v2("INVOCATION", base_decision.decision_id, context.context_id,
+                                context.input_lock_id, context.policy_revocation_epoch)
+    invocation = AgentInvocationBindingV1(
+        invocation_id, base_decision.decision_id, base_decision.principal_id,
+        "QKUComputationControlPlaneV1", base_decision.operation_id, base_decision.scope_refs,
+        base_decision.agent_orch_receipt_ref, "IN_PROCESS_ADMITTED_CONTEXT", context.policy_revocation_epoch, absent,
+    )
+    graph = _compile_launch_agent_task_dag_v1(context, reasons)
+    task_instances = _reduce_launch_agent_policy_v1(graph, gates, base_decision, invocation, evidence, peer, V, eligible)
+    fusion = DecisionFusionPolicyBindingV1(
+        AGENT_POLICY_SCHEMA_V2, _ap2_id_v2("FUSION", invocation_id, reasons.ordered_reason_codes, economic),
+        context, reasons, base_decision.decision_id, gates, economic,
+        evidence.no_trade_alternative_ref or absent, evidence.admissible_alternative_refs,
+        disputes.registry_id, evidence.optional_quantum_ref if Q is AgentPolicyOptionalLaneDispositionV2.ADMITTED_EVIDENCE_ONLY else absent,
+        A, X, Q, R, controls, reasons.ordered_reason_codes, reasons.evidence_refs, context.policy_revocation_epoch,
+    )
+    trace = _project_launch_trace_context_v1(invocation_id, evidence.traceparent, evidence.tracestate, evidence.trace_participates)
+    capability = AgentCapabilityReceiptV1(
+        AGENT_POLICY_SCHEMA_V2, _ap2_id_v2("CAPABILITY", invocation_id, fusion.binding_id),
+        base_decision, invocation, context, reasons, task_instances[-1], absent, budget_receipt, gates,
+        tuple(row.disagreement_id for row in disputes.records), economic, A, X, Q, R, V, controls,
+        reasons.ordered_reason_codes, reasons.evidence_refs, reasons.limitation_codes,
+        base_decision.idempotency_key, trace, context.policy_revocation_epoch, context.no_effect_profile_ref,
+    )
+    projections = graph, fusion, disputes, budgets, capability
+    output = AgentPolicyEvaluationBundleV2(
+        _ap2_id_v2("EVALUATION", invocation_id, tuple((graph.dag_id, fusion.binding_id, disputes.registry_id,
+                                                      budgets.policy_id, capability.receipt_id))),
+        context, *projections, AP2_PUBLIC_ROOT_NAMES_V2, bindings, task_instances=task_instances, record_eligible=eligible,
+    )
+    published, _ = _preflight_launch_agent_policy_v1(base_decision, context, current_owner_state)
+    admitted_binding_ids = {binding.binding_id for binding in bindings if binding.evidence_state == "VALIDATED_NO_EFFECT"}
+    predecessor_deadlines = tuple(
+        expiry for item in evidence.predecessors if item.binding.binding_id in admitted_binding_ids
+        for expiry in (item.binding.valid_until_utc, item.pin.valid_until_utc,
+                       *(validation.valid_until_utc for validation in item.validations))
+    )
+    _require_ap2_v2(
+        current <= published < min(context.valid_until_utc, *(gate.valid_until_utc for gate in gates), *predecessor_deadlines)
+        and (peer is None or published < peer.valid_until_utc),
+        ReasonCode.TASK_ENVELOPE_STALE, "AP2 retained evidence expired before publication",
+    )
+    return output
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPolicyEconomicUseV2:
+    """Reference-only comparison custody. Missing cash never becomes zero cash."""
+
+    state: Literal["EXACT_LP06_OWNER_COMPARISON", "EXACT_LP06_OWNER_NO_TRADE_BASELINE", "UNAVAILABLE_EXACT_LP06_CONTEXT"]
+    context_ref: str
+    input_lock_ref: str
+    economic_decision_ref: str | None
+    no_trade_alternative_ref: str | None
+    source_receipt_refs: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    blocker_ref: str | None
+    restrictive_controls: tuple[str, ...]
+
+    def to_portable_v1(self) -> dict[str, object]:
+        return {
+            "state": self.state, "context_ref": self.context_ref, "input_lock_ref": self.input_lock_ref,
+            "economic_decision_ref": self.economic_decision_ref, "no_trade_alternative_ref": self.no_trade_alternative_ref,
+            "source_receipt_refs": self.source_receipt_refs, "evidence_refs": self.evidence_refs,
+            "blocker_ref": self.blocker_ref, "restrictive_controls": self.restrictive_controls,
+        }
+
+
+def _project_lp08_economic_use_v1(
+    context: AgentPolicyContextV2, *, original_read=None, comparison=None, source_refs: tuple[str, ...] = (),
+    blocker_ref: str | None = None, matched_baseline=None,
+) -> AgentPolicyEconomicUseV2:
+    from .input_resolver import _PortfolioEconomicsOwnerReadV1
+    from .models import NoTradeComparisonV1, STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1
+    from .portfolio_economics import NetCashLCBAndNoTradePackV1
+
+    controls = ("KEEP_RESERVATIONS", "KEEP_OBLIGATIONS", "NO_NEW_EXPOSURE")
+    _require_ap2_v2(type(context) is AgentPolicyContextV2 and _ap2_refs_v2(source_refs),
+                    ReasonCode.INPUT_SCOPE_MISMATCH, "unbound LP06 economic-use projection")
+    if matched_baseline is not None:
+        from .portfolio_economics import ComparisonBasisV1, PortfolioDecisionStateV1, _LP06ResearchNoTradeReadV1
+
+        _require_ap2_v2(type(matched_baseline) is _LP06ResearchNoTradeReadV1 and original_read is None and comparison is None,
+                        ReasonCode.INPUT_OWNER_MISMATCH, "LP08 baseline requires only the scoped original owner read")
+        pack = matched_baseline.kernel.comparison
+        _require_ap2_v2(pack.state is PortfolioDecisionStateV1.NO_TRADE_ONLY_INCUMBENT_FEASIBLE
+                        and pack.comparison_basis is ComparisonBasisV1.UNAVAILABLE and not pack.comparisons
+                        and len(pack.baseline_choice) == 1 and pack.selected_choice == pack.baseline_choice
+                        and matched_baseline.kernel.context.context_id == context.context_id,
+                        ReasonCode.INPUT_SCOPE_MISMATCH, "LP08 original no-command baseline differs")
+        matched_baseline.original_current_check()
+        return AgentPolicyEconomicUseV2(
+            "EXACT_LP06_OWNER_NO_TRADE_BASELINE", context.context_id, context.input_lock_id,
+            matched_baseline.receipt_ref, pack.baseline_choice[0], (matched_baseline.receipt_ref,),
+            tuple(dict.fromkeys((*source_refs, *matched_baseline.evidence_refs))),
+            "LP06::PAIRWISE_COMPARISON_UNAVAILABLE", controls,
+        )
+    owned = (
+        type(original_read) is _PortfolioEconomicsOwnerReadV1
+        and original_read.input_lock_id == context.input_lock_id
+        and _ap2_refs_v2(original_read.receipt_refs) and _ap2_refs_v2(original_read.evidence_refs)
+    )
+    refs = original_read.receipt_refs if owned else ()
+    evidence_refs = tuple(dict.fromkeys((*source_refs, *(original_read.evidence_refs if owned else ()))))
+    if owned and type(comparison) is NoTradeComparisonV1 and comparison.comparison_basis == STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1:
+        pack = comparison.economic_comparison
+        if (
+            type(pack) is NetCashLCBAndNoTradePackV1 and original_read.projection is not None
+            and pack.context.input_lock_id == context.input_lock_id
+            and context.input_lock_id in comparison.evidence_refs
+            and set(pack.context.source_refs) <= set(comparison.evidence_refs)
+        ):
+            return AgentPolicyEconomicUseV2(
+                "EXACT_LP06_OWNER_COMPARISON", context.context_id, context.input_lock_id,
+                comparison.result_id, pack.baseline_choice[0] if len(pack.baseline_choice) == 1 else None,
+                refs, evidence_refs, None, controls,
+            )
+    return AgentPolicyEconomicUseV2(
+        "UNAVAILABLE_EXACT_LP06_CONTEXT", context.context_id, context.input_lock_id, None, None, refs, evidence_refs,
+        blocker_ref or (original_read.blocker_ref if owned else None) or "LP06::ORIGINAL_OWNER_READ_UNAVAILABLE",
+        controls,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedVenuePolicyOwnerV2:
+    """Installed by the original venue source owner, never by a request."""
+
+    root: object
+    read_original_owner: Callable[[], object]
+
+    def __post_init__(self) -> None:
+        from .source_policy import SelectedVenueRealityBindingV1
+
+        _require_ap2_v2(type(self.root) is SelectedVenueRealityBindingV1 and callable(self.read_original_owner),
+                        ReasonCode.INPUT_OWNER_MISMATCH, "selected venue policy requires its original owner reader")
+
+    def require_original_readback_v2(self) -> None:
+        current = self.read_original_owner()
+        _require_ap2_v2(
+            type(current) is type(self.root) and current == self.root
+            and type(current.generation) is int and current.no_order_authority is True,
+            ReasonCode.TASK_ENVELOPE_STALE, "AP2 selected venue authority changed before release or readback",
+        )
+
+    def read_policy_predecessor_v2(
+        self, context: AgentPolicyContextV2, *, instrument_ref: str,
+    ) -> AgentPolicyPredecessorViewsV2:
+        return _project_selected_venue_predecessor_v2(
+            context=context, root=self.root, read_original_owner=self.read_original_owner,
+            observed_at_utc=context.evaluated_at_utc, instrument_ref=instrument_ref,
+        )
+
+
+def _project_selected_venue_predecessor_v2(
+    *, context: AgentPolicyContextV2, root, read_original_owner, observed_at_utc: datetime, instrument_ref: str,
+) -> AgentPolicyPredecessorViewsV2:
+    """Independently read the same typed original venue semantics through its source owner."""
+    from datetime import timedelta
+    from .source_policy import SelectedVenueRealityBindingV1
+
+    actual = read_original_owner()
+    _require_ap2_v2(
+        type(root) is SelectedVenueRealityBindingV1 and type(actual) is SelectedVenueRealityBindingV1
+        and root is not actual and root == actual
+        and root.no_order_authority is True and actual.no_order_authority is True
+        and type(root.generation) is int and type(actual.generation) is int
+        and root.profile_id.value == context.venue_scope_ref
+        and root.profile_id.value in context.selected_profile_ids
+        and _ap2_text_v2(instrument_ref) and instrument_ref in root.instrument_scope
+        and root.source_epoch_id in context.source_epoch_refs
+        and _ap2_utc_v2(observed_at_utc),
+        ReasonCode.INPUT_OWNER_MISMATCH, "original selected venue root, scope or input version changed",
+    )
+    zero = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    known = zero + timedelta(microseconds=(max(root.known_at_ns, root.effective_from_ns) + 999) // 1000)
+    expires = min(context.valid_until_utc, zero + timedelta(microseconds=root.expires_at_ns // 1000))
+    _require_ap2_v2(
+        known <= context.evaluated_at_utc <= observed_at_utc < expires,
+        ReasonCode.POINT_IN_TIME_VIOLATION, "selected venue original is future, expired or withdrawn",
+    )
+    owner = "SelectedVenueSemanticsOwnerV1"
+    binding_id = "AP2-PRED-006"
+    receipt_ref = _ap2_id_v2("VENUE_SOURCE_READ", actual.binding_id, actual.native_version, actual.source_refs,
+                              instrument_ref, context.context_id, context.input_lock_id, context.policy_revocation_epoch)
+    validation_ref = _ap2_id_v2("VENUE_SOURCE_VALIDATED", receipt_ref, actual.instrument_scope, known, expires)
+    def project(view: SelectedVenueRealityBindingV1) -> AgentPredecessorEvidenceBindingV1:
+        return AgentPredecessorEvidenceBindingV1(
+            binding_id, "SelectedVenueRealityBindingV1", owner, view.binding_id, view.binding_id, receipt_ref,
+            view.native_version, context.context_id, context.input_lock_id, context.selected_profile_ids,
+            context.source_epoch_refs, context.snapshot_version_refs, context.parameter_policy_ref, known, expires,
+            context.policy_revocation_epoch, "VALIDATED_NO_EFFECT", (validation_ref,),
+        )
+
+    root_view = project(root)
+    receipt_view = project(actual)
+    verification = AgentPolicyPredecessorValidationV2(
+        validation_ref, owner, "READ_ORIGINAL_ACCEPTED_SOURCE_AND_EXACT_NATIVE_ROOT_V1",
+        observed_at_utc, expires, True, project(actual),
+    )
+    pin = AgentPolicyPredecessorPinV2(
+        binding_id, owner, actual.native_version, receipt_ref, context.policy_revocation_epoch, expires,
+    )
+    return AgentPolicyPredecessorViewsV2(project(root), root_view, receipt_view, (verification,), pin)

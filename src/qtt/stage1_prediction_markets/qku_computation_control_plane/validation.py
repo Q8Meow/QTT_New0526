@@ -5562,7 +5562,29 @@ def _st12e_checks(domain: str) -> tuple[ValidationCheckV1, ...]:
 
 
 def _agent_checks() -> tuple[ValidationCheckV1, ...]:
-    return _st12e_checks("agent")
+    from . import agent_policy as policy
+
+    admission_gates = frozenset(("AP2-G01", "AP2-G02", "AP2-G03", "AP2-G04"))
+    all_gate_ids = frozenset(policy.AP2_GATE_OWNERS_V2)
+    profiles = policy._AP2_OPERATION_PROFILE_ROWS_V2
+    task_ids = frozenset(row[0] for row in policy._AP2_TASK_ROWS_V2)
+    edges = policy._AP2_EDGE_ROWS_V2
+    class_names = frozenset(row[0] for row in policy._AP2_DISAGREEMENT_ROWS_V2)
+    return (
+        *_st12e_checks("agent"),
+        _check("AP2_APPLICATION_PROFILE_COVERAGE",
+               tuple(row[0] for row in profiles) == policy.IMPLEMENTED_OPERATION_IDS
+               and len({row[1] for row in profiles}) == 15
+               and all(admission_gates <= set(row[3]) <= all_gate_ids
+                       and set(dict(row[4]).values()) <= all_gate_ids for row in profiles),
+               "Exact existing public operations require current admission and bounded materiality gates"),
+        _check("AP2_TERMINAL_PROJECTION_CLOSURE",
+               len(set(policy.AP2_PUBLIC_ROOT_NAMES_V2)) == 5 and len(task_ids) == 11 and len(class_names) == 14
+               and len({row[0] for row in edges}) == 21
+               and all(row[1] in task_ids and row[2] in task_ids and row[1] != row[2] for row in edges)
+               and len({row[0] for row in policy._AP2_PREDECESSOR_ROWS_V2}) == 25,
+               "The sole agent owner has one graph and five terminal projections over pinned owner inputs"),
+    )
 
 
 def _llm_checks() -> tuple[ValidationCheckV1, ...]:

@@ -8,6 +8,10 @@ from typing import Any
 
 from .models import GENERATED_DIR, read_jsonl, stable_json
 
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+
 
 def _artifact_dir(path: str | Path | None = None) -> Path:
     directory = Path(path) if path is not None else GENERATED_DIR
@@ -179,6 +183,88 @@ def main(argv: list[str] | None = None) -> int:
     out_path.write_text(stable_json(payload), encoding="utf-8")
     print(f"PR168-MEM1 query demo written to {out_path}")
     return 0
+
+
+class ResearchRetestDispositionV1(StrEnum):
+    NEW = "NEW"
+    SUPPRESSED = "SUPPRESSED"
+    RETEST = "RETEST"
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchConditionVersionV1:
+    condition_ref: str
+    source_version: str
+    regime_version: str
+    cost_version: str
+    model_version: str
+
+    def __post_init__(self) -> None:
+        values = (self.condition_ref, self.source_version, self.regime_version, self.cost_version, self.model_version)
+        if any(type(value) is not str or not value or len(value) > 256 or any(
+            ord(char) < 33 or 127 <= ord(char) < 160 for char in value
+        ) for value in values):
+            raise ValueError("research condition needs exact version references")
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchNegativeMemoryV1:
+    candidate_ref: str
+    condition: ResearchConditionVersionV1
+    refusal_reason: str
+    expires_at: datetime
+    retests_consumed: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.candidate_ref) is not str or not self.candidate_ref
+            or type(self.condition) is not ResearchConditionVersionV1
+            or type(self.refusal_reason) is not str or not self.refusal_reason
+            or type(self.expires_at) is not datetime or self.expires_at.tzinfo is None
+            or self.expires_at.utcoffset() is None
+            or type(self.retests_consumed) is not int or self.retests_consumed < 0
+        ):
+            raise ValueError("invalid retained research failure")
+
+
+def _research_retest_disposition_v1(
+    previous: ResearchNegativeMemoryV1 | None,
+    *,
+    candidate_ref: str,
+    condition: ResearchConditionVersionV1,
+    current_time: datetime,
+    opportunity_expires_at: datetime,
+    retest_limit: int,
+    budget_available: bool,
+) -> ResearchRetestDispositionV1:
+    """Evaluate only exact condition history; the workflow owner consumes a winning CAS once."""
+    if (
+        type(condition) is not ResearchConditionVersionV1
+        or type(current_time) is not datetime or current_time.tzinfo is None
+        or current_time.utcoffset() is None
+        or type(opportunity_expires_at) is not datetime or opportunity_expires_at.tzinfo is None
+        or opportunity_expires_at.utcoffset() is None
+        or type(retest_limit) is not int or retest_limit < 0
+        or type(budget_available) is not bool
+    ):
+        raise ValueError("research retest requires current typed bounds")
+    if current_time >= opportunity_expires_at or not budget_available:
+        return ResearchRetestDispositionV1.SUPPRESSED
+    if previous is None:
+        return ResearchRetestDispositionV1.NEW
+    if (
+        type(previous) is not ResearchNegativeMemoryV1
+        or previous.candidate_ref != candidate_ref
+        or previous.condition.condition_ref != condition.condition_ref
+    ):
+        return ResearchRetestDispositionV1.SUPPRESSED
+    if (
+        current_time < previous.expires_at
+        and previous.condition != condition
+        and previous.retests_consumed < retest_limit
+    ):
+        return ResearchRetestDispositionV1.RETEST
+    return ResearchRetestDispositionV1.SUPPRESSED
 
 
 if __name__ == "__main__":

@@ -627,6 +627,14 @@ class CanonicalOwnerPacketRegistryV1:
             custody.withdrawn.add(rights_ref)
             custody.generation += 1
 
+    def _bind_lp08_market_method_source_v1(self, *, host_binding, original_rights, bridge):
+        _native_require(type(self) is CanonicalOwnerPacketRegistryV1
+                        and getattr(self, "_evidence_source_custody_v1", None) is None
+                        and type(bridge) is _LP08MarketSourceBridgeV1, "LP08_PRIVATE_MARKET_BRIDGE_REQUIRED")
+        self._evidence_source_custody_v1 = _EvidenceOwnerPacketCustodyV1(
+            self, host_binding, original_rights, lp08_market_source=bridge,
+        )
+
     def read_evidence_source_slice_v1(self, read_grant):
         from ...agents.pr169_agent_orch1_resolvers import _EvidenceIssuerStateV1
         from .source_policy import _EvidenceHistoricalReadV1
@@ -2186,9 +2194,9 @@ class _EvidenceOwnerPacketCustodyV1:
 
     __slots__ = ("registry", "host", "packets", "rights_by_id", "generation", "withdrawn",
                  "lock", "owner_context", "wall_ns", "metadata_byte_sizes", "projection_sizes", "native_freeze_originals",
-                 "published_kelly27", "published_edge_latency", "multiple_testing_ledger")
+                 "published_kelly27", "published_edge_latency", "multiple_testing_ledger", "lp08_market_source")
 
-    def __init__(self, registry, host, rights):
+    def __init__(self, registry, host, rights, *, lp08_market_source=None):
         from _thread import RLock
         from time import time_ns
         from types import BuiltinFunctionType
@@ -2237,6 +2245,8 @@ class _EvidenceOwnerPacketCustodyV1:
         for packet in packets:
             _validate_evidence_packet_original_v1(packet, ())
         _EvidenceOwnerPacketCustodyV1._deny_public_originals_v1(registry, packets)
+        self.lp08_market_source = lp08_market_source
+        _require_lp08_market_derivatives_v1(registry, host, rights, lp08_market_source)
         original_by_id = {p.packet_id: p for p in packets}
         covered = set()
         projection_sizes = {}
@@ -2337,6 +2347,10 @@ class _EvidenceOwnerPacketCustodyV1:
             _native_require(_require_evidence_trial_ledger_registry_v1(self.registry) is None,
                             "LP03_TRIAL_LEDGER_ORIGINAL_CHANGED")
         _EvidenceOwnerPacketCustodyV1._deny_public_originals_v1(self.registry, self.packets)
+        if self.lp08_market_source is not None:
+            _require_lp08_market_derivatives_v1(
+                self.registry, self.host, tuple(self.rights_by_id.values()), self.lp08_market_source,
+            )
         published = self.published_kelly27
         _native_require(getattr(self.registry, "_evidence_published_kelly27_v1", None) is published,
                         "LP03_KELLY27_SOURCE_REGISTRY_CHANGED")
@@ -2394,6 +2408,10 @@ class _EvidenceOwnerPacketCustodyV1:
 
         _native_require(self.lock._is_owned(), "LP03_ORIGINAL_SOURCE_LOCK_REQUIRED")
         _EvidenceOwnerPacketCustodyV1._assert_original_v1(self)
+        if self.lp08_market_source is not None:
+            _native_require(scope.scope_ref == self.lp08_market_source.assembly_scope_ref
+                            and scope.intended_experiment_id == self.lp08_market_source.experiment_ref,
+                            "LP08_MARKET_DERIVATIVE_WRONG_ASSEMBLY")
         if operation is not None:
             from .persistence import _EvidenceControlBootstrapV1
             _native_require(type(operation) is _EvidenceControlBootstrapV1
@@ -6623,6 +6641,7 @@ _PUBLIC_OWNER_REGISTRY_KEYS_V1: dict[tuple, object] = {}
 _PUBLIC_OWNER_PACKET_ORIGINS_V1: dict[str, tuple] = {}
 _PUBLIC_NATIVE_CONTEXT_BINDINGS_V1: set[tuple] = set()
 _PUBLIC_NATIVE_CONTEXTS_V1: set[tuple] = set()
+_LP08_MATCHED_CONTEXT_BINDINGS_V1: set[tuple] = set()
 _PUBLIC_DERIVED_PACKET_CUSTODY_V1: dict[int, tuple] = {}
 _PUBLIC_RESPONSE_DEPENDENCIES_V1: ContextVar[dict | None] = ContextVar(
     "public_response_dependencies_v1", default=None,
@@ -6867,11 +6886,14 @@ def _admit_public_packet_custody_v1(*, registry, packet, context, binding_id=Non
     issued = _PUBLIC_OWNER_PACKET_ORIGINS_V1.get(packet.packet_id)
     bindings = packet.authorized_binding_ids if binding_id is None else (binding_id,)
     keys = tuple(registry._packet_binding_key(packet, item) for item in bindings)
+    _native_require(not packet.packet_id.startswith(LP08_MARKET_SOURCE_PREFIX_V1),
+                    "LP08_MARKET_DERIVATIVE_HAS_NO_ORDINARY_QKU_USE")
+    matched_required = any(key in _LP08_MATCHED_CONTEXT_BINDINGS_V1 for key in keys)
     native_required = (keys[0][:-1] in _PUBLIC_NATIVE_CONTEXTS_V1
                        or any(key in _PUBLIC_NATIVE_CONTEXT_BINDINGS_V1 for key in keys))
     if context is not None:
         native_required = native_required or registry._context_binding_key(context, bindings[0])[:-1] in _PUBLIC_NATIVE_CONTEXTS_V1
-    if issued is None and not native_required:
+    if issued is None and not native_required and not matched_required:
         return
     proof = _PUBLIC_OWNER_REGISTRIES_V1.get(id(registry))
     origin = None if proof is None else proof[1].get(id(packet))
@@ -7483,6 +7505,269 @@ def _issue_public_owner_registry_v1(*, publication, context, binding_ids,
                 _PUBLIC_NATIVE_CONTEXT_BINDINGS_V1.add(key)
                 _PUBLIC_NATIVE_CONTEXTS_V1.add(key[:-1])
         return registry
+
+
+@dataclass(frozen=True, slots=True)
+class _LP08OfflineMarketSubjectV1:
+    subject_ref: str
+    context_ref: str
+    stage_id: str
+    venue_profile_id: str
+    legal_product_refs: tuple[str, ...]
+    event_ref: str
+    market_ref: str
+    instrument_ref: str
+    outcome_side: str
+    publication_record_ref: str
+    source_use_action_ref: str
+    source_use_generation: int
+    source_epoch_id: str
+    input_version: str
+    book_state_ref: str
+    provider_sequence: int
+    metadata_ref: str
+    payout_field_lineage: tuple[tuple[str, str, str, str], ...]
+    price_bands: tuple[tuple[str, str, str], ...]
+    payout_text: str
+    yes_bid_text: str
+    yes_bid_quantity_text: str
+    native_no_bid_text: str
+    native_no_bid_quantity_text: str
+    derived_yes_ask_text: str
+    valuation_cutoff_ns: int
+    implementation_ref: str
+    output_schema_ref: str
+
+    @property
+    def payout_receipt_ref(self) -> str:
+        from .receipts import _public_identity_v1
+
+        return _public_identity_v1("LP08_ORIGINAL_CONTRACT_METADATA_PAYOUT_V1", self.subject_ref)
+
+    @property
+    def source_refs(self) -> tuple[str, ...]:
+        return self.publication_record_ref, self.source_use_action_ref, self.metadata_ref, self.payout_receipt_ref
+
+
+def _read_lp08_offline_market_originals_v1(publication, *, context):
+    from ..orderbook_event_state_snapshot.handoff import (
+        _require_public_publication_handle_v1, _public_selected_metadata_sources_v1,
+    )
+    from hashlib import sha256
+    from .receipts import PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1, _PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1
+    from .serialization import deterministic_json
+
+    entry = _require_public_publication_handle_v1(publication=publication)
+    allowed = frozenset((*_PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1,
+                         PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1, "FormulaExecutionContractV1::MATH-04"))
+    _native_require(type(context) is ComputationExecutionContextV1 and entry[12] is False
+                    and allowed <= set(entry[1]._scope.permitted_consumer_ids),
+                    "LP08_MATCHING_ORIGINAL_SOFTWARE_SOURCE_USE_REQUIRED")
+    scope = context.scope
+    _native_require(scope.venue_scope_id == "KALSHI_US_DCM_DIRECT"
+                    and (context.source_epoch_id, context.input_version) == (entry[10], entry[11])
+                    and tuple((pin.math_spec_id, pin.implementation_id) for pin in context.implementation_versions)
+                    == (("MATH-04", "MATH-04::1.1R1"),), "LP08_MATCHING_SOURCE_CONTEXT")
+    states = tuple(row for row in entry[3].values() if row.instrument_id == scope.instrument_or_contract_scope_id)
+    terms = tuple(row for row in entry[4] if row.instrument_id == scope.instrument_or_contract_scope_id)
+    _native_require(len(states) == len(terms) == 1, "LP08_MATCHING_ORIGINAL_BOOK_AND_TERMS")
+    state, = states
+    metadata, = terms
+    cutoff = _native_utc_nanoseconds(context.as_of.isoformat())
+    _native_require(cutoff == (entry[8] + 999) // 1000 * 1000
+                    and (state.market_id, metadata.market_id) == (scope.market_scope_id,) * 2
+                    and state.state_id == scope.input_snapshot_id
+                    and state.profile_id.value == metadata.profile_id.value == scope.venue_scope_id
+                    and metadata.event_id_or_none == scope.event_scope_id
+                    and state.state_vector.lifecycle_state == "ADMISSIBLE"
+                    and state.state_vector.continuity_state.value == "CONTIGUOUS"
+                    and type(state.last_provider_sequence_end_or_none) is int
+                    and metadata.product_class == "BINARY" and metadata.price_orientation == "OUTCOME_SIDE",
+                    "LP08_MATCHING_ACTIVATED_CONTIGUOUS_BOOK_SCOPE")
+    sources = _public_selected_metadata_sources_v1(publication=publication, metadata=terms, known_as_of_ns=cutoff)
+    _native_require(bool(sources) and all(allowed <= set(source.permitted_consumer_ids) for source in sources),
+                    "LP08_MATCHING_ORIGINAL_OWNER_PURPOSE_SCOPE")
+    payout_lineage = tuple(row for row in metadata.field_lineage if row[2] in ("payout_amount", "payout_basis"))
+    _native_require({row[2] for row in payout_lineage} == {"payout_amount", "payout_basis"}
+                    and Fraction(metadata.payout_amount_or_none) == 1
+                    and metadata.payout_basis_or_none == "USD_PER_CONTRACT",
+                    "LP08_MATCHING_ORIGINAL_SELECTED_CONTRACT_PAYOUT_LINEAGE")
+    yes = tuple(row for row in state.levels if row.canonical_side == "YES_BID" and row.quantity > 0)
+    no = tuple(row for row in state.levels if row.canonical_side == "NO_BID" and row.quantity > 0)
+    _native_require(len(yes) == len(no) == 1, "LP08_MATCHING_EXACT_TWO_NATIVE_LEVELS_REQUIRED")
+    bid, = yes
+    native_other, = no
+    ask = 1 - Fraction(native_other.price)
+    _native_require((Fraction(bid.price), Fraction(bid.quantity), Fraction(native_other.price), Fraction(native_other.quantity))
+                    == (Fraction(495, 1000), Fraction(1, 10), Fraction(490, 1000), Fraction(1, 5))
+                    and metadata.price_bands and any(
+                        Fraction(low) <= bid.price < Fraction(high) and Fraction(tick) == Fraction(5, 1000)
+                        for low, high, tick in metadata.price_bands
+                    ), "LP08_MATCHING_FROZEN_NATIVE_PRICES_QUANTITIES_AND_GRID")
+    payload = (
+        context.context_id, "STAGE_1_PREDICTION_MARKETS", scope.venue_scope_id,
+        tuple(sorted({source.legal_product_ref for source in sources})),
+        scope.event_scope_id, scope.market_scope_id, scope.instrument_or_contract_scope_id, "YES",
+        entry[7].record_id, entry[7].typed_payload.source_use_action_ref,
+        entry[7].typed_payload.source_use_generation, entry[10], entry[11], state.state_id,
+        state.last_provider_sequence_end_or_none, metadata.metadata_id, payout_lineage, metadata.price_bands,
+        metadata.payout_amount_or_none, bid.price_text, bid.quantity_text,
+        native_other.price_text, native_other.quantity_text, _native_retail_finite_decimal_text_v1(ask),
+        cutoff, "MATH-04::1.1R1", "MATH-04::OUTPUT",
+    )
+    subject = _LP08OfflineMarketSubjectV1(
+        "LP08_MATCHED_OFFLINE_SPREAD_SUBJECT_V1::" + sha256(deterministic_json(payload).encode("utf-8")).hexdigest(),
+        *payload,
+    )
+    return subject, entry, metadata
+
+
+def _resolve_lp08_offline_market_subject_v1(publication, *, context) -> _LP08OfflineMarketSubjectV1:
+    return _read_lp08_offline_market_originals_v1(publication, context=context)[0]
+
+
+def _issue_lp08_payout_registry_v1(publication, *, context) -> CanonicalOwnerPacketRegistryV1:
+    from .receipts import _public_identity_v1
+    from .source_policy import _public_response_fence_v1
+
+    subject, entry, metadata = _read_lp08_offline_market_originals_v1(publication, context=context)
+    binding = FORMULA_INPUT_AUTHORITY_BINDINGS["FIVAB::MATH-04::payout"]
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    observed = epoch + timedelta(microseconds=metadata.known_at_ns // 1000)
+    effective = epoch + timedelta(microseconds=metadata.effective_from_ns // 1000)
+    available = context.as_of
+    packet = OwnerValuePacketV1(
+        packet_id=_public_identity_v1("LP08_ORIGINAL_PAYOUT_PACKET_V1", subject.payout_receipt_ref),
+        owner_id=binding.accepted_upstream_owner_id, packet_type=binding.accepted_packet_or_snapshot_type,
+        schema_id=binding.schema_id, schema_version=binding.schema_version, context_id=context.context_id,
+        scope=context.scope, source_epoch_id=subject.source_epoch_id, input_version=subject.input_version,
+        clocks=PointInTimeClocksV1(observed, effective, available, available, available, available),
+        ttl=context.maximum_age, values={binding.exact_field_path: subject.payout_text},
+        authorized_binding_ids=(binding.binding_id,), producer_receipt_id=subject.payout_receipt_ref,
+        producer_receipt_type=binding.producer_receipt_type, source_state_and_claim_lineage=binding.source_state_and_claim_lineage,
+        revision=metadata.generation,
+    )
+    fence = entry[14]
+    with _public_response_fence_v1(fence):
+        previous = _PUBLIC_OWNER_PACKET_ORIGINS_V1.get(packet.packet_id)
+        if previous is not None:
+            _native_require(previous[0] == packet and previous[2] is entry, "LP08_MATCHING_PAYOUT_CUSTODY_CHANGED")
+            return previous[1]
+        owner = CanonicalOwnerPacketRegistryV1((packet,))
+        origin = (packet, owner, entry, fence, ((entry, fence),), None)
+        _PUBLIC_OWNER_PACKET_ORIGINS_V1[packet.packet_id] = origin
+        _PUBLIC_OWNER_REGISTRIES_V1[id(owner)] = (owner, MappingProxyType({id(packet): origin}), context)
+        _LP08_MATCHED_CONTEXT_BINDINGS_V1.update(owner._context_binding_key(context, row.binding_id)
+                                                 for row in FORMULA_INPUT_AUTHORITY_BY_MATH_ID["MATH-04"])
+        return owner
+
+
+LP08_MARKET_SOURCE_PREFIX_V1 = "LP08::LP03_MARKET_SOURCE::"
+_LP08_MARKET_ASSEMBLY_PURPOSES_V1 = (
+    "EVIDENCE_INPUT_ASSEMBLY_V1", "EVIDENCE_EXPERIMENT_REGISTRATION_V1",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _LP08MarketSourceBridgeV1:
+    publication: object
+    context: ComputationExecutionContextV1
+    subject: _LP08OfflineMarketSubjectV1
+    experiment_ref: str
+    assembly_scope_ref: str
+    packets: tuple[OwnerValuePacketV1, ...]
+    original_entry: tuple
+    expires_utc_ns: int
+
+
+def _issue_lp08_market_source_bridge_v1(publication, *, context, experiment_ref, assembly_scope_ref):
+    from .source_policy import _public_response_expiry_ns_v1
+
+    subject, entry, metadata = _read_lp08_offline_market_originals_v1(publication, context=context)
+    _native_require(experiment_ref == f"LP08::METHOD_EXPERIMENT::{subject.subject_ref}"
+                    and assembly_scope_ref == f"LP08::METHOD_ASSEMBLY::{subject.subject_ref}",
+                    "LP08_MARKET_BRIDGE_EXACT_EXPERIMENT")
+    bindings = FORMULA_INPUT_AUTHORITY_BY_MATH_ID["MATH-04"]
+    book_registry = issue_public_owner_registry_v1(
+        publication=publication, context=context,
+        binding_ids=tuple(row.binding_id for row in bindings if row.input_name != "payout"),
+        source_bindings=entry[5],
+    )
+    payout = _issue_lp08_payout_registry_v1(publication, context=context)
+    packets = []
+    for binding in bindings:
+        registry = payout if binding.input_name == "payout" else book_registry
+        packet = registry.packet_for(context=context, binding_id=binding.binding_id)
+        _admit_public_packet_custody_v1(registry=registry, packet=packet, context=context, binding_id=binding.binding_id)
+        derivative = LP08_MARKET_SOURCE_PREFIX_V1 + subject.subject_ref + "::" + binding.input_name
+        values = (
+            {"contract_semantics": {"payout": Decimal(subject.payout_text), "currency": "USD"}}
+            if binding.input_name == "payout" else
+            {"market_state": {
+                "best_bid": Decimal(subject.yes_bid_text), "best_ask": Decimal(subject.derived_yes_ask_text),
+                "same_instrument_snapshot": True, "snapshot_state": "CURRENT_CONTIGUOUS_BOOK", "currency": "USD",
+            }}
+        )
+        packets.append(replace(packet, packet_id=derivative, producer_receipt_id=derivative + "::SOURCE_RECEIPT",
+                               revision=metadata.generation, values=values))
+    expiry = min(metadata.expires_at_ns, _public_response_expiry_ns_v1(entry[14]))
+    return _LP08MarketSourceBridgeV1(
+        publication, context, subject, experiment_ref, assembly_scope_ref, tuple(packets), entry, expiry,
+    )
+
+
+def _require_lp08_market_derivatives_v1(registry, host, rights, bridge):
+    """Public originals still fail the ordinary LP03 enrollment and read guards."""
+    matched = tuple(packet for packet in registry._packets if packet.packet_id.startswith(LP08_MARKET_SOURCE_PREFIX_V1))
+    if bridge is None:
+        _native_require(not matched and not any(
+            registry._packet_binding_key(packet, binding_id) in _LP08_MATCHED_CONTEXT_BINDINGS_V1
+            for packet in registry._packets for binding_id in packet.authorized_binding_ids
+        ), "LP08_MARKET_DERIVATIVE_SCOPE_REQUIRED")
+        return
+    from time import time_ns
+    from ..orderbook_event_state_snapshot.handoff import _require_public_publication_handle_v1
+
+    _native_require(type(bridge) is _LP08MarketSourceBridgeV1
+                    and len(matched) == len(bridge.packets) == 5
+                    and all(packet is original for packet, original in zip(matched, bridge.packets, strict=True))
+                    and host.public_configuration.service_principal == "LP03-PRINCIPAL::issuer"
+                    and time_ns() < bridge.expires_utc_ns,
+                    "LP08_MARKET_DERIVATIVE_SCOPE_REQUIRED")
+    _native_require(_require_public_publication_handle_v1(publication=bridge.publication) is bridge.original_entry,
+                    "LP08_MARKET_BRIDGE_ORIGINAL_PUBLICATION_CHANGED")
+    selected = {packet.packet_id for packet in matched}
+    policies = tuple(policy for policy in rights if any(ref in selected for ref in policy.source_selection.selection.record_refs))
+    _native_require(len(policies) == len(selected)
+                    and all(policy.source_purposes == _LP08_MARKET_ASSEMBLY_PURPOSES_V1
+                            and set(policy.consumer_principals) == {"LP03-PRINCIPAL::producer", "LP03-PRINCIPAL::issuer"}
+                            and policy.exclusive_expiry_wall_ns <= bridge.expires_utc_ns
+                            for policy in policies), "LP08_MARKET_DERIVATIVE_EXACT_SOURCE_PURPOSE")
+
+
+def _require_lp08_resolved_spread_v1(subject, *, publication, context, resolved) -> None:
+    original, entry, _metadata = _read_lp08_offline_market_originals_v1(publication, context=context)
+    _native_require(type(subject) is _LP08OfflineMarketSubjectV1 and original == subject,
+                    "LP08_MATCHING_PRECOMPUTE_SUBJECT_CHANGED")
+    expected = {
+        "best_bid": Fraction(subject.yes_bid_text),
+        "best_ask": Fraction(subject.derived_yes_ask_text),
+        "payout": Fraction(subject.payout_text),
+        "same_instrument_snapshot": True,
+        "snapshot_state": "CURRENT_CONTIGUOUS_BOOK",
+    }
+    _native_require(resolved.math_spec_id == "MATH-04"
+                    and {row.input_name for row in resolved.inputs} == set(expected)
+                    and len(resolved.inputs) == len(expected), "LP08_MATCHING_RESOLVED_INPUT_ROSTER")
+    for row in resolved.inputs:
+        proof = _PUBLIC_OWNER_PACKET_ORIGINS_V1.get(row.packet_id)
+        value = Fraction(row.value) if type(row.value) is Decimal else row.value
+        _native_require(proof is not None and proof[2] is entry and proof[0].scope == context.scope
+                        and proof[0].authorized_binding_ids == (row.binding_id,)
+                        and proof[0].producer_receipt_id == row.producer_receipt_id
+                        == (subject.payout_receipt_ref if row.input_name == "payout" else subject.publication_record_ref)
+                        and type(value) is type(expected[row.input_name]) and value == expected[row.input_name],
+                        "LP08_MATCHING_RESOLVED_ORIGINAL_OWNER_CHANGED")
 
 
 def _extract(values: Mapping[str, object], field_path: str) -> object:

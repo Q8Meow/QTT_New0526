@@ -510,6 +510,8 @@ class AgentOrchService:
                         and operation.binding_record.record_id == request.registration_binding_ref.record_id)
         _native_require(len(matches) == 1, "LP03_ATTEMPT_ORIGINAL_BINDING_JOIN")
         operation = matches[0]
+        _native_require(all(custody.lp08_market_source is None for custody, _ in operation.policies),
+                        "LP08_PRIOR_METHOD_SCOPE_HAS_NO_EVIDENCE_LANE")
         key = (request.lane, request.attempt_ordinal)
         attempt = operation.attempts.get(key)
         replay = attempt is not None
@@ -2410,3 +2412,258 @@ class EvidenceAssemblyGrantV1:
 
     def __reduce_ex__(self, protocol):
         raise TypeError("LP03 assembly grant cannot be serialized")
+
+
+_LP08_PRIOR_METHOD_REVIEWER_V1 = "LP03-PRINCIPAL::lp08_prior_method_reviewer"
+_LP08_PRIOR_METHOD_KEY_V1 = "LP03-KEY::lp08_prior_method_reviewer"
+_LP08_PRIOR_METHOD_AUDIENCE_V1 = "QTT::LP08::PRIOR_METHOD_REVIEW::V1"
+_LP08_PRIOR_METHOD_SIGNATURE_DOMAIN_V1 = b"QTT-LP08-PRIOR-MARKET-METHOD-V1\0"
+
+
+@dataclass(frozen=True, slots=True)
+class _LP08MarketMethodBindingV1:
+    issuer: object
+    issuer_context: object
+    registration_request: object
+    registration_ref: object
+    bridge: object
+    registered_available_ns: int
+    signed_prior: tuple[str, str, str] | None
+
+
+class _LP08MarketMethodReaderV1:
+    __slots__ = ("_subject_ref", "_registration_ref", "__weakref__")
+
+    def __init__(self):
+        raise TypeError("LP08 method reader requires original owner composition")
+
+    @property
+    def subject_ref(self):
+        return self._subject_ref
+
+    @property
+    def registration_ref(self):
+        return self._registration_ref
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("LP08 method read custody is process local")
+
+
+from weakref import WeakKeyDictionary as _LP08WeakReaderRosterV1
+
+_LP08_METHOD_READERS_V1 = _LP08WeakReaderRosterV1()
+
+
+@dataclass(frozen=True, slots=True)
+class _LP08MarketMethodReadV1:
+    subject_ref: str
+    registration_ref: str
+    registration_lock_ref: str
+    validation_ref: str
+    issued_utc_ns: int
+    available_utc_ns: int
+    expires_utc_ns: int
+
+
+def _require_lp08_market_registration_original_v1(binding):
+    from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+    from ..stage1_prediction_markets.qku_computation_control_plane.input_resolver import _LP08MarketSourceBridgeV1
+    from contextlib import ExitStack
+    from ..stage1_prediction_markets.qku_computation_control_plane.models import EvidenceExperimentRecordV1, EvidenceOriginV1
+    from ..stage1_prediction_markets.qku_computation_control_plane.persistence import _EvidenceRegistrationOperationV1
+    from ..stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import SQLiteReferenceAdapterV1
+
+    _native_require(type(binding) is _LP08MarketMethodBindingV1
+                    and type(binding.issuer) is AgentOrchService and type(binding.bridge) is _LP08MarketSourceBridgeV1,
+                    "LP08_ORIGINAL_REGISTERED_METHOD_BINDING_REQUIRED")
+    state = EvidenceIssuerContextV1._state_for_owner_v1(binding.issuer_context, binding.issuer)
+    with state.lock, ExitStack() as locks:
+        _native_require(state.operation is None, "LP08_ORIGINAL_METHOD_OWNER_REENTRY")
+        matches = tuple(operation for operation in state.registrations.values() if operation.handle is binding.registration_ref)
+        _native_require(len(matches) == 1, "LP08_ORIGINAL_METHOD_REGISTRATION_REQUIRED")
+        operation, = matches
+        _native_require(type(operation) is _EvidenceRegistrationOperationV1 and operation.request == binding.registration_request
+                        and operation.commit_state == "COMMITTED_AND_READBACK" and len(operation.readback_refs) == 10,
+                        "LP08_ORIGINAL_METHOD_REGISTRATION_CHANGED")
+        state.operation = operation
+        try:
+            state._lock_original_source_custodies_v1(locks)
+            SQLiteReferenceAdapterV1._evidence_registration_readback_v1(state.control_store, operation)
+        finally:
+            state.operation = None
+    record = operation.records[0]
+    protocol, subject = operation.protocol, binding.bridge.subject
+    selected, = operation.preparation.input_assembly_outcome._resolved_inputs
+    _native_require(type(record) is EvidenceExperimentRecordV1
+                    and record.origin is protocol.origin is EvidenceOriginV1.SOFTWARE_CONFORMANCE
+                    and record.record_id == binding.registration_ref.record_id
+                    and record.experiment_id == binding.bridge.experiment_ref
+                    and record.component_closure == ("MATH-04",)
+                    and record.semantic_variant_ref == subject.subject_ref
+                    and protocol.analysis_profile == "DETERMINISTIC_EXACT_DECIMAL_MARKET_CONFORMANCE_V1"
+                    and protocol.selected_metric_ids == ("CONFORMANCE::MATH-04::spread",)
+                    and protocol.numeric_profile["snapshot_ref"] == subject.book_state_ref
+                    and protocol.numeric_profile["output_unit"] == "USD/CONTRACT"
+                    and tuple(record.comparator_plan["expected_raw_texts"]) == ("0.015",)
+                    and tuple(row.packet_id for row in selected.inputs) == tuple(row.packet_id for row in binding.bridge.packets)
+                    and any(custody.lp08_market_source is binding.bridge for custody, _ in operation.policies)
+                    and not operation.attempts,
+                    "LP08_ORIGINAL_METHOD_REGISTRATION_SCOPE_CHANGED")
+    return state, operation, record
+
+
+def _lp08_prior_market_calculation_v1(subject):
+    """Independent pre-result verifier of the exact original native quote."""
+    from fractions import Fraction
+    from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+
+    def integer_thousandths(value):
+        scaled = Fraction(value) * 1000
+        _native_require(scaled.denominator == 1, "LP08_PRIOR_METHOD_EXACT_THOUSANDTHS_REQUIRED")
+        return scaled.numerator
+
+    payout, bid, native_no = map(integer_thousandths, (
+        subject.payout_text, subject.yes_bid_text, subject.native_no_bid_text,
+    ))
+    ask = payout - native_no
+    bands = tuple(tuple(map(integer_thousandths, row)) for row in subject.price_bands)
+    # Both observed bids use their original outcome-side grid. The
+    # reporting-only YES ask is the payout complement of the NO bid.
+    for price in (bid, native_no):
+        _native_require(any(low <= price < high and (price-low) % tick == 0
+                            for low, high, tick in bands), "LP08_PRIOR_METHOD_ORIGINAL_PRICE_GRID")
+    _native_require((payout, bid, native_no, ask, ask-bid) == (1000, 495, 490, 510, 15)
+                    and integer_thousandths(subject.derived_yes_ask_text) == ask
+                    and (Fraction(subject.yes_bid_quantity_text), Fraction(subject.native_no_bid_quantity_text))
+                    == (Fraction(1, 10), Fraction(1, 5)), "LP08_PRIOR_METHOD_EXACT_ORIGINAL_VECTOR")
+    return payout, bid, native_no, ask, ask-bid
+
+
+def _lp08_prior_market_body_v1(binding, operation, record, *, issued, expires):
+    from ..stage1_prediction_markets.qku_computation_control_plane.input_resolver import _resolve_lp08_offline_market_subject_v1
+
+    bridge = binding.bridge
+    subject = _resolve_lp08_offline_market_subject_v1(bridge.publication, context=bridge.context)
+    from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+
+    _native_require(subject == bridge.subject, "LP08_PRIOR_METHOD_ORIGINAL_BOOK_CHANGED")
+    return dict(
+        schema="LP08_PRIOR_MARKET_METHOD_VALIDATION_V1", origin="SOFTWARE_CONFORMANCE",
+        audience=_LP08_PRIOR_METHOD_AUDIENCE_V1, principal=_LP08_PRIOR_METHOD_REVIEWER_V1,
+        key_id=_LP08_PRIOR_METHOD_KEY_V1, duty="LP08::DUTY::PRIOR_METHOD_VALIDATION",
+        deployment=operation.issuer.host.public_configuration.deployment_id,
+        subject_ref=subject.subject_ref, context_ref=subject.context_ref, original_source_refs=subject.source_refs,
+        approved_experiment_ref=record.experiment_id, registration_ref=record.record_id,
+        registration_lock_ref=record.input_assembly_ref, protocol_ref=record.parameter_protocol_ref,
+        method=subject.implementation_ref, output_schema=subject.output_schema_ref,
+        independent_method="LP08_PRIOR_INDEPENDENT_INTEGER_THOUSANDTHS_V1",
+        use_limit="STAGE_1_SYNTHETIC_NO_MODEL_RESEARCH_ONLY", t0_utc_ns=subject.valuation_cutoff_ns,
+        independent_thousandths=_lp08_prior_market_calculation_v1(subject), unit="USD/CONTRACT",
+        review_run_ref=record.record_id + "::LP08::PRIOR_METHOD",
+        registration_committed_utc_ns=operation.commit_observation[0],
+        registration_available_utc_ns=binding.registered_available_ns,
+        issued_utc_ns=issued, expires_utc_ns=expires, source_use_generation=subject.source_use_generation,
+    )
+
+
+def _prepare_lp08_market_method_binding_v1(*, issuer, issuer_context, registration_request, registration_ref, bridge):
+    from dataclasses import replace
+    from hashlib import sha256
+    from time import time_ns
+    from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+    from ..stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
+
+    binding = _LP08MarketMethodBindingV1(issuer, issuer_context, registration_request, registration_ref, bridge, 0, None)
+    _state, operation, record = _require_lp08_market_registration_original_v1(binding)
+    available = operation.readback_observation[0]
+    binding = replace(binding, registered_available_ns=available)
+    issued, expiry = time_ns(), min(record.expiry_wall_ns, bridge.expires_utc_ns)
+    _native_require(bridge.subject.valuation_cutoff_ns <= operation.commit_observation[0]
+                    <= available <= issued < expiry, "LP08_PRIOR_METHOD_ORIGINAL_CLOCK_ORDER")
+    body = deterministic_json(_lp08_prior_market_body_v1(binding, operation, record, issued=issued, expires=expiry))
+    digest = sha256(_LP08_PRIOR_METHOD_SIGNATURE_DOMAIN_V1 + body.encode("utf-8")).hexdigest()
+    return binding, "LP08_PRIOR_MARKET_METHOD_VALIDATION_V1::" + digest, body
+
+
+def _export_lp08_prior_method_review_v1(binding):
+    from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+
+    _native_require(type(binding) is _LP08MarketMethodBindingV1 and type(binding.signed_prior) is tuple,
+                    "LP08_ORIGINAL_SIGNED_PRIOR_METHOD_REQUIRED")
+    return binding.signed_prior
+
+
+def _open_lp08_market_method_reader_v1(binding):
+    from dataclasses import replace
+    from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+
+    _native_require(type(binding) is _LP08MarketMethodBindingV1, "LP08_ORIGINAL_METHOD_READER_REQUIRED")
+    _require_lp08_market_registration_original_v1(binding)
+    reader = object.__new__(_LP08MarketMethodReaderV1)
+    reader._subject_ref = binding.bridge.subject.subject_ref
+    reader._registration_ref = binding.registration_ref.record_id
+    _LP08_METHOD_READERS_V1[reader] = replace(binding, signed_prior=None)
+    return reader
+
+
+def _read_lp08_prior_method_review_v1(binding, operation, record, *, prior_original, observed_at_ns):
+    from hashlib import sha256
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+    from ..stage1_prediction_markets.qku_computation_control_plane.errors import AuthorityDeniedError, ReasonCode
+    from ..stage1_prediction_markets.qku_computation_control_plane.models import EvidenceAbsenceV1, EvidenceKeyPurposeV1
+    from ..stage1_prediction_markets.qku_computation_control_plane.serialization import _evidence_canonical_object_v1, deterministic_json
+
+    _native_require(type(prior_original) is tuple and len(prior_original) == 4,
+                    "LP08_ORIGINAL_DURABLE_PRIOR_METHOD_REQUIRED")
+    ref, body, signature, available = prior_original
+    _native_require(type(ref) is type(body) is type(signature) is str and type(available) is int,
+                    "LP08_ORIGINAL_DURABLE_PRIOR_METHOD_SHAPE")
+    raw = body.encode("utf-8")
+    rows = _evidence_canonical_object_v1(raw, max_bytes=8192)
+    issued, expiry = rows.get("issued_utc_ns"), rows.get("expires_utc_ns")
+    cfg = operation.issuer.host.public_configuration
+    keys = tuple(key for key in cfg.verification_keys
+                 if key.key_id == _LP08_PRIOR_METHOD_KEY_V1 and key.principal == _LP08_PRIOR_METHOD_REVIEWER_V1)
+    _native_require(len(keys) == 1 and type(issued) is type(expiry) is int
+                    and operation.commit_observation[0] <= binding.registered_available_ns <= issued
+                    <= available <= observed_at_ns < expiry
+                    <= min(record.expiry_wall_ns, binding.bridge.expires_utc_ns)
+                    and rows.get("deployment") == cfg.deployment_id
+                    and binding.signed_prior in (None, (ref, body, signature)), "LP08_PRIOR_METHOD_CURRENT_BINDING")
+    key, = keys
+    _native_require(key.purpose is EvidenceKeyPurposeV1.INDEPENDENT_REVIEW
+                    and key.principal not in (cfg.service_principal, "research_agent", "risk_manager_agent")
+                    and type(key.revocation_record_ref_or_absence) is EvidenceAbsenceV1
+                    and key.valid_from_wall_ns <= issued <= observed_at_ns < key.exclusive_expiry_wall_ns,
+                    "LP08_PRIOR_METHOD_INDEPENDENT_KEY_CURRENTNESS")
+    signed_bytes = _LP08_PRIOR_METHOD_SIGNATURE_DOMAIN_V1 + raw
+    _native_require(ref == "LP08_PRIOR_MARKET_METHOD_VALIDATION_V1::" + sha256(signed_bytes).hexdigest()
+                    and deterministic_json(_lp08_prior_market_body_v1(binding, operation, record,
+                        issued=issued, expires=expiry)) == body, "LP08_PRIOR_METHOD_EXACT_BOOK_METHOD_AND_SCOPE")
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(key.public_key_hex)).verify(bytes.fromhex(signature), signed_bytes)
+    except (InvalidSignature, ValueError) as error:
+        raise AuthorityDeniedError(ReasonCode.EVIDENCE_GRANT_INVALID, "LP08_ORIGINAL_PRIOR_METHOD_SIGNATURE") from error
+    return ref, issued, available, expiry
+
+
+def _read_lp08_market_method_binding_v1(binding, *, subject, observed_at_ns, prior_original):
+    from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_require
+
+    if type(binding) is _LP08MarketMethodReaderV1:
+        reader = binding
+        binding = _LP08_METHOD_READERS_V1.get(reader)
+        _native_require(type(binding) is _LP08MarketMethodBindingV1
+                        and reader.subject_ref == binding.bridge.subject.subject_ref
+                        and reader.registration_ref == binding.registration_ref.record_id,
+                        "LP08_ORIGINAL_METHOD_READER_CUSTODY_CHANGED")
+    _state, operation, record = _require_lp08_market_registration_original_v1(binding)
+    _native_require(binding.bridge.subject == subject and type(observed_at_ns) is int,
+                    "LP08_PRIOR_METHOD_SUBJECT_OR_CLOCK_CHANGED")
+    ref, issued, available, expiry = _read_lp08_prior_method_review_v1(
+        binding, operation, record, prior_original=prior_original, observed_at_ns=observed_at_ns,
+    )
+    return _LP08MarketMethodReadV1(subject.subject_ref, record.record_id, record.input_assembly_ref, ref,
+                                 issued, available, expiry)

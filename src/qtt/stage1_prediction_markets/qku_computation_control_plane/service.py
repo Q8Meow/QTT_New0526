@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import wraps
 from types import MappingProxyType
@@ -25,6 +27,8 @@ from .agent_policy import (
     AgentCapabilityDecisionStateV1,
     AgentCapabilityDecisionV1,
     POLICY_VERSION,
+    SelectedVenuePolicyOwnerV2,
+    _AP2_OPERATION_PROFILES_V2,
 )
 from .fallback import (
     EXPECTED_PUBLIC_OPERATION_ERRORS,
@@ -52,7 +56,7 @@ from .mode_snapshot_policy import (
     finalize_mode_snapshot_latency_block,
 )
 from .identity_adapter import RP5CIdentityAdapterV1
-from .persistence import PersistenceAdapterV1, PersistenceAvailabilityV1
+from .persistence import LP08ResearchStoreV1, PersistenceAdapterV1, PersistenceAvailabilityV1
 from .receipts import materialize_mode_snapshot_control_receipts
 from .protocols import (
     AgentCapabilityAdmissionProtocolV1,
@@ -153,6 +157,10 @@ from .stack_resolver import (
 
 
 _PUBLIC_RESULT_DEPENDENCIES_V1: dict[str, dict[object, tuple]] = {}
+_PUBLIC_OPERATION_ADMITTED_V1: ContextVar[object] = ContextVar("public_operation_admitted_v1", default=None)
+_PUBLIC_AP2_READBACK_V1: ContextVar[tuple | None] = ContextVar("public_ap2_readback_v1", default=None)
+_PUBLIC_AP2_COMPUTE_BLOCKED_V1: ContextVar[bool] = ContextVar("public_ap2_compute_blocked_v1", default=False)
+_PUBLIC_MATCHED_COMPUTE_V1: ContextVar[tuple | None] = ContextVar("public_matched_compute_v1", default=None)
 
 
 def _public_receipt_references_v1(value):
@@ -180,19 +188,315 @@ def _public_receipt_references_v1(value):
     return tuple(sorted(refs))
 
 
-def _release_public_response_v1(response, entries, receipt_keys, index=0):
-    # Only resident immutable entries and the completed response enter here.
-    # No result construction, imports, callbacks, lookup I/O or serialization.
+def _require_public_ap2_projection_current_v1(policy, current_owner_state):
+    current, epoch = current_owner_state()
+    deadlines = (
+        policy.context.valid_until_utc,
+        *(gate.valid_until_utc for gate in policy.fusion.gate_results),
+        *(binding.valid_until_utc for binding in policy.predecessor_evidence_bindings
+          if binding.evidence_state == "VALIDATED_NO_EFFECT"),
+    )
+    if type(epoch) is not int or epoch != policy.context.policy_revocation_epoch or current >= min(deadlines):
+        raise AuthorityDeniedError(ReasonCode.TASK_ENVELOPE_STALE, "AP2 response projection is no longer current")
+
+
+def _read_public_agent_policy_evaluation_v1(response):
+    """Read the current caller's sole matching operation result and its AP2 projection."""
+    retained = _PUBLIC_AP2_READBACK_V1.get()
+    if retained is None or retained[0] is not response:
+        return None
+    _, policy, economics, current_owner_state = retained
+    _require_public_ap2_projection_current_v1(policy, current_owner_state)
+    return policy, economics
+
+
+def _observe_public_agent_policy_clock_v1():
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC)
+
+
+def _capture_public_agent_policy_v1(service, request, decision):
+    from datetime import datetime
+    from .agent_policy import AgentCapabilityResolverV1, AgentPolicyContextV2, NO_EFFECT_PROFILE_REF
+    from .stage1_launch_graph import STAGE1_SELECTED_PROFILE_IDS_V2
+
+    resolver = service.agent_capability_resolver
+    if type(resolver) is not AgentCapabilityResolverV1 or not isinstance(request, OperationRequestEnvelopeV1):
+        return None
+    if type(request) is SubmitCandidateProposalRequestV1 and request.candidate_kind in (
+        "LP08_OWNER_THESIS", "LP08_RESEARCH_SCAN",
+    ):
+        # Existing research owner accepts the typed terminal within its stronger source fence.
+        return None
+    snapshot = resolver.policy_store.snapshot
+    bundle = resolver._bundles[request.capability_bundle_id]
+    envelope = bundle.task_envelope
+    moment = _observe_public_agent_policy_clock_v1()
+
+    def current_owner_state():
+        # Ordinary QKU owns one immutable resolver snapshot, not a numbered
+        # source epoch. Zero is local to that exact snapshot and bundle pair.
+        if resolver.policy_store.snapshot is not snapshot or resolver._bundles.get(bundle.bundle_id) is not bundle:
+            raise AuthorityDeniedError(ReasonCode.TASK_ENVELOPE_STALE, "AP2 incumbent snapshot or capability bundle changed")
+        return _observe_public_agent_policy_clock_v1(), 0
+
+    # The base owner already admits these bounded read-only contexts under its
+    # explicitly declared narrow nonmaterial safety exception.
+    if bundle.boundary_state.safety_state_non_material:
+        deadline = datetime.fromisoformat(envelope["deadline"].replace("Z", "+00:00"))
+    else:
+        deadline = resolver._require_current_launch_agent_invocation_v1(
+            capability_bundle_id=bundle.bundle_id, principal_id=decision.principal_id,
+            operation_id=decision.operation_id, observed_at_utc=moment, context_ref=request.context.context_id,
+        )
+    context = AgentPolicyContextV2(
+        request.context.context_id, getattr(request, "input_lock_id", "ABSENT_NOT_AUTHORIZED"),
+        tuple(profile.value for profile in STAGE1_SELECTED_PROFILE_IDS_V2),
+        envelope["market_scope"], envelope["venue_scope"], envelope["candidate_scope_ref"],
+        envelope["portfolio_scope_ref_or_none"], _AP2_OPERATION_PROFILES_V2[decision.operation_id][0],
+        decision.policy_version, snapshot.registry_version, envelope["implementation_version_requirements"],
+        (request.context.source_epoch_id,) if type(request.context) is ComputationExecutionContextV1 else (),
+        envelope["snapshot_version_requirements"], "ABSENT_NOT_AUTHORIZED",
+        moment, deadline, 0, NO_EFFECT_PROFILE_REF,
+    )
+    venue_scope = request.context.scope if type(request.context) is ComputationExecutionContextV1 else None
+    return decision, context, current_owner_state, service.selected_venue_policy_owner, venue_scope
+
+
+
+def _require_public_compute_policy_v1(*, original_economics=None):
+    """Enforce current domain gates before dependent computation or owner value reads."""
+    from .agent_policy import (
+        AgentPolicyEvidenceViewV2, AgentPolicyGateStateV2, _ap2_current_gates_v2,
+        _bind_agent_predecessor_evidence_v2, _operation_profile_gate_proofs_v2, _preflight_launch_agent_policy_v1,
+    )
+
+    captured = _PUBLIC_OPERATION_ADMITTED_V1.get()
+    if type(captured) is not tuple:
+        # An externally bound diagnostic admission has no incumbent AP2 snapshot.
+        # Its native domain owner still controls the existing no-effect operation.
+        return
+    admission, context, current_owner_state, _, _ = captured
+    matched = _PUBLIC_MATCHED_COMPUTE_V1.get()
+    if matched is None:
+        current, profile = _preflight_launch_agent_policy_v1(admission, context, current_owner_state)
+        if original_economics is not None:
+            context = replace(context, input_lock_id=original_economics.input_lock_id)
+        evidence = AgentPolicyEvidenceViewV2(
+            inapplicability_proofs=_operation_profile_gate_proofs_v2(admission, context, profile),
+            gate_evidence=_portfolio_economics_gate_views_v1(context, original_economics),
+        )
+    else:
+        context, evidence, _, _ = matched
+        current, profile = _preflight_launch_agent_policy_v1(admission, context, current_owner_state)
+    predecessors = _bind_agent_predecessor_evidence_v2(evidence.predecessors, context, current)
+    gates = _ap2_current_gates_v2(admission, context, profile, evidence, current, predecessors)
+    failed = tuple(gate.gate_id for gate in gates if gate.state is AgentPolicyGateStateV2.FAIL)
+    if failed:
+        _PUBLIC_AP2_COMPUTE_BLOCKED_V1.set(True)
+        raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISSING, f"AP2 requires current producer evidence for {', '.join(failed)}")
+
+
+def _prepare_lp08_compute_policy_v1(service, request, admission):
+    from .agent_policy import (
+        AgentPolicyEvidenceViewV2, AgentPolicyGateStateV2, _ap2_current_gates_v2, _preflight_launch_agent_policy_v1,
+    )
+    from .persistence import _lp08_ref_v1, _lp08_utc_v1
+
+    store = service.lp08_research_store
+    if store is None:
+        return None, None
+    captured = _PUBLIC_OPERATION_ADMITTED_V1.get()
+    if type(captured) is not tuple:
+        _PUBLIC_AP2_COMPUTE_BLOCKED_V1.set(True)
+        raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISSING, "matched compute requires incumbent AP2 admission")
+    _, context, current_owner_state, _, _ = captured
+    now, profile = _preflight_launch_agent_policy_v1(admission, context, current_owner_state)
+    if any(gate.state is not AgentPolicyGateStateV2.PASS for gate in _ap2_current_gates_v2(
+        admission, context, profile, AgentPolicyEvidenceViewV2(), now, (), preflight_only=True,
+    )):
+        _PUBLIC_AP2_COMPUTE_BLOCKED_V1.set(True)
+        raise InputAuthorityError(ReasonCode.CAPABILITY_DENIED, "LP08 hard admission did not pass")
+    decision = store._component_decision_v1(service, request)
+    if decision is None:
+        return None, None
+    try:
+        store._require_lp08_compute_scope_v1(decision, request)
+        original = store._read_lp08_match_v1(decision)
+    except EXPECTED_PUBLIC_OPERATION_ERRORS:
+        _PUBLIC_AP2_COMPUTE_BLOCKED_V1.set(True)
+        raise
+    if original is None:
+        return decision, None
+    expires = min(context.valid_until_utc, _lp08_utc_v1(original.expires_ns))
+    context = replace(
+        context,
+        input_lock_id=_lp08_ref_v1("MATCH_PRECOMPUTE", decision, original.subject.subject_ref, admission.decision_id),
+        market_scope_ref=request.context.scope.market_scope_id, venue_scope_ref=request.context.scope.venue_scope_id,
+        parameter_policy_ref=store._profile_ref, evaluated_at_utc=_lp08_utc_v1(original.observed_ns),
+        valid_until_utc=expires,
+    )
+    evidence = store._lp08_match_policy_evidence_v1(original, context, admission, profile)
+
+    def require_original():
+        store._recheck_lp08_match_v1(decision, original, validate_parents=True)
+
+    def resident_current():
+        store._require_lp08_match_resident_v1(decision, original)
+        return current_owner_state()
+
+    _PUBLIC_MATCHED_COMPUTE_V1.set((context, evidence, require_original, resident_current))
+    return decision, original
+
+
+
+def _portfolio_economics_gate_views_v1(context, original):
+    """Project the exact matched LP06 synthetic sources while their original fences are held."""
+    from datetime import UTC, datetime, timedelta
+    from .agent_policy import AP2_GATE_OWNERS_V2, AgentPolicyGateOwnerEvidenceV2
+    from .input_resolver import _PortfolioEconomicsOwnerReadV1
+    from .serialization import safe_json_loads
+
+    if (
+        type(original) is not _PortfolioEconomicsOwnerReadV1 or original.projection is None
+        or original.matched_execution_read is None or original.probability_read is None
+        or (original.projection.context.context_id, original.input_lock_id)
+        != (context.context_id, context.input_lock_id)
+    ):
+        return ()
+    _, _, signed, fixture = original.matched_execution_read
+    _, score, _ = original.probability_read
+    scope, execution, cash, risk = fixture.scope, fixture.execution, fixture.cash, fixture.risk
+    utc_epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    signed_start_ns = safe_json_loads(signed.canonical_message)["valid_from_wall_ns"]
+    available = utc_epoch + timedelta(microseconds=(signed_start_ns + 999) // 1000)
+    expiry = min(context.valid_until_utc, utc_epoch + timedelta(microseconds=fixture.expiry_wall_ns // 1000))
+    receipts = {
+        "AP2-G05": (scope.book_publication_ref, scope.schedule_publication_ref, scope.source_rights_ref,
+                    scope.source_version_ref, scope.source_epoch_id),
+        "AP2-G06": (scope.book_publication_ref, scope.terms_ref, scope.no_void_proof_ref, execution.capability_ref,
+                    execution.fee_ref, fixture.position.exit.fee_ref),
+        "AP2-G07": (score.comparator_receipt_ref, score.request_input_lock_id, score.use_limit_ref),
+        "AP2-G08": (fixture.transaction_ref, execution.order_ref, execution.quote_ref, execution.fee_ref,
+                    fixture.position.exit.quote_ref),
+        "AP2-G09": (fixture.transaction_ref, cash.cash_ref, cash.partition_ref, cash.reserve_policy_ref,
+                    fixture.position.reconciliation_ref),
+        "AP2-G10": (fixture.transaction_ref, risk.risk_ref, risk.hurdle_ref, risk.stress_completeness_ref,
+                    *(ref for _, ref in risk.constraint_evidence)),
+        "AP2-G11": (fixture.transaction_ref, fixture.position.lot_ref, fixture.position.reconciliation_ref,
+                    cash.obligation_ref, *(row.settlement_ref for row in fixture.scenarios)),
+        "AP2-G12": (fixture.transaction_ref, original.input_lock_id, risk.scenario_law_ref, cash.cash_ref,
+                    scope.terms_ref, scope.no_void_proof_ref, score.comparator_receipt_ref),
+    }
+    return tuple(
+        AgentPolicyGateOwnerEvidenceV2(
+            gate_id, AP2_GATE_OWNERS_V2[gate_id], context.context_id, context.input_lock_id,
+            available, available, expiry, context.policy_revocation_epoch,
+            tuple(dict.fromkeys(ref for ref in refs if ref is not None)), True,
+        )
+        for gate_id, refs in receipts.items()
+    )
+
+
+def _compose_public_agent_policy_v1(response, *, original_economics=None):
+    from .agent_policy import (
+        AgentPolicyEvidenceViewV2, _compose_agent_policy_evaluation_v1, _operation_profile_gate_proofs_v2,
+        _project_lp08_economic_use_v1,
+    )
+
+    captured = _PUBLIC_OPERATION_ADMITTED_V1.get()
+    if type(captured) is not tuple:
+        return
+    admission, context, current_owner_state, venue_owner, venue_scope = captured
+    profile = _AP2_OPERATION_PROFILES_V2[admission.operation_id]
+    blockers = (
+        (response.reason_code.value,) if isinstance(response, ComputationControlPlaneError)
+        else tuple(dict.fromkeys(reason.value for reason in response.blocker_codes))
+    )
+    matched = _PUBLIC_MATCHED_COMPUTE_V1.get()
+    if matched is not None:
+        context, evidence, require_original, _ = matched
+        policy = _compose_agent_policy_evaluation_v1(
+            admission, context=context, current_owner_state=current_owner_state,
+            evidence=replace(evidence, blocking_reason_codes=tuple(dict.fromkeys((*evidence.blocking_reason_codes, *blockers)))),
+        )
+
+        def release_matched():
+            if not isinstance(response, ComputationControlPlaneError) and response.status is OperationStatusV1.SUCCEEDED:
+                require_original()
+            return current_owner_state()
+
+        return response, policy, None, release_matched
+    economics = None
+    if type(response) is CompareWithNoTradeResponseV1 and response.comparison.comparison_basis == STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1:
+        if original_economics is not None:
+            # The caller holds the verified LP06 producer fences across this publication.
+            context = replace(context, input_lock_id=original_economics.input_lock_id)
+        economics = _project_lp08_economic_use_v1(
+            context, original_read=original_economics, comparison=response.comparison,
+            source_refs=response.receipt_refs, blocker_ref=response.comparison.downstream_blocker_ref,
+        )
+    predecessors = ()
+    if (
+        venue_owner is not None and venue_scope is not None and context.source_epoch_refs
+        and "AP2-G06" in profile[2] and not _PUBLIC_AP2_COMPUTE_BLOCKED_V1.get()
+        and not isinstance(response, ComputationControlPlaneError)
+    ):
+        try:
+            predecessors = (venue_owner.read_policy_predecessor_v2(
+                context, instrument_ref=venue_scope.instrument_or_contract_scope_id,
+            ),)
+        except ComputationControlPlaneError as exc:
+            blockers = (*blockers, exc.reason_code.value)
+    policy = _compose_agent_policy_evaluation_v1(
+        admission, context=context, current_owner_state=current_owner_state,
+        evidence=AgentPolicyEvidenceViewV2(
+            predecessors=predecessors,
+            inapplicability_proofs=_operation_profile_gate_proofs_v2(admission, context, profile),
+            gate_evidence=_portfolio_economics_gate_views_v1(context, original_economics),
+            blocking_reason_codes=tuple(dict.fromkeys(blockers)), traceparent=None, tracestate=None,
+            economic_decision_ref=None if economics is None else economics.economic_decision_ref,
+            no_trade_alternative_ref=None if economics is None else economics.no_trade_alternative_ref,
+            accepted_owner_receipt_refs=(
+                () if economics is None or economics.economic_decision_ref is None else
+                (economics.economic_decision_ref,)
+            ),
+            restrictive_controls=() if economics is None else economics.restrictive_controls,
+        ),
+    )
+    def current_release_state():
+        current, epoch = current_owner_state()
+        if any(binding.evidence_state == "VALIDATED_NO_EFFECT" for binding in policy.predecessor_evidence_bindings):
+            venue_owner.require_original_readback_v2()
+        if original_economics is not None:
+            original_economics.require_current_before_release()
+        return current, epoch
+
+    return response, policy, economics, current_release_state
+
+
+def _release_public_response_v1(response, entries, receipt_keys, index=0, *, ap2_projection=None, readback_current=None):
+    # The response and policy bundle are complete. Revalidate the bound
+    # custody before exposing either root under the incumbent release fence.
     if index == len(entries):
+        if ap2_projection is not None:
+            _, policy, _, current_owner_state = ap2_projection
+            _require_public_ap2_projection_current_v1(policy, current_owner_state)
+            _PUBLIC_AP2_READBACK_V1.set(
+                ap2_projection if readback_current is None else (*ap2_projection[:3], readback_current),
+            )
         for key, dependencies in receipt_keys:
             context, ref = key
             _PUBLIC_RESULT_DEPENDENCIES_V1.setdefault(ref, {})[context] = dependencies
         return response
     with _public_response_fence_v1(entries[index][1]):
-        return _release_public_response_v1(response, entries, receipt_keys, index+1)
+        return _release_public_response_v1(
+            response, entries, receipt_keys, index+1, ap2_projection=ap2_projection, readback_current=readback_current,
+        )
 
 
-def _finalize_public_response_v1(*, response, dependencies, context, retain_receipts=True):
+def _finalize_public_response_v1(*, response, dependencies, context, retain_receipts=True, original_economics=None):
     from ..orderbook_event_state_snapshot.handoff import _require_public_publication_custody_v1
 
     refs = _public_receipt_references_v1(response) if dependencies else ()
@@ -204,7 +508,16 @@ def _finalize_public_response_v1(*, response, dependencies, context, retain_rece
     for entry, _fence in entries:
         if _require_public_publication_custody_v1(publication=entry[0]) is not entry:
             raise InputAuthorityError(ReasonCode.INPUT_PACKET_MISMATCH, "public result publication changed")
-    return _release_public_response_v1(response, entries, receipt_keys)
+    ap2_projection = _compose_public_agent_policy_v1(response, original_economics=original_economics)
+    matched = _PUBLIC_MATCHED_COMPUTE_V1.get()
+    if matched is not None and ap2_projection is not None and response.status is OperationStatusV1.SUCCEEDED:
+        _, policy, _, verified_owner = ap2_projection
+        _require_public_ap2_projection_current_v1(policy, verified_owner)
+        return _release_public_response_v1(
+            response, entries, receipt_keys, ap2_projection=(*ap2_projection[:3], matched[3]),
+            readback_current=verified_owner,
+        )
+    return _release_public_response_v1(response, entries, receipt_keys, ap2_projection=ap2_projection)
 
 
 def _finalize_public_operation_v1(operation):
@@ -213,11 +526,26 @@ def _finalize_public_operation_v1(operation):
     def guarded(self, request):
         dependencies = {}
         token = _PUBLIC_RESPONSE_DEPENDENCIES_V1.set(dependencies)
+        admission_token = _PUBLIC_OPERATION_ADMITTED_V1.set(False)
+        compute_blocked_token = _PUBLIC_AP2_COMPUTE_BLOCKED_V1.set(False)
+        matched_token = _PUBLIC_MATCHED_COMPUTE_V1.set(None)
+        _PUBLIC_AP2_READBACK_V1.set(None)
         try:
             response = operation(self, request)
+            if not _PUBLIC_OPERATION_ADMITTED_V1.get():
+                # Rejected requests must not re-enter owner registries or inspect material references.
+                return response
+            if operation.__name__ == "resolve_identity" or _PUBLIC_AP2_COMPUTE_BLOCKED_V1.get():
+                # Identity and precompute denials have no value-packet publication dependencies.
+                projection = _compose_public_agent_policy_v1(response)
+                return _release_public_response_v1(response, (), (), ap2_projection=projection)
             if (type(request) is CompareWithNoTradeRequestV1
                     and request.comparison_basis == STAGE1_PORTFOLIO_ECONOMICS_BASIS_V1):
                 # The offline comparison releases inside its combined owner fence.
+                # An original-read failure still has an admitted restrictive projection.
+                if _read_public_agent_policy_evaluation_v1(response) is None:
+                    ap2_projection = _compose_public_agent_policy_v1(response)
+                    return _release_public_response_v1(response, (), (), ap2_projection=ap2_projection)
                 return response
             context = getattr(request, "context", None)
             # Receipt-only operations retain prior public dependency custody.
@@ -235,12 +563,13 @@ def _finalize_public_operation_v1(operation):
                 component = getattr(request, "component_id", None)
                 if component is not None:
                     selected = (*selected, component)
-                for packet in self.owner_registry.packets:
-                    if (packet.scope == context.scope and packet.context_id == context.context_id
-                            and packet.clocks.as_of_time == context.as_of
-                            and any(binding.startswith("FIVAB::"+component_id+"::")
-                                    for binding in packet.authorized_binding_ids for component_id in selected)):
-                        _admit_public_packet_custody_v1(registry=self.owner_registry, packet=packet, context=context)
+                if selected:
+                    for packet in self.owner_registry.packets:
+                        if (packet.scope == context.scope and packet.context_id == context.context_id
+                                and packet.clocks.as_of_time == context.as_of
+                                and any(binding.startswith("FIVAB::"+component_id+"::")
+                                        for binding in packet.authorized_binding_ids for component_id in selected)):
+                            _admit_public_packet_custody_v1(registry=self.owner_registry, packet=packet, context=context)
             if type(request) is ComputeTerminalProbabilityStackRequestV2:
                 if response.status is not OperationStatusV1.SUCCEEDED:
                     return response
@@ -254,7 +583,23 @@ def _finalize_public_operation_v1(operation):
                 except EXPECTED_PUBLIC_OPERATION_ERRORS as exc:
                     return _terminal_probability_abstention(request, exc, model=model, gate="RESPONSE_RELEASE")
             return _finalize_public_response_v1(response=response, dependencies=dependencies, context=context)
+        except EXPECTED_PUBLIC_OPERATION_ERRORS as exc:
+            # Preserve existing typed failures while exposing a valid admitted
+            # diagnostic through the same bounded response-identity readback.
+            if type(request) is ComputeComponentRequestV1 and _PUBLIC_MATCHED_COMPUTE_V1.get() is not None:
+                _PUBLIC_MATCHED_COMPUTE_V1.set(None)
+                _PUBLIC_AP2_COMPUTE_BLOCKED_V1.set(True)
+                response = _blocked_component(request, exc)
+                projection = _compose_public_agent_policy_v1(response)
+                return _release_public_response_v1(response, (), (), ap2_projection=projection)
+            projection = _compose_public_agent_policy_v1(exc)
+            if projection is not None:
+                _release_public_response_v1(exc, (), (), ap2_projection=projection)
+            raise
         finally:
+            _PUBLIC_MATCHED_COMPUTE_V1.reset(matched_token)
+            _PUBLIC_AP2_COMPUTE_BLOCKED_V1.reset(compute_blocked_token)
+            _PUBLIC_OPERATION_ADMITTED_V1.reset(admission_token)
             _PUBLIC_RESPONSE_DEPENDENCIES_V1.reset(token)
     return guarded
 
@@ -430,6 +775,7 @@ def _portfolio_economics_no_trade_v1(service, request, admission):
                 response = blocked(blocker, original.blocker_ref, receipt_refs=original.receipt_refs,
                                    evidence_refs=evidence_refs)
             else:
+                _require_public_compute_policy_v1(original_economics=original)
                 kernel = evaluate_portfolio_economics_v1(original.projection)
                 sensitivities = []
                 for arm_id, assumption_ref, projection in original.sensitivity_projections:
@@ -457,11 +803,31 @@ def _portfolio_economics_no_trade_v1(service, request, admission):
             original.require_current_before_release()
             return _finalize_public_response_v1(
                 response=response, dependencies=_PUBLIC_RESPONSE_DEPENDENCIES_V1.get(),
-                context=request.context, retain_receipts=False,
+                context=request.context, retain_receipts=False, original_economics=original,
             )
     except ComputationControlPlaneError as exc:
         disposition = PublicFallbackBoundaryV1.translate(exc)
         return blocked(disposition.blocker_code, "LP06::ORIGINAL_OWNER_READ_UNAVAILABLE")
+
+
+
+def _read_existing_public_lane_result_v1(evidence_owner, request):
+    """Retain an already owner-recorded lane result without undertaking promotion."""
+    from .evidence import ComputationEvidenceServiceV1, lane_packet_from_typed_record_v1
+
+    if type(evidence_owner) is not ComputationEvidenceServiceV1:
+        raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISSING, "AP2 OP14 requires the original lane owner")
+    asserted = lane_packet_from_typed_record_v1(request.result_packet, lane=request.lane)
+    original = evidence_owner.resolve_lane_result(asserted.result_id, request.lane, decision_cutoff=request.requested_at)
+    slot = evidence_owner._cohort_resolver.resolve_expected_slot(
+        request.cohort_instance_id, request.lane, original.expected_result_contract_id,
+        decision_cutoff=request.requested_at,
+    )
+    if (original != asserted or original.fixture_only_not_evidence
+            or original.input_lock_id != request.input_lock_id or slot.input_lock_id != original.input_lock_id
+            or slot.cohort_template_id != original.cohort_template_id):
+        raise InputAuthorityError(ReasonCode.INPUT_SCOPE_MISMATCH, "AP2 OP14 original lane packet or scope changed")
+    return (f"ST12F-RECEIPT::{original.result_id}::{request.lane}_REGISTRATION",)
 
 
 def _frozen_output(
@@ -804,6 +1170,7 @@ def _admit_agent_request(
         decision.request_id != request.request_id
         or decision.principal_id != request.principal_id
         or decision.operation_id != request.operation_name
+        or decision.operation_id not in _AP2_OPERATION_PROFILES_V2
         or decision.idempotency_key != request.idempotency_key
         or decision.policy_version != POLICY_VERSION
         or decision.runtime_effect_authorized is not False
@@ -815,6 +1182,9 @@ def _admit_agent_request(
     if decision.decision_state is (
         AgentCapabilityDecisionStateV1.ELIGIBLE_FOR_NO_EFFECT_QKU_REQUEST
     ):
+        if _PUBLIC_OPERATION_ADMITTED_V1.get() is False:
+            captured = _capture_public_agent_policy_v1(service, request, decision)
+            _PUBLIC_OPERATION_ADMITTED_V1.set(captured or True)
         return decision
     if decision.decision_state is (
         AgentCapabilityDecisionStateV1.NO_TRADE_REOPTIMIZATION_ROUTED
@@ -1208,8 +1578,12 @@ class QKUComputationControlPlaneV1:
     resource_bounds_profile: ResourceBoundsProfileV1 | None = None
     replay_paper_cohort_compiler: ReplayPaperCohortCompilerProtocolV1 | None = None
     computation_evidence_service: ComputationEvidenceServiceProtocolV1 | None = None
+    lp08_research_store: LP08ResearchStoreV1 | None = None
+    selected_venue_policy_owner: SelectedVenuePolicyOwnerV2 | None = None
 
     def __post_init__(self) -> None:
+        if self.selected_venue_policy_owner is not None and type(self.selected_venue_policy_owner) is not SelectedVenuePolicyOwnerV2:
+            raise ContractValidationError(ReasonCode.INPUT_OWNER_MISMATCH, "AP2 requires the exact venue source owner")
         if not isinstance(
             self.owner_registry, CanonicalOwnerPacketRegistryV1
         ) or (
@@ -1265,7 +1639,17 @@ class QKUComputationControlPlaneV1:
                 ReasonCode.INVALID_CONTRACT,
                 "service requires canonical packets and one typed admission owner",
             )
+        if self.lp08_research_store is not None:
+            from .agent_policy import AgentCapabilityResolverV1
 
+            if (type(self.lp08_research_store) is not LP08ResearchStoreV1
+                    or type(self.agent_capability_resolver) is not AgentCapabilityResolverV1):
+                raise ContractValidationError(
+                    ReasonCode.INVALID_CONTRACT, "LP08 requires its original research store and exact admission owner",
+                )
+            self.lp08_research_store._bind_qku_v1(self)
+
+    @_finalize_public_operation_v1
     def resolve_identity(
         self, request: ResolveIdentityRequestV1
     ) -> ResolveIdentityResponseV1:
@@ -1531,8 +1915,16 @@ class QKUComputationControlPlaneV1:
     def compute_component(
         self, request: ComputeComponentRequestV1
     ) -> ComputeComponentResponseV1:
-        _admit_agent_request(self, request)
+        admission = _admit_agent_request(self, request)
+        research_ref = None
+        attempt = None
+        store = self.lp08_research_store
         try:
+            research_decision = original = None
+            if store is not None:
+                started_ns = local_duration_now_ns()
+                research_decision, original = _prepare_lp08_compute_policy_v1(self, request, admission)
+            _require_public_compute_policy_v1()
             context = request.context
             assert isinstance(context, ComputationExecutionContextV1)
             _admit_computation_plan(
@@ -1557,28 +1949,44 @@ class QKUComputationControlPlaneV1:
                 owner_registry=self.owner_registry,
                 caller_assertions=_assertions(request.input_values),
             )
-            value = (
-                invoke_current_formula(
-                    request.component_id, resolved.authoritative_values
+            cached_value = None
+            if research_decision is not None:
+                if original is None:
+                    raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISSING, "LP08 original matched ancestors are absent")
+                dependencies = _PUBLIC_RESPONSE_DEPENDENCIES_V1.get()
+                research_ref, cached_value, attempt = store._component_lease_v1(
+                    self, request, admission, resolved, tuple(dependencies.values()), research_decision,
+                    matched=original, precompute_lock=_PUBLIC_MATCHED_COMPUTE_V1.get()[0].input_lock_id,
+                    started_ns=started_ns,
                 )
-                if request.component_id == "MATH-39"
-                else invoke_formula_v34(
-                    request.component_id, resolved.authoritative_values
-                )
-            )
+            if cached_value is None:
+                if original is not None:
+                    store._recheck_lp08_match_v1(research_decision, original, validate_parents=True)
+                    store._require_lp08_compute_elapsed_v1(started_ns)
+                invoke = invoke_current_formula if request.component_id == "MATH-39" else invoke_formula_v34
+                value = invoke(request.component_id, resolved.authoritative_values)
+            else:
+                from decimal import Decimal
+                value = Decimal(cached_value)
             output = _frozen_output(
                 request.component_id,
                 value,
                 execution_context=context,
                 receipt_refs=resolved.receipt_refs,
             )
+            if attempt is not None:
+                store._complete_component_v1(self, attempt, value, output)
         except EXPECTED_PUBLIC_OPERATION_ERRORS as exc:
             return _blocked_component(request, exc)
+        finally:
+            if attempt is not None:
+                store._abandon_component_v1(attempt)
+        refs = resolved.receipt_refs if research_ref is None else (*resolved.receipt_refs, research_ref)
         result = ComponentResultV1(
             **_result_common(
                 request,
                 terminal_route="DETERMINISTIC_COMPONENT_RESULT",
-                evidence_refs=resolved.receipt_refs,
+                evidence_refs=refs,
             ),
             component_id=request.component_id,
             formula_output=output,
@@ -1587,7 +1995,7 @@ class QKUComputationControlPlaneV1:
             **_common_response(
                 request,
                 status=OperationStatusV1.SUCCEEDED,
-                receipt_refs=resolved.receipt_refs,
+                receipt_refs=refs,
             ),
             component_result=result,
         )
@@ -1597,6 +2005,12 @@ class QKUComputationControlPlaneV1:
         self, request: ComputeStackRequestV1
     ) -> ComputeStackResponseV1:
         _admit_agent_request(self, request)
+        try:
+            _require_public_compute_policy_v1()
+        except EXPECTED_PUBLIC_OPERATION_ERRORS as exc:
+            if type(request) is ComputeTerminalProbabilityStackRequestV2:
+                return _terminal_probability_abstention(request, exc, model=None, gate="AP2_PRECOMPUTE")
+            return _blocked_stack(request, exc)
         if type(request) is ComputeTerminalProbabilityStackRequestV2:
             return _compute_terminal_probability_stack(self, request)
         try:
@@ -1791,6 +2205,43 @@ class QKUComputationControlPlaneV1:
         admission_ns = local_duration_now_ns() - admission_started
         # The candidate discriminator is deliberately read only after the
         # mandatory central ST12-E admission above.
+        if request.candidate_kind == "LP08_RESEARCH_SCAN":
+            if self.lp08_research_store is None:
+                raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISSING, "LP08 scanner requires enrolled custody")
+            scan = self.lp08_research_store._scan_admitted_v1(self, request, capability_decision)
+            refs = (scan.terminal_readback_ref, *scan.policy.root_refs)
+            status = OperationStatusV1.BLOCKED if scan.reason_codes else OperationStatusV1.SUCCEEDED
+            return SubmitCandidateProposalResponseV1(
+                **_common_response(
+                    request, status=status, receipt_refs=refs,
+                    blocker_codes=(OperationBlockerCodeV1.DEPENDENCY_UNRESOLVED,) if scan.reason_codes else (),
+                ),
+                proposal=CandidateProposalV1(
+                    **_result_common(request, terminal_route="LP08_SCANNER_RETAINED_RESEARCH_ONLY", evidence_refs=refs),
+                    candidate_id=scan.candidate_ref,
+                    proposal_state="RESEARCH_ABSTAINED" if scan.reason_codes else "RESEARCH_ONLY",
+                ),
+            )
+
+        if request.candidate_kind == "LP08_OWNER_THESIS":
+            if self.lp08_research_store is None:
+                raise InputAuthorityError(ReasonCode.INPUT_OWNER_MISSING, "LP08 proposal requires an enrolled original handoff")
+            candidate, delivery, terminal, roots, policy, economic, current_owner_state = self.lp08_research_store._proposal_v1(
+                self, request, capability_decision,
+            )
+            refs = tuple(ref for ref in (terminal, *roots, delivery) if ref is not None)
+            response = SubmitCandidateProposalResponseV1(
+                **_common_response(request, status=OperationStatusV1.SUCCEEDED if delivery else OperationStatusV1.BLOCKED,
+                                   blocker_codes=() if delivery else (OperationBlockerCodeV1.DEPENDENCY_UNRESOLVED,),
+                                   receipt_refs=refs),
+                proposal=CandidateProposalV1(
+                    **_result_common(request, terminal_route="SVC1_RESEARCH_DELIVERY_AVAILABLE" if delivery
+                                     else "RESEARCH_PROPOSAL_ABSTAINED", evidence_refs=refs),
+                    candidate_id=candidate, proposal_state="RESEARCH_DELIVERY_AVAILABLE" if delivery else "RESEARCH_ABSTAINED",
+                ),
+            )
+            projection = (response, policy, economic, current_owner_state)
+            return _release_public_response_v1(response, (), (), ap2_projection=projection)
         if request.candidate_kind == MODE_SNAPSHOT_CANDIDATE_KIND:
             return _submit_mode_snapshot_candidate(
                 self,
@@ -1837,6 +2288,7 @@ class QKUComputationControlPlaneV1:
         """ST10-OP::13: admit before materializing one no-effect cohort."""
 
         _admit_agent_request(self, request)
+        _require_public_compute_policy_v1()
         compiler = self.replay_paper_cohort_compiler
         if not isinstance(compiler, ReplayPaperCohortCompilerProtocolV1):
             raise InputAuthorityError(
@@ -1868,7 +2320,7 @@ class QKUComputationControlPlaneV1:
     def register_replay_paper_result(
         self, request: RegisterReplayPaperResultRequestV1
     ) -> RegisterReplayPaperResultResponseV1:
-        """ST10-OP::14: admit before registering one pre-existing lane packet."""
+        """ST10-OP::14: admit before retaining one pre-existing lane packet."""
 
         _admit_agent_request(self, request)
         evidence_service = self.computation_evidence_service
@@ -1877,8 +2329,11 @@ class QKUComputationControlPlaneV1:
                 ReasonCode.INPUT_OWNER_MISSING,
                 "OP14 requires the injected canonical evidence service",
             )
-        outcome = evidence_service.register_result(request)
-        refs = outcome.receipt_refs
+        if type(_PUBLIC_OPERATION_ADMITTED_V1.get()) is tuple:
+            refs = _read_existing_public_lane_result_v1(evidence_service, request)
+        else:
+            outcome = evidence_service.register_result(request)
+            refs = outcome.receipt_refs
         result = ReplayPaperResultRegistrationV1(
             **_result_common(
                 request,
@@ -1908,6 +2363,7 @@ class QKUComputationControlPlaneV1:
                 ReasonCode.INPUT_OWNER_MISSING,
                 "OP15 requires the injected canonical evidence service",
             )
+        _require_public_compute_policy_v1()
         outcome = evidence_service.build_bundle(request)
         bundle = outcome.evidence_bundle
         refs = outcome.receipt_refs

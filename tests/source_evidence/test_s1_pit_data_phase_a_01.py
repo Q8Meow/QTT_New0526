@@ -3994,7 +3994,7 @@ def test_s1_pit_data_phase_a_contract_matrix(case: PITCase) -> None:
         _assert_lp02_retail_native_translation()
 
 
-def _lp02_kalshi_seed():
+def _lp02_kalshi_seed(*, capture_moment=None):
     """Shared synthetic Kalshi book, source binding and registered stream request."""
     from src.qtt.stage1_prediction_markets.market_data_ingest import adapter as owner
     from src.qtt.stage1_prediction_markets.market_data_ingest.binding import PublicMetadataSnapshotV1
@@ -4002,7 +4002,8 @@ def _lp02_kalshi_seed():
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.source_policy import PublicDataSourceBindingV1
 
     contract = _contract_by_value('KALSHI_US_DCM_DIRECT')
-    wall = _native_utc_nanoseconds((_T0 + timedelta(seconds=1)).isoformat())
+    moment = _T0 + timedelta(seconds=1) if capture_moment is None else capture_moment
+    wall = _native_utc_nanoseconds(moment.isoformat())
     metadata = PublicMetadataSnapshotV1(metadata_id='SYNTHETIC::METADATA', profile_id=contract.profile_id,
         market_id='SYNTHETIC::MARKET_ID', instrument_id='SYNTHETIC-TICKER', event_id_or_none='SYNTHETIC-EVENT',
         series_id_or_none='SYNTHETIC-SERIES', product_class='BINARY', price_orientation='OUTCOME_SIDE',
@@ -4046,7 +4047,7 @@ def _lp02_kalshi_seed():
     return contract, binding, metadata, request, wall
 
 
-def _assert_lp02_kalshi_native_translation():
+def _assert_lp02_kalshi_native_translation(*, research_case=None, fresh_matching=False):
     """Declared synthetic originals; expected fields and lattice are independent."""
     import base64
     from decimal import Inexact, localcontext
@@ -4055,6 +4056,8 @@ def _assert_lp02_kalshi_native_translation():
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import PublicNativeObservationV1, _public_identity_v1
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.point_in_time import PITEventKindV2
 
+    if fresh_matching:
+        return _exercise_lp08_contemporary_kalshi_source(research_case)
     contract, binding, metadata, request, wall = _lp02_kalshi_seed()
     context = dict(request=request, contract=contract, wall_clock_source_id='SYNTHETIC::CLOCK')
 
@@ -4131,7 +4134,9 @@ def _assert_lp02_kalshi_native_translation():
     with pytest.raises(ComputationControlPlaneError):
         translate(delta, selected_metadata=replace(metadata, expires_at_ns=wall))
     _assert_lp02_stream_continuity(contract, binding, metadata, request, wall)
-    _assert_lp02_kalshi_trade(contract,binding,metadata,request,wall)
+    _assert_lp02_kalshi_trade(contract,binding,metadata,request,wall,research_case=research_case)
+    if research_case is not None:
+        return
     from src.qtt.stage1_prediction_markets.selected_venues.market_data import PublicMarketDataSessionV1
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import PublicCaptureBudgetV1
 
@@ -4171,7 +4176,7 @@ def _assert_lp02_kalshi_native_translation():
     assert socket.count == 1 and store.count == 1 and denied._store is None and not denied._closed
 
 
-def _assert_lp02_kalshi_trade(contract,source,metadata,request,wall):
+def _assert_lp02_kalshi_trade(contract,source,metadata,request,wall,*,research_case=None):
     import base64
     from src.qtt.stage1_prediction_markets.market_data_ingest import adapter as owner
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
@@ -4225,8 +4230,65 @@ def _assert_lp02_kalshi_trade(contract,source,metadata,request,wall):
     source,metadata,catalog_requests,catalog_bodies=_assert_lp02_kalshi_metadata(contract,source,metadata,request,wall)
     _assert_lp02_publication_service(contract,source,metadata,(*catalog_requests,request),catalog_bodies,
         (json.dumps({'type':'subscribed','id':1,'msg':{'sid':7,'channel':'trade'}}),json.dumps(body)),expected_price='0.4900')
-    _assert_lp02_kalshi_lifecycle(contract,source,metadata,request,catalog_requests,catalog_bodies,wall)
+    _assert_lp02_kalshi_lifecycle(contract,source,metadata,request,catalog_requests,catalog_bodies,wall,
+                                research_case=research_case)
+    if research_case is not None:
+        return
     _assert_lp02_public_references(contract,source,metadata,request,catalog_requests,catalog_bodies,wall)
+
+
+def _exercise_lp08_contemporary_kalshi_source(callback, *, alternative_grid=False):
+    """One original activated/reopened offline publication using actual local clocks."""
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import (
+        PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1, _PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1,
+    )
+
+    assert callable(callback)
+    moment = datetime.now(UTC)
+    contract, binding, metadata, stream, wall = _lp02_kalshi_seed(capture_moment=moment)
+    source, metadata, catalog, catalog_bodies = _assert_lp02_kalshi_metadata(contract, binding, metadata, stream, wall)
+    lifecycle = replace(stream, request_id="SYN::LP08::ACTIVATE", request_options=dict(
+        id=1, cmd="subscribe", params=dict(channels=["market_lifecycle_v2"]),
+    ))
+    book = replace(stream, request_id="SYN::LP08::REOPEN", request_options=dict(
+        id=1, cmd="subscribe", params=dict(channels=["orderbook_delta"], market_tickers=[metadata.instrument_id]),
+    ))
+    refresh = tuple(replace(row, request_id=row.request_id + "::LP08::REOPEN") for row in catalog)
+    refreshed_market = json.loads(catalog_bodies[0])
+    refreshed_market["market"]["price_ranges"][0]["step"] = "0.005"
+    if alternative_grid:
+        # An independent activated publication with unchanged current touches
+        # and a genuinely different selected metadata band.
+        refreshed_market["market"]["price_ranges"][1]["step"] = "0.025"
+    source = replace(source, allowed_operation_ids=tuple(dict.fromkeys(row.operation_id for row in (*catalog, lifecycle, book))),
+        permitted_consumer_ids=("FormulaExecutionContractV1::MATH-04", PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1,
+                                *_PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1),
+        field_bindings=tuple((row[0], row[1],
+                              "USD_PER_CONTRACT" if row[0] in {"yes_price", "no_price"} else
+                              "CONTRACTS" if row[0] in {"yes_quantity", "no_quantity"} else row[2], *row[3:])
+                             for row in source.field_bindings) + (
+            ("control_id", "INTEGER", "DECLARED_NATIVE_UNIT", source.original_evidence_refs[0], "/id", "EXACT_IDENTITY"),
+            ("control_sid", "INTEGER", "DECLARED_NATIVE_UNIT", source.original_evidence_refs[0], "/msg/sid", "EXACT_IDENTITY"),
+            ("control_channel", "STRING", "DECLARED_NATIVE_UNIT", source.original_evidence_refs[0], "/msg/channel", "EXACT_IDENTITY"),
+            ("lifecycle_type", "STRING", "LIFECYCLE", source.original_evidence_refs[0], "/msg/event_type", "EXACT_IDENTITY"),
+            ("lifecycle_clock", "INTEGER", "SECONDS", source.original_evidence_refs[0], "/msg/open_ts", "DECLARED_SECONDS_TO_NS"),
+        ))
+    bodies = (
+        {"type":"subscribed","id":1,"msg":{"sid":7,"channel":"market_lifecycle_v2"}},
+        {"type":"market_lifecycle_v2","sid":7,"seq":1,"msg":{
+            "market_ticker":metadata.instrument_id,"event_type":"activated","open_ts":(wall - 1_000_000_000) // 1_000_000_000}},
+        {"type":"subscribed","id":1,"msg":{"sid":8,"channel":"orderbook_delta"}},
+        {"type":"orderbook_snapshot","sid":8,"seq":1,"msg":{
+            "market_ticker":metadata.instrument_id,"yes_dollars_fp":[["0.495","0.1"]],
+            "no_dollars_fp":[["0.49","0.2"]],"ts":moment.isoformat()}},
+    )
+    return _assert_lp02_publication_service(
+        contract, source, metadata, (*catalog, lifecycle, *refresh, book),
+        (*catalog_bodies, json.dumps(refreshed_market).encode(), *catalog_bodies[1:]),
+        tuple(json.dumps(row) for row in bodies),
+        expected_book=("0.495","0.51","0.5025","0.015",(2,67)),
+        research_case=callback, matching_capture_moment=moment,
+    )
 
 
 def _assert_lp02_public_references(contract,source,metadata,request,catalog_requests,catalog_bodies,wall):
@@ -4515,7 +4577,8 @@ def _assert_lp02_reference_case(contract,source,metadata,request,catalog_request
         expected_reference=(request.operation_id,expected))
 
 
-def _assert_lp02_kalshi_lifecycle(contract,source,metadata,stream_request,catalog_requests,catalog_bodies,wall):
+def _assert_lp02_kalshi_lifecycle(contract,source,metadata,stream_request,catalog_requests,catalog_bodies,wall,
+                                 *,research_case=None):
     import base64
     from src.qtt.stage1_prediction_markets.market_data_ingest import adapter as owner
     from src.qtt.stage1_prediction_markets.market_data_ingest.validator import validate_pit_ingest_record_v2
@@ -4564,12 +4627,23 @@ def _assert_lp02_kalshi_lifecycle(contract,source,metadata,stream_request,catalo
         yes_dollars_fp=[['0.495','0.1']],no_dollars_fp=[['0.49','0.2']],ts=_T0.isoformat()))
     book_metadata=replace(metadata,price_orientation='OUTCOME_SIDE')
     for event_type in ('activated','deactivated','determined','settled','metadata_updated','unknown'):
-        _assert_lp02_publication_service(contract,book_source,book_metadata,(*catalog_requests,request,*refresh,reconnect),
+        selected_source = book_source
+        callback = None
+        if event_type == 'activated' and research_case is not None:
+            from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1
+
+            selected_source = replace(book_source, permitted_consumer_ids=(*book_source.permitted_consumer_ids,
+                                                                           PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1))
+            callback = research_case
+        _assert_lp02_publication_service(contract,selected_source,book_metadata,(*catalog_requests,request,*refresh,reconnect),
             (*catalog_bodies,json.dumps(refreshed_market).encode(),*catalog_bodies[1:]),
             tuple(json.dumps(row) for row in ({'type':'subscribed','id':1,'msg':{'sid':7,'channel':'market_lifecycle_v2'}},
                 dict(body,msg=dict(body['msg'],event_type=event_type)),
                 {'type':'subscribed','id':1,'msg':{'sid':8,'channel':'orderbook_delta'}},anchor)),
-            expected_book=('0.495','0.51','0.5025','0.015',(2,67)),expected_lifecycle_blocked=event_type!='activated')
+            expected_book=('0.495','0.51','0.5025','0.015',(2,67)),expected_lifecycle_blocked=event_type!='activated',
+            research_case=callback)
+        if callback is not None:
+            return
     _assert_lp02_kalshi_event_notifications(contract,source,metadata,request,catalog_requests,catalog_bodies,wall)
 
 
@@ -5098,7 +5172,7 @@ def _assert_lp02_native_candidate_record(translation, contract, metadata):
             metadata=(replace(metadata, expires_at_ns=metadata.known_at_ns+1),))
 
 
-def _assert_lp02_venue_reality(binding, facts, metadata):
+def _assert_lp02_venue_reality(binding, facts, metadata, *, matched_publication=None):
     """Independent selected-rule oracles; fixture facts grant no native use."""
     import hashlib
     from dataclasses import fields
@@ -5133,8 +5207,18 @@ def _assert_lp02_venue_reality(binding, facts, metadata):
             'emergency_profile.scope_blast_radius':'ORDER_SESSION_AND_ACCOUNT_ALL_SCOPES_ARE_DISTINCT',
         }),
     )
-    for selected_profile, operation, expected in vectors:
+    for selected_profile, operation, expected in (vectors if matched_publication is None else vectors[:1]):
         candidate = valid_candidate()
+        if matched_publication is not None:
+            from tests.source_evidence._pr123_acceptance_helpers import set_text_digests
+
+            expected = {
+                'order_semantics.side_orientation':expected['order_semantics.side_orientation'],
+                'quantity_price_semantics.count':'EXACT_DECIMAL_TEXT_ACCEPTED_QUANTITY_GRID',
+                'quantity_price_semantics.price':'EXACT_ACCEPTED_BANDS_NO_SNAP_NO_OUTCOME_REINTERPRETATION',
+            }
+            origin = source._lp08_venue_origin_document_v1(matched_publication)
+            set_text_digests(candidate, origin, origin)
         target = 'stage1.public_data.selected_venue_semantics'
         # General evidence scope is still constrained to one exact profile and
         # legal product by the accepted extraction; it is not a cross-venue grant.
@@ -5145,7 +5229,8 @@ def _assert_lp02_venue_reality(binding, facts, metadata):
         rows = tuple(('venue_semantics.'+name, 'OBJECT', 'EVIDENCE_USE_SEMANTICS', binding.original_evidence_refs[0],
             '/accepted_semantics/'+name, 'EXACT_IDENTITY') for name in expected)
         rule_id='SYN::FEE_RULE::'+selected_profile.value
-        rows += (('fee_rules.'+rule_id,'OBJECT','EVIDENCE_USE_FEE_RULE',binding.original_evidence_refs[0],'/fee_rules/0','EXACT_IDENTITY'),)
+        if matched_publication is None:
+            rows += (('fee_rules.'+rule_id,'OBJECT','EVIDENCE_USE_FEE_RULE',binding.original_evidence_refs[0],'/fee_rules/0','EXACT_IDENTITY'),)
         fee_rule=dict(rule_id=rule_id,product_class='BINARY',market_scope=[metadata.instrument_id],
             account_scope_ref_or_none=None,liquidity_role='TAKER',formula_family='QUADRATIC',
             coefficients=[['rate','0.0695' if selected_profile is profile.POLYMARKET_US_RETAIL_DIRECT else '0.07'],['multiplier','1']],
@@ -5155,14 +5240,16 @@ def _assert_lp02_venue_reality(binding, facts, metadata):
             supersedes_rule_ref_or_none=None,generation=1,limitations=['SYNTHETIC_SOURCE_FIXTURE'],
             native_fee_type_or_none='quadratic' if selected_profile is profile.KALSHI_US_DCM_DIRECT else None)
         current = replace(binding, profile_id=selected_profile, allowed_operation_ids=(operation,), field_bindings=rows,
-            legal_product_ref='SYNTHETIC::'+selected_profile.value, source_contract_versions=('SYNTHETIC::VENUE_SEMANTICS_V1',))
+            legal_product_ref=('SYNTHETIC::'+selected_profile.value if matched_publication is None else binding.legal_product_ref),
+            source_contract_versions=(('SYNTHETIC::VENUE_SEMANTICS_V1',) if matched_publication is None else binding.source_contract_versions))
         candidate['extracted_fact_payload'] = dict(schema_version='PUBLIC_ACCEPTED_FIELD_BINDINGS_V1',
             profile_id=selected_profile.value, legal_product_ref=current.legal_product_ref,
             source_contract_version=current.source_contract_versions[0], allowed_operation_ids=[operation],
             permitted_consumer_ids=list(current.permitted_consumer_ids),
             field_bindings=[[name,wire,unit,pointer,transform] for name,wire,unit,original,pointer,transform in rows],
-            venue_semantics={name:dict(disposition='SOURCE_BOUND_SUPPORTED',rule_id=rule) for name,rule in expected.items()},
-            fee_rules=[fee_rule])
+            venue_semantics={name:dict(disposition='SOURCE_BOUND_SUPPORTED',rule_id=rule) for name,rule in expected.items()})
+        if matched_publication is None:
+            candidate['extracted_fact_payload']['fee_rules'] = [fee_rule]
         candidate['extracted_fact'] = deepcopy(candidate['extracted_fact_payload'])
         result = accepted.build_acceptance_artifacts(candidate)
         assert result.decision_receipt['decision'] == 'ACCEPTED'
@@ -5175,11 +5262,17 @@ def _assert_lp02_venue_reality(binding, facts, metadata):
         reviewed = replace(facts, reviewed_claims=(*facts.reviewed_claims,claim))
         selected_metadata = replace(metadata, profile_id=selected_profile)
         known = max(current.known_at_ns, selected_metadata.known_at_ns, selected_metadata.effective_from_ns, current.effective_from_ns)
-        kwargs = dict(source_binding=current, acceptance_results=(result,),
-            originals=((original_ref,candidate['raw_capture_text'].encode(),candidate['canonical_text'].encode()),),
-            review_facts=reviewed, source_epoch_id='SYNTHETIC::SEMANTIC_SOURCE_EPOCH', metadata=(selected_metadata,),
-            applicability=None, fee_epochs=(), rate_binding=None, known_as_of_ns=known)
+        originals = ((original_ref,candidate['raw_capture_text'].encode(),candidate['canonical_text'].encode()),)
+        if matched_publication is not None:
+            return source._compile_lp08_selected_venue_owner_v1(
+                matched_publication, source_binding=current, acceptance_results=(result,),
+                originals=originals, review_facts=reviewed,
+            )
+        kwargs = dict(source_binding=current, acceptance_results=(result,), originals=originals,
+            review_facts=reviewed, source_epoch_id='SYNTHETIC::SEMANTIC_SOURCE_EPOCH',
+            metadata=(selected_metadata,), applicability=None, fee_epochs=(), rate_binding=None, known_as_of_ns=known)
         reality = source.compile_selected_venue_reality_binding_v1(**kwargs)
+        _assert_lp08_venue_owner_join(reality, kwargs, metadata.instrument_id)
         _assert_lp02_accepted_fee_rules(kwargs,fee_rule)
         assert reality.no_order_authority is True and reality.profile_id is selected_profile
         assert reality.emergency_profile.disconnect_order_behavior.disposition == 'UNAVAILABLE_MISSING_BINDING'
@@ -5211,6 +5304,130 @@ def _assert_lp02_venue_reality(binding, facts, metadata):
         bad['extracted_fact_payload']['venue_semantics'][next(iter(expected))]['rule_id']='UNSUPPORTED_GUESSED_RULE'
         with pytest.raises(ComputationControlPlaneError):
             source.compile_selected_venue_reality_binding_v1(**{**kwargs,'acceptance_results':(replace(result,accepted_packet=bad),)})
+
+
+def _assert_lp08_venue_owner_join(reality, kwargs, instrument_ref):
+    from datetime import UTC, datetime, timedelta
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import agent_policy as ap2, source_policy as source
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import AuthorityDeniedError
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.stage1_launch_graph import STAGE1_SELECTED_PROFILE_IDS_V2
+
+    zero = datetime(1970, 1, 1, tzinfo=UTC)
+    seen = zero + timedelta(microseconds=(max(reality.known_at_ns, reality.effective_from_ns) + 999) // 1000)
+    expires = zero + timedelta(microseconds=reality.expires_at_ns // 1000)
+    context = ap2.AgentPolicyContextV2(
+        "ORIGINAL::VENUE::AP2", "LOCK::VENUE::AP2", tuple(row.value for row in STAGE1_SELECTED_PROFILE_IDS_V2),
+        "prediction_markets", reality.profile_id.value, "CANDIDATE::VENUE::AP2",
+        "ABSENT_NOT_AUTHORIZED", "AP2-OPPROFILE-04", ap2.POLICY_VERSION, "VENUE::POLICY_REGISTRY",
+        ("LP02::ORIGINAL_SOURCE_CONTRACT",), (reality.source_epoch_id,), (str(reality.generation),),
+        "AP2::VENUE::OFFLINE", seen, expires, reality.generation, ap2.NO_EFFECT_PROFILE_REF,
+    )
+    original_kwargs = dict(kwargs)
+    owner = ap2.SelectedVenuePolicyOwnerV2(
+        reality, lambda: source.compile_selected_venue_reality_binding_v1(**original_kwargs),
+    )
+    trusted = owner.read_policy_predecessor_v2(context, instrument_ref=instrument_ref)
+    verified, = ap2._bind_agent_predecessor_evidence_v2((trusted,), context, seen)
+    assert verified.evidence_state == "VALIDATED_NO_EFFECT"
+    assert verified.producer_root_ref == reality.binding_id
+    assert verified.producer_receipt_ref == trusted.pin.authority_ref
+    assert verified.producer_semantic_version == reality.native_version
+    assert trusted.root is not trusted.receipt and trusted.receipt is not trusted.binding
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import models, service
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import CanonicalOwnerPacketRegistryV1
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_b.test_service_operations import _common
+    from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_e import make_resolver
+
+    operation = "resolve_required_inputs"
+    common = _common(operation)
+    original = common["context"]
+    scoped = replace(
+        original, source_epoch_id=reality.source_epoch_id,
+        scope=replace(original.scope, venue_scope_id=reality.profile_id.value,
+                      instrument_or_contract_scope_id=instrument_ref),
+    )
+    resolver = make_resolver(operation_id=operation, envelope_overrides={
+        "context_ref": scoped.context_id, "idempotency_key": common["idempotency_key"],
+        "venue_scope": reality.profile_id.value,
+    })
+    bundle, = resolver._bundles.values()
+    common.update(principal_id=bundle.principal_id, capability_bundle_id=bundle.bundle_id, context=scoped)
+    control = service.QKUComputationControlPlaneV1(
+        CanonicalOwnerPacketRegistryV1(), agent_capability_resolver=resolver, selected_venue_policy_owner=owner,
+    )
+    request = models.ResolveRequiredInputsRequestV1(**common, component_ids=("MATH-01",), include_optional=False)
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(service, "_observe_public_agent_policy_clock_v1", lambda: seen)
+        output = control.resolve_required_inputs(request)
+        projection, _ = service._read_public_agent_policy_evaluation_v1(output)
+        original_kwargs["source_epoch_id"] = "REVOKED::VENUE_OWNER_EPOCH"
+        with pytest.raises(AuthorityDeniedError):
+            service._read_public_agent_policy_evaluation_v1(output)
+        original_kwargs["source_epoch_id"] = kwargs["source_epoch_id"]
+        deadline = datetime(2099, 1, 1, tzinfo=UTC)
+        clock.setattr(service, "_observe_public_agent_policy_clock_v1", lambda: deadline)
+        with pytest.raises(AuthorityDeniedError):
+            service._read_public_agent_policy_evaluation_v1(output)
+        clock.setattr(service, "_observe_public_agent_policy_clock_v1", lambda: seen)
+        original_snapshot = resolver.policy_store.snapshot
+        try:
+            resolver.policy_store.snapshot = replace(original_snapshot)
+            with pytest.raises(AuthorityDeniedError):
+                service._read_public_agent_policy_evaluation_v1(output)
+        finally:
+            resolver.policy_store.snapshot = original_snapshot
+    native, = projection.predecessor_evidence_bindings
+    assert native.binding_id == "AP2-PRED-006"
+    assert native.producer_root_ref == reality.binding_id and native.evidence_state == "VALIDATED_NO_EFFECT"
+    assert native.context_ref == scoped.context_id and projection.capability_receipt.base_decision is resolver.last_decision
+    assert len(projection.root_refs) == 5 and len(projection.fusion.gate_results) == 12
+
+    unvalidated, = ap2._bind_agent_predecessor_evidence_v2((replace(trusted, validations=()),), context, seen)
+    assert unvalidated.evidence_state == "UNAVAILABLE"
+    with pytest.raises(AuthorityDeniedError):
+        owner.read_policy_predecessor_v2(context, instrument_ref="OTHER::UNSELECTED")
+    with pytest.raises(AuthorityDeniedError):
+        owner.read_policy_predecessor_v2(replace(context, source_epoch_refs=("OTHER::EPOCH",)), instrument_ref=instrument_ref)
+    original_read = type(owner).read_policy_predecessor_v2
+    reader_calls = []
+
+    def no_owner_read(*args, **kwargs):
+        raise AssertionError("denied native admission reentered the selected venue owner")
+
+    with pytest.MonkeyPatch.context() as fault:
+        fault.setattr(type(owner), "read_policy_predecessor_v2", no_owner_read)
+        with pytest.raises(AuthorityDeniedError):
+            control.resolve_required_inputs(replace(request, principal_id=bundle.principal_id.upper()))
+
+    mutations = (
+        ("producer_contract_name", "WRONG"), ("producer_owner_ref", "WRONG"), ("producer_bundle_ref", "WRONG"),
+        ("producer_root_ref", "WRONG"), ("producer_receipt_ref", "WRONG"), ("producer_semantic_version", "WRONG"),
+        ("context_ref", "WRONG"), ("input_lock_id", "WRONG"), ("profile_ids", ("FORECASTEX_IBKR",)),
+        ("source_epoch_refs", ("WRONG",)), ("snapshot_version_refs", ("WRONG",)), ("parameter_policy_ref", "WRONG"),
+        ("evaluated_at_utc", seen - timedelta(microseconds=1)), ("valid_until_utc", seen),
+        ("policy_revocation_epoch", reality.generation + 1), ("evidence_state", "INVALID"), ("runtime_effect_authorized", True),
+    )
+    for side in ("root", "receipt"):
+        for field, replacement in mutations:
+            def mutate_read(bound_owner, bound_context, *, instrument_ref):
+                # Each fault changes one field on one side only after authentic
+                # LP02 owner compilation independently revalidated the original.
+                authentic = original_read(bound_owner, bound_context, instrument_ref=instrument_ref)
+                reader_calls.append((side, field, authentic.binding.producer_root_ref))
+                return replace(authentic, **{side:replace(getattr(authentic, side), **{field:replacement})})
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(service, "_observe_public_agent_policy_clock_v1", lambda: seen)
+                fault.setattr(type(owner), "read_policy_predecessor_v2", mutate_read)
+                output = control.resolve_required_inputs(request)
+                negative, _ = service._read_public_agent_policy_evaluation_v1(output)
+            blocked, = negative.predecessor_evidence_bindings
+            assert blocked.evidence_state == "UNAVAILABLE" and blocked.validation_receipt_refs == (), (side, field)
+            assert len(negative.root_refs) == 5 and negative.capability_receipt.runtime_effect_authorized is False
+    assert reader_calls == [
+        (side, field, reality.binding_id) for side in ("root", "receipt") for field, _ in mutations
+    ]
 
 
 def _assert_lp02_accepted_fee_rules(kwargs,expected):
@@ -22014,7 +22231,7 @@ def _assert_lp02_https_deadline(permission,request):
                 session.close_v1()
 
 
-def _assert_lp02_publication_service(contract,source_binding,metadata,requests,http_bodies,ws_bodies,*,expected_price=None,expected_book=None,expected_lifecycle_blocked=False,expected_reference=None,expected_preliminary='UNSELECTED',expected_sequence_unavailable=False,fee_case=None,expected_capture_denial=None,separate_refresh_sources=False,continuity_failure=None,exercise_https_deadline=False,terminal_case=None):
+def _assert_lp02_publication_service(contract,source_binding,metadata,requests,http_bodies,ws_bodies,*,expected_price=None,expected_book=None,expected_lifecycle_blocked=False,expected_reference=None,expected_preliminary='UNSELECTED',expected_sequence_unavailable=False,fee_case=None,expected_capture_denial=None,separate_refresh_sources=False,continuity_failure=None,exercise_https_deadline=False,terminal_case=None,research_case=None,matching_capture_moment=None):
     """Original synthetic transport through real file commits, issuance and service."""
     import time
     from types import MappingProxyType, SimpleNamespace
@@ -22033,12 +22250,28 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
         _assert_lp02_scalar_service, _assert_lp02_book_services)
 
     moment=(_T0+timedelta(seconds=1) if terminal_case is None else terminal_case['moment'])
+    if matching_capture_moment is not None:
+        assert research_case is not None and terminal_case is None and fee_case is None
+        moment = matching_capture_moment
     wall=_native_utc_nanoseconds(moment.isoformat())
     operations=tuple(dict.fromkeys(row.operation_id for row in requests))
     authenticated=any(op in {'K_WS','P_WS'} for op in operations)
     account_required=authenticated or fee_case is not None
+    uncertainty, reserve, budget_deadline = 1000, 0, 60_000_000_000
+    if matching_capture_moment is not None:
+        # A finite local clock grade for this fixture only. Every real response
+        # fence rechecks the bracket. Reserve the grade inside both deadlines.
+        uncertainty = reserve = 100_000
+        brackets = []
+        for _ in range(1024):
+            before = time.monotonic_ns()
+            time.time_ns()
+            brackets.append(time.monotonic_ns() - before)
+        assert max(brackets) <= uncertainty
+        budget_deadline = time.monotonic_ns() + 60_000_000_000 - reserve
     budget=PublicCaptureBudgetV1(len(requests),len(http_bodies)+len(ws_bodies),65536,8192,1,64,262144,
-        1_000_000_000,1_000_000_000,1_000_000_000,30_000_000_000,0,min(4,len(http_bodies)+len(ws_bodies)),0,1000,60_000_000_000)
+        1_000_000_000,1_000_000_000,1_000_000_000,30_000_000_000,0,min(4,len(http_bodies)+len(ws_bodies)),0,
+        uncertainty,budget_deadline)
     lifecycle=any(row.operation_id=='G_WS' and 'contractStatus' in row.request_options['params'] or
         row.operation_id=='K_WS' and 'market_lifecycle_v2' in row.request_options['params']['channels'] for row in requests)
     receive_scopes=('SELECTED_INSTRUMENTS','GLOBAL_PUBLIC_LIFECYCLE') if lifecycle else ('SELECTED_INSTRUMENTS',)
@@ -22048,7 +22281,7 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
         'SYN::SCALAR_ACCOUNT' if account_required else None,'SYN::SCALAR_ALIAS' if authenticated else None,
         'SYN::SCALAR_ROOT',wall+60_000_000_000,source_binding.permitted_consumer_ids,budget,2,receive_scopes)
     capture=PublicCaptureRequestV1(requests[0].capture_request_ref,scope,(source_binding.binding_id,),
-        'SYN::SCALAR_ACCOUNT_QUALIFICATION' if account_required else None,wall+45_000_000_000,operations,
+        'SYN::SCALAR_ACCOUNT_QUALIFICATION' if account_required else None,wall+45_000_000_000-reserve,operations,
         (metadata.instrument_id,),'SYN::SCALAR_SESSION','PHASE_A_PUBLIC_CAPTURE')
     _,review,review_facts,declaration=_source_use_action_proposals(
         moment if terminal_case is None else terminal_case['terms_reviewed_at'])
@@ -22169,6 +22402,30 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
                 inputs=dict(source_bindings=(source_binding,late),qualified_source_bindings=(qualified[0],(late,*future_proof[1:]))))==(source_binding,)
             capture=replace(capture,source_binding_refs=(*capture.source_binding_refs,future_source.binding_id))
             requests=tuple(replace(row,metadata_refs=(metadata.metadata_id,)) for row in requests)
+    if matching_capture_moment is not None:
+        from src.qtt.stage1_prediction_markets.market_data_ingest.binding import compile_accepted_public_contract_terms_v1
+        from src.qtt.stage1_prediction_markets.market_data_ingest.source_dependency import project_accepted_public_field_bindings_v1
+
+        terms = [dict(instrument_id=metadata.instrument_id, market_id=metadata.market_id,
+            event_id_or_none=metadata.event_id_or_none, series_id_or_none=metadata.series_id_or_none,
+            product_class=metadata.product_class, price_orientation=metadata.price_orientation,
+            payout_amount_or_none="1", payout_basis_or_none="USD_PER_CONTRACT",
+            effective_from_ns=0, effective_until_ns=wall+60_000_000_000, generation=1,
+            grid_rules_or_none=dict(price_origin_or_none=None, quantity_origin_or_none=None,
+                                   quantity_increment_or_none=metadata.quantity_increment_or_none),
+            resolution_or_none=None)]
+        source_binding, review_facts, evidence = _assert_lp02_accepted_source_projection(
+            source_binding, review_facts, contract_terms=terms,
+        )
+        accepted, originals = evidence[0][1:]
+        qualified = (project_accepted_public_field_bindings_v1(
+            source_binding=source_binding, acceptance_results=accepted, originals=originals, review_facts=review_facts,
+        ),)
+        metadata = compile_accepted_public_contract_terms_v1(
+            metadata=metadata, source_binding=source_binding, acceptance_results=accepted, originals=originals,
+            review_facts=review_facts,
+        )
+        requests = tuple(replace(row, metadata_refs=(metadata.metadata_id,)) for row in requests)
     if separate_refresh_sources:
         assert fee_case is None and not additional_sources
         refresh_sources={row.request_id:replace(source_binding,binding_id='SYN::REFRESH_SOURCE::'+row.operation_id)
@@ -22188,8 +22445,9 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
         return wall
 
     with pytest.MonkeyPatch.context() as patch, TemporaryDirectory() as directory:
-        patch.setattr(time,'time_ns',sample_wall)
-        patch.setattr(time,'monotonic_ns',sample_mono)
+        if matching_capture_moment is None:
+            patch.setattr(time,'time_ns',sample_wall)
+            patch.setattr(time,'monotonic_ns',sample_mono)
         with _synthetic_source_use_root() as h:
             resources=MappingProxyType(dict(configuration=object(),configuration_generation=1,storage_root=object(),
                 alias=None,expires_at_ns=wall+90_000_000_000,native_qualified=False))
@@ -22228,8 +22486,9 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
                 source_inputs=dict(requests=requests,contracts=(contract,),metadata=(metadata,),source_bindings=(source_binding,*additional_sources),
                     storage_root=root,rate_bindings=(rate,),exclusive_allocation_refs=(rate.allocation_ref,),
                     account_applicability_or_none=applicability,qualified_source_bindings=qualified,
-                    wall_clock_source_id='SYN::SCALAR_WALL',clock_quality_ref='SYN::SCALAR_QUALITY',
-                    wall_uncertainty_ns=1000,process_epoch_id='SYN::SCALAR_PROCESS',monotonic_clock_id='SYN::SCALAR_MONO',
+                    wall_clock_source_id='SYN::SCALAR_WALL',
+                    clock_quality_ref=('SYN::SCALAR_QUALITY' if matching_capture_moment is None else 'SYN::LP08::LOCAL_CLOCK_100_MICROSECONDS'),
+                    wall_uncertainty_ns=uncertainty,process_epoch_id='SYN::SCALAR_PROCESS',monotonic_clock_id='SYN::SCALAR_MONO',
                     source_epoch_id='SYN::SCALAR_SOURCE_EPOCH',input_version='SYN::SCALAR_VERSION'))
             if fee_case is not None and authenticated:
                 assert applicability.product_scope_ref=='BINARY' and source_binding.legal_product_ref!='BINARY'
@@ -22341,7 +22600,8 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
                     assert selected_metadata.metadata_id!=metadata.metadata_id and metadata not in session._active_metadata
                     catalog_originals={session._observations[index].observation_id for index in range(len(session._observations))
                         if session._observations[index].operation_id in {'K_MARKET','K_EVENT','K_SERIES','P_MARKET','G_EVENT','G_EVENTS'}}
-                    assert {row[0] for row in selected_metadata.field_lineage} <= catalog_originals
+                    terms_originals = set() if matching_capture_moment is None else set(source_binding.original_evidence_refs)
+                    assert {row[0] for row in selected_metadata.field_lineage} <= catalog_originals | terms_originals
                 if expected_reference is not None:
                     assert not entry[3] and not entry[7].typed_payload.candidate_event_refs
                     assert entry[7].typed_payload.commit_evidence['reconstructed_state_json']=='{}'
@@ -22388,7 +22648,15 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
                             _assert_lp02_scalar_service(handles[0],expected_price=expected_price)
                     return
                 if expected_book is not None:
-                    _assert_lp02_book_services(handles[0],expected_book=expected_book)
+                    if matching_capture_moment is None:
+                        _assert_lp02_book_services(handles[0],expected_book=expected_book)
+                    if research_case is not None:
+                        if matching_capture_moment is not None:
+                            venue_owner = _assert_lp02_venue_reality(
+                                source_binding, review_facts, entry[4][0], matched_publication=handles[0],
+                            )
+                            return research_case(handles[0], venue_owner=venue_owner)
+                        return research_case(handles[0])
                 else:
                     _assert_lp02_scalar_service(handles[0],expected_price=expected_price)
             finally:

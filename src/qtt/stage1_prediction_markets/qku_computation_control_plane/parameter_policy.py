@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import base64
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from enum import StrEnum
 from importlib import resources
@@ -30046,3 +30046,121 @@ if (
         ReasonCode.PARAMETER_BINDING_MISMATCH,
         "ST12-H parameter policy and application closure must be exact 21/21",
     )
+
+
+LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1 = "LP08::SOFTWARE_CONFORMANCE::STAGE1_OWNER_THESIS::1"
+
+# This fixed profile is reachable only by an exact conformance profile reference.
+# The task and storage owners authenticate that reference in their own domain.
+_LP08_RESEARCH_CONFORMANCE_LIMITS_V1: Mapping[str, int] = MappingProxyType({
+    "research_reservations_per_decision": 1,
+    "concurrent_reservations_per_decision": 1,
+    "registered_components_per_decision": 1,
+    "independent_numerical_challenges_per_decision": 1,
+    "receiver_items_per_decision_and_queue": 1,
+    "origin_refs_per_decision": 4,
+    "owner_case_rechecks_per_same_evidence": 0,
+    "compute_units_reserved": 2,
+    "component_cost_units": 1,
+    "challenge_cost_units": 1,
+    "receiver_begin_attempts_per_delivery": 1,
+    "sqlite_busy_timeout_ms": 0,
+    "automatic_receiver_retries": 0,
+    "canonical_request_utf8_bytes": 16_384,
+    "typed_receipt_utf8_bytes": 65_536,
+    "decoded_members_per_receipt": 256,
+    "lookup_rows_per_primary_selector": 1,
+    "sql_owner_reads_per_receiver_operation_max": 32,
+    "upto_read_bytes_per_receiver_operation": 524_288,
+    "active_local_processing_elapsed_ns": 1_000_000_000,
+    "local_commit_and_current_readback_elapsed_ns": 2_000_000_000,
+    "authority_enrollment_wall_ns": 60_000_000_000,
+    "accepted_current_lease_wall_ns": 30_000_000_000,
+    "fixture_research_artifact_retention_wall_ns": 60_000_000_000,
+})
+
+AP2_PHASE_A_ZERO_BUDGET_DIMENSIONS_V2 = (
+    "money", "tokens", "external_network_calls", "provider_calls",
+    "private_state_calls", "llm_calls", "qpu_calls", "quantum_simulator_calls",
+    "replay_paper_executions", "order_releases", "mode_activations",
+    "capital_effects", "task_spawns", "delegation_depth", "delegation_fanout",
+)
+AP2_LOCAL_BUDGET_DIMENSIONS_V2 = ("local_compute_units", "local_service_calls")
+AP2_BUDGET_DIMENSIONS_V2 = (*AP2_PHASE_A_ZERO_BUDGET_DIMENSIONS_V2, *AP2_LOCAL_BUDGET_DIMENSIONS_V2)
+AP2_EVI_COST_CLASSES_V2 = ("data", "compute", "model", "qpu", "delay", "owner_attention")
+MARKET_ALPHA_SCANNER_ROUTES_V1 = (
+    "venue_native", "official_event", "approved_deep_public", "owner_directed",
+)
+
+
+def lp08_research_conformance_limits_v1(profile_ref: str) -> Mapping[str, int]:
+    if type(profile_ref) is not str or profile_ref != LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1:
+        raise ParameterPolicyError(ReasonCode.PARAMETER_BINDING_MISMATCH, "LP08 conformance profile absent")
+    return _LP08_RESEARCH_CONFORMANCE_LIMITS_V1
+
+
+def _launch_agent_utc_v2(value: object) -> bool:
+    return type(value) is datetime and value.tzinfo is timezone.utc
+
+
+def _launch_agent_text_v2(value: object) -> bool:
+    return type(value) is str and bool(value) and value == value.strip() and not any(
+        ord(character) < 32 or 127 <= ord(character) <= 159 or 0xD800 <= ord(character) <= 0xDFFF
+        for character in value
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MarketAlphaStageProfileV1:
+    """An already admitted parameter profile with no external or execution grant."""
+
+    profile_ref: str
+    generation: int
+    stage_id: str
+    venue_ids: tuple[str, ...]
+    source_routes: tuple[str, ...]
+    max_recipe_slots: int
+    max_recipe_inputs: int
+    issued_at_utc: datetime
+    expires_at_utc: datetime
+    max_local_duration_ns: int
+    scope_ref: str
+    owner_attention_policy_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        from .stage1_launch_graph import STAGE1_SELECTED_PROFILE_IDS_V2
+
+        for value in (self.profile_ref, self.scope_ref):
+            if not _launch_agent_text_v2(value):
+                raise ParameterPolicyError(ReasonCode.PARAMETER_BINDING_MISMATCH, "invalid scan profile identity")
+        selected_venues = frozenset(profile.value for profile in STAGE1_SELECTED_PROFILE_IDS_V2)
+        if (
+            self.stage_id != "STAGE_1_PREDICTION_MARKETS"
+            or type(self.venue_ids) is not tuple
+            or not self.venue_ids
+            or any(type(venue) is not str or venue not in selected_venues for venue in self.venue_ids)
+            or len(set(self.venue_ids)) != len(self.venue_ids)
+            or type(self.source_routes) is not tuple
+            or any(type(route) is not str or route not in MARKET_ALPHA_SCANNER_ROUTES_V1 for route in self.source_routes)
+            or len(set(self.source_routes)) != len(self.source_routes)
+            or any(type(value) is not int or value < 0 for value in (
+                self.generation, self.max_recipe_slots, self.max_recipe_inputs, self.max_local_duration_ns,
+            ))
+            or not self.max_local_duration_ns
+            or self.max_recipe_slots > self.max_recipe_inputs
+            or not _launch_agent_utc_v2(self.issued_at_utc)
+            or not _launch_agent_utc_v2(self.expires_at_utc)
+            or self.issued_at_utc >= self.expires_at_utc
+            or (self.owner_attention_policy_ref is not None
+                and not _launch_agent_text_v2(self.owner_attention_policy_ref))
+        ):
+            raise ParameterPolicyError(ReasonCode.PARAMETER_BINDING_MISMATCH, "invalid bounded Stage-1 profile")
+
+    def require_current(self, *, observed_at_utc: datetime, generation: int, scope_ref: str) -> None:
+        if (
+            type(generation) is not int or generation != self.generation
+            or type(scope_ref) is not str or scope_ref != self.scope_ref
+            or not _launch_agent_utc_v2(observed_at_utc)
+            or not self.issued_at_utc <= observed_at_utc < self.expires_at_utc
+        ):
+            raise ParameterPolicyError(ReasonCode.PARAMETER_BINDING_MISMATCH, "stale or wrong Stage-1 profile")

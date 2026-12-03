@@ -1514,3 +1514,28 @@ def restore_exact_pit_composition_v1(
     if not _f12_strict_equal(obj.to_payload(), payload):
         _f12_schema_stop('F12_COMPANION_MISMATCH')
     return obj
+
+
+def _require_lp08_source_at_cutoff_v1(
+    *,
+    release_at: datetime,
+    collected_at: datetime,
+    received_at: datetime,
+    available_at: datetime,
+    cutoff: datetime,
+    evaluated_at: datetime,
+) -> None:
+    """Validate both source-owner custody and the requested historical knowledge boundary."""
+    release = _pit_utc(release_at, "publisher release")
+    collected = _pit_utc(collected_at, "archive collection")
+    received = _pit_utc(received_at, "QTT archive receipt")
+    available = _pit_utc(available_at, "QTT archive availability")
+    decision = _pit_utc(cutoff, "decision cutoff")
+    evaluated = _pit_utc(evaluated_at, "actual evaluation")
+    if not release <= collected <= received <= available <= evaluated or decision > evaluated:
+        raise PITDataContractErrorV1(PITReasonCodeV1.PIT_CLOCK_DOMAIN_MISMATCH, "archive custody clocks conflict")
+    if available > decision:
+        raise PITDataContractErrorV1(
+            PITReasonCodeV1.PIT_CAPABILITY_UNAVAILABLE,
+            "strategy availability occurs after the decision cutoff",
+        )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -58,6 +59,2372 @@ class PersistenceAvailabilityV1(StrEnum):
     SCHEMA_MISMATCH = "SCHEMA_MISMATCH"
     INTEGRITY_FAILURE = "INTEGRITY_FAILURE"
     READ_ONLY = "READ_ONLY"
+
+
+def _lp08_ref_v1(kind, *items):
+    from hashlib import sha256
+
+    return "LP08_RESEARCH::" + kind + "::" + sha256(deterministic_json(items).encode("utf-8")).hexdigest()
+
+
+def _lp08_utc_v1(nanoseconds):
+    from datetime import timedelta
+
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=(nanoseconds + 999) // 1000)
+
+
+_LP08_RECEIVER_READS_V1 = ContextVar("lp08_receiver_reads_v1", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class LP08ResearchFixtureContextsV1:
+    owner: object
+    reviewer: object
+    receiver: object
+    reader: object
+
+
+@dataclass(frozen=True, slots=True)
+class LP08ResearchReadTrustV1:
+    """Public enrollment from the trusted conformance composition, independent of requests."""
+
+    root_path: str
+    native_identity: tuple[tuple[int, str], ...]
+    verification_roster: tuple[tuple[str, str], ...]
+    enrollment_ref: str
+    profile_ref: str
+    generation: int
+    issued_utc_ns: int
+    expires_utc_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class LP08ResearchAcceptedItemV1:
+    item_ref: str
+    delivery_ref: str
+    candidate_ref: str
+    decision_ref: str
+    input_lock_ref: str
+    producer_result_ref: str
+    review_ref: str
+    terminal_ref: str
+    accepted_observed_utc_ns: int
+    expires_utc_ns: int
+    receiver_signature_hex: str
+    disposition: str = "ACCEPTED_RESEARCH_PROPOSAL_ONLY"
+
+
+@dataclass(frozen=True, slots=True)
+class _LP08MatchedOwnersV1:
+    method: object
+    economics: object
+    economic_receipt_ref: str
+    venue: object
+
+
+@dataclass(frozen=True, slots=True)
+class _LP08MatchedReadV1:
+    subject: object
+    method: object | None
+    economics: object | None
+    venue: object
+    venue_use: object | None
+    failures: tuple[str, ...]
+    observed_ns: int
+    expires_ns: int
+
+    def material_v1(self):
+        _native_require(not self.failures and self.method is not None and self.economics is not None and self.venue_use is not None,
+                        "LP08_MATCHED_ANTECEDENTS_REQUIRED")
+        return dict(
+            subject_ref=self.subject.subject_ref,
+            LP03_registration_ref=self.method.registration_ref, LP03_lock_ref=self.method.registration_lock_ref,
+            LP03_prior_validation_ref=self.method.validation_ref,
+            LP06_kernel_ref=self.economics.receipt_ref, LP06_lock_ref=self.economics.input_lock_id,
+            venue_ref=self.venue.root.binding_id, venue_use_ref=self.venue_use.receipt_ref,
+        )
+
+
+class LP08ResearchStoreV1:
+    """Original software-conformance owner of one scoped receipt-spine file."""
+
+    _ISSUER = {
+        "STORE_ENROLLMENT": "LP08::SYN::BOOTSTRAP",
+        "WORKFLOW_RESERVATION": "LP08::SYN::OWNER",
+        "ORIGIN_OBSERVED": "commander_agent",
+        "OP05_RESULT": "research_agent",
+        "INDEPENDENT_CHALLENGE": "risk_manager_agent",
+        "WORKFLOW_TERMINAL": "commander_agent",
+        "RECEIVER_ACCEPTANCE": "dashboard_agent",
+        "ARCHIVE_ORIGINAL": "LP08::SYN::OFFICIAL_SOURCE",
+        "SCAN_TERMINAL": "commander_agent",
+        "LP06_NO_TRADE_KERNEL_ORIGINAL": "LP08::SYN::OWNER",
+        "PRIOR_METHOD_VALIDATION": "LP08::SYN::OWNER",
+    }
+    _AUTHORITY = "LP08_SOFTWARE_CONFORMANCE_RESEARCH_ONLY"
+
+    def __init__(self):
+        raise TypeError("LP08 software conformance requires enrolled owner composition")
+
+    @classmethod
+    def for_software_conformance_v1(cls, scratch_root, *, profile_ref, clock_ns=None):
+        import time
+        from weakref import WeakSet
+        from pathlib import Path
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from .parameter_policy import lp08_research_conformance_limits_v1
+        from .sqlite_reference import SQLiteReferenceAdapterV1
+
+        _native_require(cls is LP08ResearchStoreV1, "LP08_EXACT_STORE_OWNER")
+        store = object.__new__(cls)
+        store._limits = lp08_research_conformance_limits_v1(profile_ref)
+        store._profile_ref = profile_ref
+        store._root = Path(scratch_root).absolute()
+        _native_require(store._root.resolve(strict=True) == store._root, "LP08_ORIGINAL_STORAGE_ROOT")
+        store._database = store._root / "lp08-research.sqlite3"
+        store._database.touch(mode=0o600, exist_ok=False)
+        with store._pin_database_v1(provisioning=True) as (_, check_identity):
+            store._identity = check_identity()
+            adapter = SQLiteReferenceAdapterV1(store._database, busy_timeout_ms=0, max_transaction_attempts=1)
+            adapter.close()
+            check_identity()
+        store._clock_ns = clock_ns if clock_ns is not None else time.time_ns
+        store._monotonic_ns = time.monotonic_ns
+        store._issued = store._clock_ns()
+        store._last = store._issued
+        store._expires = store._issued + store._limits["authority_enrollment_wall_ns"]
+        store._keys = {principal: Ed25519PrivateKey.generate() for principal in dict.fromkeys(cls._ISSUER.values())}
+        store._public = {principal: key.public_key() for principal, key in store._keys.items()}
+        store._roster = tuple((principal, key.public_bytes_raw().hex()) for principal, key in store._public.items())
+        store._enrollment = _lp08_ref_v1("STORE_ENROLLMENT", str(store._database), store._identity, store._roster, profile_ref)
+        store._contexts = LP08ResearchFixtureContextsV1(object(), object(), object(), object())
+        store._lock = RLock()
+        store._qku = None
+        store._capability_owner = None
+        store._receiver = None
+        store._readers = WeakSet()
+        store._sources = {}
+        store._matched_owners = {}
+        store._proposal_policy_witnesses = {}
+        store._compute_routes = {}
+        store._compute_attempts = {}
+        store._unresolved_commits = set()
+        store._generation = 1
+        store._current_authority = [store._generation, True]
+        body = dict(profile_ref=profile_ref, generation=store._generation, roster=store._roster,
+                    authority=cls._AUTHORITY, identity=store._identity)
+        enrollment, _ = store._write_v1("STORE_ENROLLMENT", store._enrollment, store._enrollment, body,
+                                        expires=store._expires, current=lambda: None)
+        store._issued = enrollment.observed_utc_ns
+        store._keys.pop(cls._ISSUER["STORE_ENROLLMENT"])
+        return store, store._contexts
+
+    def verification_anchor_v1(self, *, owner_context):
+        _native_require(owner_context is self._contexts.owner and bool(self._keys), "LP08_ENROLLMENT_TRUST_EXPORT")
+        return LP08ResearchReadTrustV1(str(self._root), self._identity, self._roster, self._enrollment,
+                                      self._profile_ref, self._generation, self._issued, self._expires)
+
+    def close_issuer_v1(self, *, owner_context):
+        _native_require(owner_context is self._contexts.owner, "LP08_ORIGINAL_ISSUER_CONTEXT")
+        with self._lock:
+            self._keys.clear()
+            self._sources.clear()
+            self._matched_owners.clear()
+            self._proposal_policy_witnesses.clear()
+            self._compute_routes.clear()
+            self._compute_attempts.clear()
+            self._qku = self._receiver = self._capability_owner = None
+
+    @classmethod
+    def open_research_reader_v1(cls, *, trust, capability_owner, source_bindings, clock_ns=None):
+        """Reopen after SVC/producer loss with independently held current owner scope."""
+        import time
+        from pathlib import Path
+        from weakref import WeakSet
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from .agent_policy import AgentCapabilityResolverV1
+        from .models import ComputationExecutionContextV1
+        from .parameter_policy import lp08_research_conformance_limits_v1
+
+        _native_require(cls is LP08ResearchStoreV1 and type(trust) is LP08ResearchReadTrustV1
+                        and type(capability_owner) is AgentCapabilityResolverV1 and type(source_bindings) is tuple,
+                        "LP08_INDEPENDENT_READER_TRUST_REQUIRED")
+        fresh = object.__new__(cls)
+        fresh._root = Path(trust.root_path)
+        fresh._database = fresh._root / "lp08-research.sqlite3"
+        _native_require(fresh._root.is_absolute() and fresh._root.resolve(strict=True) == fresh._root
+                        and _lp08_ref_v1("STORE_ENROLLMENT", str(fresh._database), trust.native_identity,
+                                        trust.verification_roster, trust.profile_ref) == trust.enrollment_ref
+                        and {principal for principal, _ in trust.verification_roster} == set(cls._ISSUER.values())
+                        and len(trust.verification_roster) == len(set(cls._ISSUER.values()))
+                        and len({key for _, key in trust.verification_roster}) == len(trust.verification_roster)
+                        and type(trust.generation) is int and trust.generation == 1,
+                        "LP08_INDEPENDENT_READER_ENROLLMENT")
+        fresh._limits = lp08_research_conformance_limits_v1(trust.profile_ref)
+        fresh._profile_ref = trust.profile_ref
+        fresh._identity = trust.native_identity
+        fresh._roster = trust.verification_roster
+        fresh._enrollment = trust.enrollment_ref
+        fresh._issued = fresh._last = trust.issued_utc_ns
+        fresh._expires = trust.expires_utc_ns
+        fresh._generation = trust.generation
+        fresh._current_authority = [trust.generation, True]
+        fresh._clock_ns = clock_ns if clock_ns is not None else time.time_ns
+        fresh._monotonic_ns = time.monotonic_ns
+        fresh._public = {principal: Ed25519PublicKey.from_public_bytes(bytes.fromhex(key))
+                         for principal, key in trust.verification_roster}
+        fresh._keys = {}
+        fresh._qku = fresh._receiver = None
+        fresh._capability_owner = capability_owner
+        fresh._readers = WeakSet()
+        fresh._lock = RLock()
+        fresh._sources = {}
+        fresh._matched_owners = {}
+        fresh._contexts = LP08ResearchFixtureContextsV1(object(), object(), object(), object())
+        fresh._now_v1()
+        with fresh._database_v1(read_only=True) as reader:
+            fresh._require_enrollment_v1(reader)
+            for decision_ref, publication, context in source_bindings:
+                _native_require(type(context) is ComputationExecutionContextV1 and decision_ref not in fresh._sources,
+                                "LP08_INDEPENDENT_READER_SOURCE_SCOPE")
+                entry = fresh._source_entry_v1(publication)
+                reserve, body = fresh._read_v1(reader, "WORKFLOW_RESERVATION",
+                                               _lp08_ref_v1("WORKFLOW_RESERVATION", decision_ref))
+                _native_require(body["decision_ref"] == decision_ref and body["context_json"] == deterministic_json(context)
+                                and body["source_ref"] == entry[7].record_id and body["input_version"] == entry[11]
+                                and body["source_generation"] == entry[7].typed_payload.source_use_generation,
+                                "LP08_INDEPENDENT_READER_ORIGINAL_SOURCE_JOIN")
+                fresh._now_v1(reserve.expires_utc_ns)
+                fresh._sources[decision_ref] = (publication, body["source_ref"], context)
+        return fresh, fresh._contexts.reader
+
+    @contextmanager
+    def _pin_database_v1(self, *, provisioning=False):
+        import os
+        import stat
+        from ...service.owner_source_use_windows import _object_state_v1
+
+        native = _EvidenceBoundStoreV1._storage_pinning_api_v1()
+        _native_require(native.kernel.GetDriveTypeW(self._root.anchor) == 3
+                        and not self._root.anchor.startswith("\\") and ":" not in str(self._root)[2:],
+                        "LP08_FIXED_LOCAL_VOLUME")
+        paths = (*reversed(self._root.parents), self._root, self._database)
+        handles = []
+
+        def observe():
+            identity = tuple(
+                (volume, file_id.hex())
+                for handle, path, directory in handles
+                for volume, file_id, *_ in (_object_state_v1(native, handle, path, directory),)
+            )
+            _native_require(provisioning or identity == self._identity, "LP08_ORIGINAL_DATABASE_IDENTITY")
+            return identity
+
+        refusal = None
+        try:
+            for path in paths:
+                directory = path != self._database
+                state = os.lstat(path)
+                valid = stat.S_ISDIR(state.st_mode) if directory else stat.S_ISREG(state.st_mode) and state.st_nlink == 1
+                _native_require(valid and not getattr(state, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                                "LP08_ORIGINAL_STORAGE_OBJECT")
+                handle = _EvidenceBoundStoreV1._open_original_storage_object_v1(
+                    native, path, directory, lease_file=False,
+                )
+                handles.append((handle, path, directory))
+            observe()
+            yield self._database, observe
+        except BaseException as exc:
+            refusal = exc
+            raise
+        finally:
+            failed_closes = []
+            for handle, _, _ in reversed(handles):
+                try:
+                    if not native.kernel.CloseHandle(handle):
+                        failed_closes.append("FALSE_RETURN")
+                except BaseException as cleanup:
+                    failed_closes.append(type(cleanup).__name__)
+            if failed_closes:
+                detail = "LP08_STORAGE_HANDLE_CLOSE_UNPROVEN: " + ", ".join(failed_closes)
+                if refusal is None:
+                    raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, detail)
+                refusal.add_note(detail)
+
+    def _now_v1(self, expires=None):
+        now = self._clock_ns()
+        limit = min(self._expires, self._expires if expires is None else expires)
+        _native_require(self._current_authority == [self._generation, True]
+                        and type(now) is int and self._issued <= self._last <= now < limit,
+                        "LP08_AUTHORITY_CLOCK_EXPIRED_OR_REGRESSED")
+        self._last = now
+        return now
+
+    @staticmethod
+    def _signature_bytes_v1(payload):
+        return (("QTT:LP08:RESEARCH:" + payload.kind.value + ":V1\x00").encode("ascii") +
+                deterministic_json((payload.record_id, payload.issuer_principal, payload.enrollment_ref,
+                                    payload.observed_utc_ns, payload.expires_utc_ns, payload.body_json)).encode("utf-8"))
+
+    def _seal_v1(self, kind, ref, aggregate_ref, body, now, expires):
+        from dataclasses import replace
+        from .receipts import LP08ResearchControlReceiptRecordV1, LP08ResearchRecordKindV1
+
+        principal = self._ISSUER[kind]
+        draft = LP08ResearchControlReceiptRecordV1(ref, LP08ResearchRecordKindV1(kind), principal, self._enrollment,
+                                                  now, expires, deterministic_json(body), "0" * 128)
+        signature = self._keys[principal].sign(self._signature_bytes_v1(draft)).hex()
+        payload = replace(draft, signature_hex=signature)
+        stamp = _lp08_utc_v1(now)
+        return EconomicReceiptEventSpineV1(ref, EconomicRecordTypeV1.LP08_RESEARCH_CONTROL_V1, "1", principal,
+            principal, aggregate_ref, stamp, stamp, ref + "::CAUSE", ref + "::CORRELATION", ref + "::TRACE", "LP08",
+            0, aggregate_ref, 0, self._AUTHORITY, payload)
+
+    def _verify_spine_v1(self, spine):
+        from cryptography.exceptions import InvalidSignature
+        from .models import NO_EFFECTS_V1
+        from .receipts import LP08ResearchControlReceiptRecordV1
+
+        _native_require(type(spine) is EconomicReceiptEventSpineV1
+                        and spine.record_type is EconomicRecordTypeV1.LP08_RESEARCH_CONTROL_V1
+                        and type(spine.typed_payload) is LP08ResearchControlReceiptRecordV1,
+                        "LP08_EXACT_RESEARCH_SPINE")
+        payload = spine.typed_payload
+        stamp = _lp08_utc_v1(payload.observed_utc_ns)
+        _native_require(spine.record_id == payload.record_id and payload.enrollment_ref == self._enrollment
+                        and self._ISSUER[payload.kind.value] == payload.issuer_principal
+                        and spine.semantic_owner == spine.implementation_owner == payload.issuer_principal
+                        and spine.schema_version == "1" and spine.authority_class == self._AUTHORITY
+                        and spine.effective_at == spine.recorded_at == stamp and spine.no_effect_flags is NO_EFFECTS_V1,
+                        "LP08_RESEARCH_SIGNED_SPINE_JOIN")
+        try:
+            self._public[payload.issuer_principal].verify(
+                bytes.fromhex(payload.signature_hex), self._signature_bytes_v1(payload),
+            )
+        except InvalidSignature as error:
+            raise PersistenceContractError(ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE,
+                                           "LP08_RESEARCH_SIGNATURE_REJECTED") from error
+        return payload
+
+    def _read_v1(self, adapter, kind, ref, *, allow_missing=False):
+        from .models import NO_EFFECTS_V1
+        from .receipts import LP08ResearchControlReceiptRecordV1, LP08ResearchRecordKindV1
+        from .serialization import safe_json_loads
+
+        budget = self._receiver_charge_v1()
+        maximum = min(131072, budget[1]) if budget is not None else 131072
+        row = adapter._lp08_read_row_v1(self, ref, maximum, allow_missing=allow_missing)
+        if row is None:
+            return None
+        if budget is not None:
+            budget[1] -= row[4]
+        raw = row[5].decode("utf-8")
+        data = safe_json_loads(raw)
+        try:
+            member = dict(data["typed_payload"])
+            member["kind"] = LP08ResearchRecordKindV1(member["kind"])
+            data["typed_payload"] = LP08ResearchControlReceiptRecordV1(**member)
+            data["record_type"] = EconomicRecordTypeV1(data["record_type"])
+            _native_require(data["no_effect_flags"] == safe_json_loads(deterministic_json(NO_EFFECTS_V1)),
+                            "LP08_RESEARCH_NO_EFFECT_RECORD")
+            data["no_effect_flags"] = NO_EFFECTS_V1
+            spine = EconomicReceiptEventSpineV1(**data)
+        except (TypeError, KeyError, ValueError) as error:
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_CONFLICT, "LP08_RESEARCH_TYPED_READBACK") from error
+        payload = self._verify_spine_v1(spine)
+        _native_require(row[:4] == (ref, spine.effective_at.isoformat(), spine.recorded_at.isoformat(), spine.aggregate_id)
+                        and payload.kind.value == kind and deterministic_json(spine) == raw,
+                        "LP08_RESEARCH_ROW_MIRROR")
+        body = safe_json_loads(payload.body_json)
+        _native_require(type(body) is dict, "LP08_RESEARCH_BODY_OBJECT")
+        return payload, body
+
+    @contextmanager
+    def _database_v1(self, *, read_only):
+        from .sqlite_reference import SQLiteReferenceAdapterV1
+
+        _native_require(read_only or bool(self._keys), "LP08_RESEARCH_READBACK_CANNOT_WRITE")
+        with SQLiteReferenceAdapterV1._lp08_store_v1(self, read_only=read_only) as adapter:
+            yield adapter
+
+    def _claim_v1(self, adapter, transaction, key, body, now):
+        canonical = deterministic_json(body)
+        _native_require(len(canonical.encode("utf-8")) <= self._limits["canonical_request_utf8_bytes"],
+                        "LP08_RESEARCH_CANONICAL_BODY_BOUND")
+        claim = IdempotencyClaimReceiptV1(_lp08_ref_v1("CLAIM", key), key, self._AUTHORITY, canonical,
+                                         IdempotencyClaimStateV1.ACQUIRED, None, _lp08_utc_v1(now), None, None)
+        decision = adapter.acquire_idempotency_claim(transaction, claim)
+        if decision.outcome is IdempotencyOutcomeV1.CONFLICT_DIFFERENT_PAYLOAD:
+            raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_RESEARCH_MATERIAL_BODY_CONFLICT")
+        return decision
+
+    def _write_v1(self, kind, ref, aggregate, body, *, expires, current, material=None,
+                  key=None, secondary_key=None, companion=None, before_commit=None):
+        primary_key = key or ref
+        with self._lock:
+            now = self._now_v1(expires)
+            with self._database_v1(read_only=False) as writer:
+                transaction = writer.begin_transaction()
+                commit_attempted = False
+                try:
+                    current()
+                    if primary_key in self._unresolved_commits and writer.get_idempotency_result(primary_key) is None:
+                        raise PersistenceContractError(ReasonCode.EVIDENCE_COMMIT_AMBIGUOUS,
+                                                       "LP08 unresolved COMMIT requires original reconciliation")
+                    claim = self._claim_v1(writer, transaction, primary_key, body if material is None else material, now)
+                    secondary = None if secondary_key is None else self._claim_v1(
+                        writer, transaction, secondary_key, body if material is None else material, now,
+                    )
+                    if secondary is not None and secondary.outcome is not IdempotencyOutcomeV1.ACQUIRED:
+                        _native_require(secondary.outcome is IdempotencyOutcomeV1.REPLAYED_SAME_PAYLOAD
+                                        and secondary.original_result_ref == ref, "LP08_RESEARCH_EXTERNAL_CLAIM_JOIN")
+                    if claim.outcome is IdempotencyOutcomeV1.REPLAYED_SAME_PAYLOAD:
+                        _native_require(claim.original_result_ref == ref, "LP08_RESEARCH_RESULT_BINDING")
+                    else:
+                        _native_require(claim.outcome is IdempotencyOutcomeV1.ACQUIRED, "LP08_RESEARCH_COMMIT_UNRESOLVED")
+                        record = self._seal_v1(kind, ref, aggregate, body, now, expires)
+                        writer.insert_receipt_record(transaction, record)
+                        writer.bind_idempotency_result(transaction, claim.claim_ref, ref, _lp08_utc_v1(now))
+                        if companion is not None:
+                            member_ref, member_body = companion
+                            _native_require(kind == "SCAN_TERMINAL" and companion[0] == body["condition_memory_ref"],
+                                            "LP08_SCANNER_CONDITION_COMPANION_BINDING")
+                            member_claim = self._claim_v1(writer, transaction, member_ref, member_body, now)
+                            _native_require(member_claim.outcome is IdempotencyOutcomeV1.ACQUIRED,
+                                            "LP08_SCANNER_CONDITION_COMPANION_ALREADY_CONSUMED")
+                            member = self._seal_v1("SCAN_TERMINAL", member_ref, aggregate, member_body, now, expires)
+                            writer.insert_receipt_record(transaction, member)
+                            writer.bind_idempotency_result(transaction, member_claim.claim_ref, member_ref, _lp08_utc_v1(now))
+                    if secondary is not None and secondary.outcome is IdempotencyOutcomeV1.ACQUIRED:
+                        writer.bind_idempotency_result(transaction, secondary.claim_ref, ref, _lp08_utc_v1(now))
+                    if (claim.outcome is IdempotencyOutcomeV1.ACQUIRED
+                            or secondary is not None and secondary.outcome is IdempotencyOutcomeV1.ACQUIRED):
+                        current()
+                        if before_commit is not None:
+                            before_commit()
+                        self._now_v1(expires)
+                        writer._lp08_check_identity_v1()
+                        commit_attempted = True
+                        transaction.commit()
+                        current()
+                    else:
+                        transaction.rollback()
+                except BaseException:
+                    if transaction.is_active:
+                        transaction.rollback()
+                    elif commit_attempted:
+                        self._unresolved_commits.add(primary_key)
+                    raise
+            try:
+                current()
+                self._now_v1(expires)
+                with self._database_v1(read_only=True) as reader:
+                    result = self._read_v1(reader, kind, ref)
+                    if companion is not None:
+                        from .serialization import safe_json_loads
+
+                        _, member = self._read_v1(reader, "SCAN_TERMINAL", companion[0])
+                        _native_require(member == safe_json_loads(deterministic_json(companion[1])),
+                                        "LP08_SCANNER_ATOMIC_CONDITION_READBACK")
+                self._now_v1(expires)
+            except BaseException:
+                self._unresolved_commits.add(primary_key)
+                raise
+            self._unresolved_commits.discard(primary_key)
+            return result
+
+    def _bind_qku_v1(self, service):
+        from .service import QKUComputationControlPlaneV1
+
+        _native_require(type(service) is QKUComputationControlPlaneV1 and self._qku is None,
+                        "LP08_ORIGINAL_QKU_SERVICE")
+        self._qku = service
+        self._capability_owner = service.agent_capability_resolver
+
+    def _capability_binding_v1(self, bundle_ref, operation, principal, context_ref):
+        from hashlib import sha256
+        from .agent_policy import AgentCapabilityResolverV1
+        from .context import _native_utc_nanoseconds
+
+        resolver = self._capability_owner
+        _native_require(type(resolver) is AgentCapabilityResolverV1, "LP08_ORIGINAL_AGENT_CAPABILITY_OWNER")
+        now = self._now_v1()
+        expiry = resolver._require_current_launch_agent_invocation_v1(
+            capability_bundle_id=bundle_ref, principal_id=principal, operation_id=operation,
+            observed_at_utc=_lp08_utc_v1(now), context_ref=context_ref,
+        )
+        bundle = resolver._bundles[bundle_ref]
+        digest = sha256(deterministic_json(bundle).encode("utf-8")).hexdigest()
+        return dict(bundle_ref=bundle_ref, operation=operation, principal=principal, context_ref=context_ref,
+                    digest=digest, authority_expiry=_native_utc_nanoseconds(expiry.isoformat()))
+
+    def _current_capability_v1(self, retained):
+        original = self._capability_binding_v1(retained["bundle_ref"], retained["operation"], retained["principal"],
+                                               retained["context_ref"])
+        _native_require(original == retained, "LP08_AUTHORITY_ORIGINAL_CAPABILITY_CHANGED")
+
+    @contextmanager
+    def _receiver_read_budget_v1(self):
+        budget = [self._limits["sql_owner_reads_per_receiver_operation_max"],
+                  self._limits["upto_read_bytes_per_receiver_operation"]]
+        token = _LP08_RECEIVER_READS_V1.set(budget)
+        try:
+            yield
+        finally:
+            _LP08_RECEIVER_READS_V1.reset(token)
+
+    @staticmethod
+    def _receiver_charge_v1():
+        budget = _LP08_RECEIVER_READS_V1.get()
+        if budget is not None:
+            _native_require(min(budget) > 0, "LP08_RECEIVER_READ_BUDGET_EXHAUSTED")
+            budget[0] -= 1
+        return budget
+
+    def _receiver_result_ref_v1(self, adapter, claim):
+        budget = self._receiver_charge_v1()
+        ref = adapter.get_idempotency_result(claim)
+        if budget is not None and ref is not None:
+            budget[1] -= len(ref.encode("utf-8"))
+            _native_require(budget[1] >= 0, "LP08_RECEIVER_READ_BYTES_EXHAUSTED")
+        return ref
+
+    def _bind_svc_v1(self, service, context):
+        from ...service.pr169_svc1_resolvers import DashboardReadModelService
+
+        _native_require(type(service) is DashboardReadModelService, "LP08_ORIGINAL_SVC1_SERVICE")
+        with self._lock:
+            if context is self._contexts.receiver:
+                _native_require(self._receiver is None and bool(self._keys), "LP08_SVC1_RECEIVER_ALREADY_BOUND")
+                self._receiver = service
+            else:
+                _native_require(context is self._contexts.reader, "LP08_SVC1_READER_CONTEXT")
+                self._readers.add(service)
+
+    def _require_enrollment_v1(self, adapter):
+        enrollment, body = self._read_v1(adapter, "STORE_ENROLLMENT", self._enrollment)
+        _native_require(enrollment.observed_utc_ns == self._issued
+                        and enrollment.expires_utc_ns == self._expires
+                        and 0 < self._expires - self._issued <= self._limits["authority_enrollment_wall_ns"]
+                        and deterministic_json(body) == deterministic_json(dict(
+            profile_ref=self._profile_ref, generation=self._generation, roster=self._roster,
+            authority=self._AUTHORITY, identity=self._identity,
+        )), "LP08_ORIGINAL_ENROLLMENT_CHANGED")
+
+    def _source_entry_v1(self, publication):
+        from ..orderbook_event_state_snapshot.handoff import _require_public_publication_handle_v1
+        from .receipts import PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1
+
+        entry = _require_public_publication_handle_v1(publication=publication)
+        allowed = entry[1]._scope.permitted_consumer_ids
+        _native_require(entry[12] is False and PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1 in allowed
+                        and "FormulaExecutionContractV1::MATH-04" in allowed,
+                        "LP08_SELECTED_SYNTHETIC_SOURCE_RESEARCH_USE_REQUIRED")
+        return entry
+
+    @contextmanager
+    def _source_fence_v1(self, decision_ref, extra=()):
+        from contextlib import ExitStack
+        from .source_policy import _public_response_fence_v1
+
+        source = self._sources.get(decision_ref)
+        _native_require(source is not None, "LP08_ORIGINAL_SOURCE_LEASE_UNAVAILABLE")
+        publication, source_ref, context = source
+        entry = self._source_entry_v1(publication)
+        _native_require(entry[7].record_id == source_ref, "LP08_ORIGINAL_SOURCE_PUBLICATION_CHANGED")
+        with ExitStack() as leases:
+            fences = dict.fromkeys((entry[14], *extra))
+            for fence in fences:
+                leases.enter_context(_public_response_fence_v1(fence))
+            yield entry, context
+
+    def admit_research_intent_v1(self, *, publication, operation_context, proposed_specification,
+                                 origin_ref, hypothesis_id, expires_utc_ns, owner_context):
+        """Retain the fixture owner's bounded proposal and reserve its two local units once."""
+        from .models import ComputationExecutionContextV1, TypedValueRecordV1
+        from .context import _native_utc_nanoseconds
+        from .source_policy import _public_response_expiry_ns_v1
+
+        _native_require(owner_context is self._contexts.owner
+                        and type(operation_context) is ComputationExecutionContextV1
+                        and type(proposed_specification) is TypedValueRecordV1,
+                        "LP08_AUTHENTICATED_OWNER_DIRECTION_REQUIRED")
+        _native_ident(origin_ref)
+        _native_ident(hypothesis_id)
+        ctx = operation_context
+        entry = self._source_entry_v1(publication)
+        scope = ctx.scope
+        _native_require((scope.venue_scope_id, ctx.input_version, ctx.source_epoch_id) ==
+                        ("KALSHI_US_DCM_DIRECT", entry[11], entry[10])
+                        and tuple((pin.math_spec_id, pin.implementation_id) for pin in ctx.implementation_versions)
+                        == (("MATH-04", "MATH-04::1.1R1"),), "LP08_CERTIFIED_OWNER_THESIS_SCOPE")
+        market_states = tuple(state for state in entry[3].values()
+                              if state.instrument_id == scope.instrument_or_contract_scope_id)
+        _native_require(len(market_states) == 1 and market_states[0].state_id == scope.input_snapshot_id
+                        and market_states[0].market_id == scope.market_scope_id,
+                        "LP08_RESEARCH_BOOK_SCOPE")
+        t0 = _native_utc_nanoseconds(ctx.as_of.isoformat())
+        now = self._now_v1(expires_utc_ns)
+        generation = entry[7].typed_payload.source_use_generation
+        _native_require(entry[8] <= t0 <= now, "LP08_ORIGINAL_VALUATION_CUTOFF")
+        from .market_alpha_intelligence import ResearchCandidateKeyV1
+
+        candidate = ResearchCandidateKeyV1(
+            "STAGE_1_PREDICTION_MARKETS", scope.venue_scope_id, scope.event_scope_id,
+            scope.instrument_or_contract_scope_id, "YES_FULL_SPREAD", hypothesis_id, "1", "MATH-04", "MATH-04::1.1R1",
+        ).candidate_ref
+        source_ref = entry[7].record_id
+        decision = _lp08_ref_v1("DECISION", candidate, self._profile_ref, t0, entry[10], source_ref, entry[11], generation)
+        reservation = _lp08_ref_v1("WORKFLOW_RESERVATION", decision)
+        expires = min(expires_utc_ns, self._expires, _public_response_expiry_ns_v1(entry[14]))
+        context_json = deterministic_json(ctx)
+        body = dict(decision_ref=decision, candidate_ref=candidate, context_json=context_json,
+                    canonical_specification=deterministic_json(proposed_specification), value_cutoff=t0,
+                    policy_profile_ref=self._profile_ref, source_ref=source_ref, source_generation=generation,
+                    source_epoch=entry[10], input_version=entry[11], owner_origin=origin_ref,
+                    reserved=self._limits["compute_units_reserved"])
+        material = {name: value for name, value in body.items() if name != "owner_origin"}
+        with self._lock:
+            existing = self._sources.get(decision)
+            _native_require(existing is None or (existing[0] is publication and existing[2] == ctx),
+                            "LP08_RESEARCH_ORIGINAL_CONTEXT_CHANGED")
+            self._sources[decision] = (publication, source_ref, ctx)
+            with self._database_v1(read_only=True) as reader:
+                prior = self._read_v1(reader, "WORKFLOW_RESERVATION", reservation, allow_missing=True)
+            if prior is None:
+                self._write_v1("WORKFLOW_RESERVATION", reservation, decision, body, expires=expires,
+                               current=lambda: self._source_entry_v1(publication), material=material)
+                primary_origin = origin_ref
+            else:
+                original, intent = prior
+                if any(intent[field] != value for field, value in material.items()):
+                    raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_ORIGINAL_RESEARCH_MATERIAL_CHANGED")
+                expires = min(expires, original.expires_utc_ns)
+                primary_origin = intent["owner_origin"]
+            self._retain_lp08_workflow_origin_v1(
+                decision, candidate, publication, ctx, origin_ref, primary_origin, expires,
+            )
+        return decision
+
+    def _retain_lp08_workflow_origin_v1(
+        self, decision, candidate, publication, context, origin_ref, primary_origin, expires,
+    ):
+        def verify_intake():
+            with self._database_v1(read_only=True) as reader:
+                return self._verified_lp08_intake_origin_v1(reader, origin_ref, candidate, context.context_id)
+
+        primary = origin_ref == primary_origin
+        if primary:
+            author, evidence_ref = self._ISSUER["WORKFLOW_RESERVATION"], self._source_entry_v1(publication)[7].record_id
+        else:
+            intake_record, author = verify_intake()
+            evidence_ref = intake_record.record_id
+            expires = min(expires, intake_record.expires_utc_ns)
+
+        def current():
+            self._source_entry_v1(publication)
+            self._now_v1(expires)
+            if not primary:
+                original, current_author = verify_intake()
+                _native_require(original == intake_record and current_author == author, "LP08_SUPPLEMENTAL_ORIGIN_CHANGED")
+
+        ref = _lp08_ref_v1("ORIGIN_OBSERVED", decision, origin_ref)
+        with self._database_v1(read_only=True) as reader:
+            existing = self._read_v1(reader, "ORIGIN_OBSERVED", ref, allow_missing=True)
+            if existing is not None:
+                self._now_v1(existing[0].expires_utc_ns)
+                _native_require(existing[1]["decision_ref"] == decision and existing[1]["origin_ref"] == origin_ref
+                                and (primary or existing[1].get("original_evidence_ref") == evidence_ref),
+                                "LP08_ORIGINAL_ORIGIN_CHANGED")
+                current()
+                return
+            slot = next((index for index in range(0 if primary else 1, self._limits["origin_refs_per_decision"])
+                         if self._receiver_result_ref_v1(reader, _lp08_ref_v1("ORIGIN_SLOT", decision, index)) is None), None)
+        if slot is None or primary and slot != 0:
+            raise ContractValidationError(ReasonCode.BUDGET_EXCEEDED, "LP08 verified origin bound reached")
+        self._write_v1(
+            "ORIGIN_OBSERVED", ref, decision,
+            dict(decision_ref=decision, candidate_ref=candidate, origin_ref=origin_ref,
+                 origin_class="OWNER_DIRECTED" if primary else "AUTHENTICATED_ADDITIONAL_INTAKE",
+                 original_evidence_ref=evidence_ref, introduced_by_principal=author,
+                 current_profile_ref=self._profile_ref, origin_slot=slot),
+            expires=expires, current=current, secondary_key=_lp08_ref_v1("ORIGIN_SLOT", decision, slot),
+        )
+
+    def _verified_lp08_intake_origin_v1(self, reader, origin_ref, candidate_ref, context_ref):
+        from .implementation_registry import CURRENT_IMPLEMENTATION_REGISTRY
+        from .market_alpha_intelligence import ResearchCandidateKeyV1
+        from .serialization import safe_json_loads
+
+        _native_require(origin_ref.startswith("LP08_RESEARCH::SCAN_TERMINAL::"),
+                        "LP08_SUPPLEMENTAL_ORIGIN_REQUIRES_ORIGINAL_INTAKE")
+        record, intake = self._read_v1(reader, "SCAN_TERMINAL", origin_ref)
+        _native_require(set(intake) == {"submission", "candidate", "source_version", "original_evidence_ref",
+                                        "author", "reader", "author_binding"}, "LP08_SUPPLEMENTAL_ORIGINAL_INTAKE_SHAPE")
+        candidate = ResearchCandidateKeyV1(**safe_json_loads(intake["candidate"]))
+        submission = safe_json_loads(intake["submission"])
+        implementation = CURRENT_IMPLEMENTATION_REGISTRY.get(candidate.formula_identity_or_none)
+        _native_require(candidate.candidate_ref == candidate_ref and implementation is not None
+                        and submission["kind"] == "FORMULA" and submission["component_id"] == candidate.formula_identity_or_none
+                        and submission["component_version"] == intake["source_version"] == implementation.contract.specification_version
+                        and submission["original_evidence_ref"] == intake["original_evidence_ref"]
+                        and intake["reader"]["principal"] == "commander_agent"
+                        and intake["reader"]["context_ref"] == context_ref
+                        and intake["author_binding"] is not None and intake["author_binding"]["context_ref"] == context_ref
+                        and intake["author_binding"]["principal"] == intake["author"] != intake["reader"]["principal"],
+                        "LP08_SUPPLEMENTAL_ORIGIN_REQUIRES_SEPARATE_AUTHOR")
+        self._now_v1(record.expires_utc_ns)
+        self._current_capability_v1(intake["reader"])
+        self._current_capability_v1(intake["author_binding"])
+        for binding in (intake["reader"], intake["author_binding"]):
+            bundle = self._capability_owner._bundles[binding["bundle_ref"]]
+            _native_require(bundle.task_envelope.get("candidate_scope_ref") == "TradePlanCandidateV1::" + candidate_ref,
+                            "LP08_SUPPLEMENTAL_ORIGIN_AUTHORITY_SCOPE")
+        return record, intake["author"]
+
+    def _require_lp08_workflow_origin_v1(self, reader, intent, context_ref, origin_ref):
+        decision = intent["decision_ref"]
+        ref = _lp08_ref_v1("ORIGIN_OBSERVED", decision, origin_ref)
+        receipt, body = self._read_v1(reader, "ORIGIN_OBSERVED", ref)
+        primary = origin_ref == intent["owner_origin"]
+        expires = receipt.expires_utc_ns
+        _native_require(body["decision_ref"] == decision and body["origin_ref"] == origin_ref, "LP08_ORIGINAL_ORIGIN_JOIN")
+        if primary and set(body) == {"decision_ref", "origin_ref"}:
+            self._now_v1(expires)
+            return expires
+        slot = body.get("origin_slot")
+        _native_require(set(body) == {"decision_ref", "candidate_ref", "origin_ref", "origin_class",
+                                      "original_evidence_ref", "introduced_by_principal", "current_profile_ref", "origin_slot"}
+                        and body["candidate_ref"] == intent["candidate_ref"] and body["current_profile_ref"] == self._profile_ref
+                        and type(slot) is int and 0 <= slot < self._limits["origin_refs_per_decision"]
+                        and (slot == 0) is primary
+                        and self._receiver_result_ref_v1(reader, _lp08_ref_v1("ORIGIN_SLOT", decision, slot)) == ref,
+                        "LP08_ORIGINAL_ORIGIN_SLOT_JOIN")
+        if primary:
+            _native_require(body["origin_class"] == "OWNER_DIRECTED"
+                            and body["original_evidence_ref"] == intent["source_ref"]
+                            and body["introduced_by_principal"] == self._ISSUER["WORKFLOW_RESERVATION"],
+                            "LP08_ORIGINAL_PROPOSAL_ORIGIN_AUTHORITY")
+        else:
+            original, author = self._verified_lp08_intake_origin_v1(reader, origin_ref, intent["candidate_ref"], context_ref)
+            _native_require(body["origin_class"] == "AUTHENTICATED_ADDITIONAL_INTAKE"
+                            and body["original_evidence_ref"] == original.record_id and body["introduced_by_principal"] == author,
+                            "LP08_SUPPLEMENTAL_ORIGIN_CHANGED")
+            expires = min(expires, original.expires_utc_ns)
+        self._now_v1(expires)
+        return expires
+
+    def _bind_lp08_proposal_transport_v1(
+        self, request, admission, operator, operation_key, claim_ref, terminal, retained, origin_refs, expires, current,
+    ):
+        from dataclasses import replace
+
+        original_operator = retained["op11_binding"]
+        original_origins = tuple(retained["origin_refs"])
+        original_request = retained.get("op11_request_id")
+        self._current_capability_v1(original_operator)
+        if claim_ref == terminal:
+            if (
+                operator != original_operator or admission.decision_id != retained["op11_authority"]
+                or (original_request is not None and request.request_id != original_request)
+                or origin_refs != original_origins
+            ):
+                raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_ORIGINAL_PROPOSAL_TRANSPORT_CHANGED")
+            return
+        if retained["delivery_ref"] is None or original_request is None or request.request_id == original_request:
+            raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_SUPPLEMENTAL_TRANSPORT_SCOPE")
+        bundles = self._capability_owner._bundles
+        original_bundle = bundles[original_operator["bundle_ref"]]
+        alternate_bundle = bundles[operator["bundle_ref"]]
+        alternate_scope = dict(alternate_bundle.task_envelope)
+        alternate_scope["idempotency_key"] = original_bundle.task_envelope["idempotency_key"]
+        if replace(alternate_bundle, bundle_id=original_bundle.bundle_id, task_envelope=alternate_scope) != original_bundle:
+            raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_SUPPLEMENTAL_TRANSPORT_AUTHORITY_CHANGED")
+
+        decision = retained["decision_ref"]
+        origin = next((ref for ref in origin_refs if ref not in original_origins), origin_refs[0])
+        alias = _lp08_ref_v1("ORIGIN_OBSERVED", decision, "OP11_TRANSPORT", origin)
+        transport = dict(decision_ref=decision, candidate_ref=retained["candidate_ref"], terminal_ref=terminal,
+                         origin_class="OP11_TRANSPORT", alias_origin_ref=origin, origin_refs=origin_refs,
+                         request_id=request.request_id, operation_key=operation_key, operator=operator,
+                         authority_ref=admission.decision_id)
+        with self._database_v1(read_only=True) as reader:
+            prior = self._read_v1(reader, "ORIGIN_OBSERVED", alias, allow_missing=True)
+        if prior is not None:
+            self._now_v1(prior[0].expires_utc_ns)
+            if claim_ref != alias or deterministic_json(prior[1]) != deterministic_json(transport):
+                raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_ORIGIN_TRANSPORT_ALREADY_BOUND")
+            self._unresolved_commits.discard(alias)
+            return
+        if claim_ref is not None:
+            raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_TRANSPORT_BOUND_TO_DIFFERENT_ORIGINAL")
+        self._write_v1("ORIGIN_OBSERVED", alias, decision, transport, current=current, expires=expires,
+                       secondary_key=operation_key)
+
+    def _result_values_v1(self, adapter, decision_ref, result_ref):
+        reserve, intent = self._read_v1(adapter, "WORKFLOW_RESERVATION",
+                                       _lp08_ref_v1("WORKFLOW_RESERVATION", decision_ref))
+        result, body = self._read_v1(adapter, "OP05_RESULT", result_ref)
+        matched = self._verify_producer_result_v1(decision_ref, reserve, intent, result, body)
+        return reserve, intent, result, body, matched
+
+    def _verify_producer_result_v1(self, decision_ref, reserve, intent, result, body):
+        timing = body.get("precompute_timing")
+        _native_require(body["decision_ref"] == decision_ref == intent["decision_ref"]
+                        and body["reservation_ref"] == reserve.record_id
+                        and body["source_ref"] == intent["source_ref"]
+                        and body["input_version"] == intent["input_version"]
+                        and type(timing) is dict and body["precompute_lock_ref"] != body["input_lock_ref"]
+                        and body["valuation_cutoff"] == intent["value_cutoff"] <= timing["prior_method_issued_ns"]
+                        <= timing["prior_method_available_ns"] <= timing["gate_evaluated_ns"]
+                        and intent["value_cutoff"] <= timing["economic_evaluated_ns"] <= timing["economic_available_ns"]
+                        <= timing["gate_evaluated_ns"] < result.observed_utc_ns < timing["eligibility_expires_ns"]
+                        and timing["eligibility_expires_ns"] == result.expires_utc_ns,
+                        "LP08_ORIGINAL_PRODUCER_RESULT_JOIN")
+        self._now_v1(min(reserve.expires_utc_ns, result.expires_utc_ns))
+        self._current_capability_v1(body["producer_binding"])
+        return self._require_lp08_match_material_v1(decision_ref, body["matched_ancestry"])
+
+    @staticmethod
+    def _component_route_v1(request):
+        return (request.request_id, request.idempotency_key, request.capability_bundle_id,
+                request.principal_id, request.operation_name, request.context.context_id)
+
+    def bind_component_request_v1(self, decision_ref, request, *, owner_context):
+        from .models import ComputeComponentRequestV1
+
+        _native_require(owner_context is self._contexts.owner and type(request) is ComputeComponentRequestV1
+                        and request.operation_name == "compute_component" and request.principal_id == "research_agent"
+                        and request.component_id == "MATH-04", "LP08_OWNER_BOUND_OP05_REQUEST_REQUIRED")
+        with self._lock, self._source_fence_v1(decision_ref) as (_, context):
+            _native_require(request.context == context, "LP08_OWNER_BOUND_OP05_CONTEXT")
+            key = self._component_route_v1(request)
+            previous = self._compute_routes.setdefault(key, decision_ref)
+            _native_require(previous == decision_ref, "LP08_OWNER_BOUND_OP05_ROUTE_CHANGED")
+
+    def _component_decision_v1(self, service, request):
+        from .models import ComputeComponentRequestV1
+
+        _native_require(service is self._qku, "LP08_ORIGINAL_QKU_SERVICE")
+        if type(request) is ComputeComponentRequestV1:
+            with self._lock:
+                return self._compute_routes.get(self._component_route_v1(request))
+        return None
+
+    def _require_lp08_compute_scope_v1(self, decision_ref, request):
+        binding = self._capability_binding_v1(
+            request.capability_bundle_id, "compute_component", request.principal_id, request.context.context_id,
+        )
+        with self._lock, self._database_v1(read_only=True) as reader:
+            _, intent = self._read_v1(reader, "WORKFLOW_RESERVATION", _lp08_ref_v1("WORKFLOW_RESERVATION", decision_ref))
+            task = self._capability_owner._bundles[binding["bundle_ref"]].task_envelope
+            _native_require(request.principal_id == "research_agent"
+                            and intent["context_json"] == deterministic_json(request.context)
+                            and task.get("candidate_scope_ref") == "TradePlanCandidateV1::" + intent["candidate_ref"],
+                            "LP08_ORIGINAL_MATCHED_COMPUTE_SCOPE")
+
+    def bind_lp08_matched_case_v1(
+        self, decision_ref, *, method_binding, economics_owner, economics_receipt_ref, venue_owner, owner_context,
+    ):
+        from ...agents.pr169_agent_orch1_resolvers import _export_lp08_prior_method_review_v1
+
+        _native_require(owner_context is self._contexts.owner and self._qku is not None
+                        and self._qku.selected_venue_policy_owner is venue_owner,
+                        "LP08_CURRENT_MATCHED_CASE_OWNER")
+        review_ref, canonical_body, signature_hex = _export_lp08_prior_method_review_v1(method_binding)
+        self._bind_lp08_original_match_v1(
+            decision_ref, _LP08MatchedOwnersV1(method_binding, economics_owner, economics_receipt_ref, venue_owner),
+            prior=(review_ref, canonical_body, signature_hex),
+        )
+
+    def bind_lp08_matched_reader_v1(
+        self, decision_ref, *, method_binding, economics_owner, economics_receipt_ref, venue_owner, reader_context,
+    ):
+        _native_require(reader_context is self._contexts.reader and not self._keys and self._qku is None,
+                        "LP08_INDEPENDENT_MATCHED_READER_CONTEXT")
+        self._bind_lp08_original_match_v1(
+            decision_ref, _LP08MatchedOwnersV1(method_binding, economics_owner, economics_receipt_ref, venue_owner),
+        )
+
+    def _bind_lp08_original_match_v1(self, decision_ref, owners, *, prior=None):
+        from .agent_policy import SelectedVenuePolicyOwnerV2
+        from .portfolio_economics import _LP06ResearchNoTradeOwnerV1
+
+        _native_ident(owners.economic_receipt_ref)
+        with self._lock, self._source_fence_v1(decision_ref):
+            _native_require(type(owners.venue) is SelectedVenuePolicyOwnerV2
+                            and type(owners.economics) is _LP06ResearchNoTradeOwnerV1
+                            and not self._matched_owners,
+                            "LP08_ONE_ORIGINAL_MATCHED_CASE")
+            if prior is not None:
+                self._retain_lp08_prior_method_review_v1(decision_ref, *prior)
+            self._matched_owners[decision_ref] = owners
+
+    def _retain_lp08_prior_method_review_v1(self, decision_ref, review_ref, canonical_body, signature_hex):
+        from .serialization import safe_json_loads
+
+        _native_ident(review_ref)
+        _native_require(type(canonical_body) is str and type(signature_hex) is str
+                        and len(canonical_body.encode("utf-8")) < 12_288 and len(signature_hex) == 128
+                        and deterministic_json(safe_json_loads(canonical_body)) == canonical_body,
+                        "LP08_ORIGINAL_PRIOR_REVIEW_ENCODING")
+        with self._lock, self._source_fence_v1(decision_ref) as (source, _):
+            with self._database_v1(read_only=True) as reader:
+                reserve, _ = self._read_v1(reader, "WORKFLOW_RESERVATION", _lp08_ref_v1("WORKFLOW_RESERVATION", decision_ref))
+            self._write_v1(
+                "PRIOR_METHOD_VALIDATION", _lp08_ref_v1("PRIOR_METHOD_VALIDATION", decision_ref), decision_ref,
+                dict(decision_ref=decision_ref, review_ref=review_ref, canonical_body=canonical_body, signature_hex=signature_hex),
+                expires=reserve.expires_utc_ns, current=lambda: self._source_entry_v1(source[0]),
+            )
+
+    def _read_lp08_prior_method_review_v1(self, decision_ref):
+        with self._database_v1(read_only=True) as reader:
+            record, body = self._read_v1(
+                reader, "PRIOR_METHOD_VALIDATION", _lp08_ref_v1("PRIOR_METHOD_VALIDATION", decision_ref),
+            )
+            self._now_v1(record.expires_utc_ns)
+            _native_require(set(body) == {"decision_ref", "review_ref", "canonical_body", "signature_hex"}
+                            and body["decision_ref"] == decision_ref, "LP08_ORIGINAL_PRIOR_REVIEW_JOIN")
+            return body["review_ref"], body["canonical_body"], body["signature_hex"], record.observed_utc_ns
+
+    def _read_lp08_match_v1(self, decision_ref, *, strict=False):
+        owners = self._matched_owners.get(decision_ref)
+        if owners is None:
+            if strict:
+                raise ContractValidationError(ReasonCode.INPUT_OWNER_MISSING, "LP08 matched owner composition is absent")
+            return None
+        from ...agents.pr169_agent_orch1_resolvers import _read_lp08_market_method_binding_v1
+        from .errors import ComputationControlPlaneError
+        from .input_resolver import _resolve_lp08_offline_market_subject_v1
+        from .portfolio_economics import LP06_LP08_COMPUTE_AUDIENCE_V1
+        from .source_policy import _public_response_expiry_ns_v1, _read_lp08_selected_venue_use_v1
+        with self._source_fence_v1(decision_ref) as (entry, context):
+            subject = _resolve_lp08_offline_market_subject_v1(entry[0], context=context)
+            expiry = min(self._expires, _public_response_expiry_ns_v1(entry[14]))
+        now = self._now_v1(expiry)
+        failures = []
+        method = economics = None
+        try:
+            prior = self._read_lp08_prior_method_review_v1(decision_ref)
+            now = self._now_v1(expiry)
+            method = _read_lp08_market_method_binding_v1(
+                owners.method, subject=subject, observed_at_ns=now, prior_original=prior,
+            )
+            _native_require(method.subject_ref == subject.subject_ref
+                            and method.issued_utc_ns <= method.available_utc_ns <= now < method.expires_utc_ns,
+                            "LP08_CURRENT_PRIOR_METHOD")
+        except ComputationControlPlaneError as error:
+            method = None
+            failures.append(error.reason_code.value)
+        try:
+            economics = owners.economics._require_current_lp08_kernel_v1(
+                receipt_ref=owners.economic_receipt_ref, subject=subject, context=context,
+                consumer_ref=LP06_LP08_COMPUTE_AUDIENCE_V1,
+            )
+            now = self._now_v1(expiry)
+            _native_require(economics.evaluation_utc_ns <= economics.available_utc_ns <= now < economics.expires_utc_ns
+                            and set(economics.owner_input_refs) == {"AP2-G09", "AP2-G10", "AP2-G11"}
+                            and all(economics.owner_input_refs.values()),
+                            "LP08_CURRENT_EXACT_ECONOMIC_OWNER")
+        except ComputationControlPlaneError as error:
+            economics = None
+            failures.append(error.reason_code.value)
+        venue = owners.venue
+        venue_use = None
+        try:
+            venue_use = _read_lp08_selected_venue_use_v1(
+                venue, publication=entry[0], context=context, subject=subject, observed_at_ns=now,
+            )
+            expiry = min(expiry, venue_use.expires_utc_ns)
+        except ComputationControlPlaneError as error:
+            venue = None
+            failures.append(error.reason_code.value)
+        if method is not None:
+            expiry = min(expiry, method.expires_utc_ns)
+        if economics is not None:
+            expiry = min(expiry, economics.expires_utc_ns)
+        if strict and failures:
+            raise ContractValidationError(ReasonCode.INPUT_OWNER_MISSING, "LP08 original matched ancestry is unavailable")
+        observed = self._now_v1(expiry)
+        return _LP08MatchedReadV1(subject, method, economics, venue, venue_use, tuple(dict.fromkeys(failures)), observed, expiry)
+
+    def _require_lp08_match_material_v1(self, decision_ref, material):
+        current = self._read_lp08_match_v1(decision_ref, strict=True)
+        _native_require(current.material_v1() == material, "LP08_MATCHED_ANCESTRY_CHANGED")
+        return current
+
+    def _recheck_lp08_match_v1(self, decision_ref, matched, *, validate_parents=False):
+        from ...agents.pr169_agent_orch1_resolvers import _read_lp08_market_method_binding_v1
+        from .input_resolver import _resolve_lp08_offline_market_subject_v1
+        from .source_policy import _read_lp08_selected_venue_use_v1
+
+        owners = self._matched_owners.get(decision_ref)
+        _native_require(owners is not None and owners.venue is matched.venue
+                        and owners.economic_receipt_ref == matched.economics.receipt_ref,
+                        "LP08_MATCHED_OWNER_COMPOSITION_CHANGED")
+        with self._source_fence_v1(decision_ref) as (entry, context):
+            subject = _resolve_lp08_offline_market_subject_v1(entry[0], context=context)
+            _native_require(subject == matched.subject, "LP08_MATCHED_SUBJECT_CHANGED")
+        prior = self._read_lp08_prior_method_review_v1(decision_ref)
+        observed = self._now_v1(matched.expires_ns)
+        method = _read_lp08_market_method_binding_v1(
+            owners.method, subject=subject, observed_at_ns=observed, prior_original=prior,
+        )
+        _native_require(method == matched.method, "LP08_CURRENT_PRIOR_METHOD_CHANGED")
+        venue_use = _read_lp08_selected_venue_use_v1(
+            owners.venue, publication=entry[0], context=context, subject=subject, observed_at_ns=observed,
+        )
+        _native_require(venue_use == matched.venue_use, "LP08_SELECTED_VENUE_EXACT_USE_CHANGED")
+        matched.economics.original_current_check(validate_parents=validate_parents)
+        self._now_v1(matched.expires_ns)
+
+    def _require_lp08_match_resident_v1(self, decision_ref, matched):
+        owner = self._matched_owners.get(decision_ref)
+        _native_require(owner is not None and owner.venue is matched.venue
+                        and owner.economic_receipt_ref == matched.economics.receipt_ref,
+                        "LP08_MATCHED_OWNER_COMPOSITION_CHANGED")
+        owner.economics._now_v1(matched.expires_ns)
+        self._now_v1(matched.expires_ns)
+
+    def _lp08_match_policy_evidence_v1(self, matched, context, admission, profile, *, record=False):
+        from .agent_policy import (
+            AP2_GATE_OWNERS_V2, AgentPolicyEvidenceViewV2, AgentPolicyGateOwnerEvidenceV2,
+            GateApplicabilityProofV2, _bind_agent_predecessor_evidence_v2, _operation_profile_gate_proofs_v2,
+        )
+        from .context import _native_utc_nanoseconds
+        from .errors import ComputationControlPlaneError
+
+        cutoff = matched.subject.valuation_cutoff_ns
+        gates = []
+        failures = matched.failures
+        proofs = _operation_profile_gate_proofs_v2(admission, context, profile)
+
+        def gate(gate_id, evaluated_ns, available_ns, expires_ns, refs):
+            gates.append(AgentPolicyGateOwnerEvidenceV2(
+                gate_id, AP2_GATE_OWNERS_V2[gate_id], context.context_id, context.input_lock_id,
+                _lp08_utc_v1(evaluated_ns), _lp08_utc_v1(available_ns), _lp08_utc_v1(expires_ns),
+                context.policy_revocation_epoch, tuple(dict.fromkeys(refs)), True,
+            ))
+
+        gate("AP2-G05", cutoff, cutoff, matched.expires_ns, matched.subject.source_refs)
+        predecessors = ()
+        if matched.venue is not None:
+            try:
+                predecessors = (matched.venue.read_policy_predecessor_v2(
+                    context, instrument_ref=matched.subject.instrument_ref,
+                ),)
+                selected, = _bind_agent_predecessor_evidence_v2(predecessors, context, context.evaluated_at_utc)
+                if selected.evidence_state == "VALIDATED_NO_EFFECT" and matched.venue_use is not None:
+                    venue_use = matched.venue_use
+                    gate("AP2-G06", _native_utc_nanoseconds(selected.evaluated_at_utc.isoformat()),
+                         max(_native_utc_nanoseconds(selected.evaluated_at_utc.isoformat()), venue_use.available_utc_ns),
+                         min(_native_utc_nanoseconds(selected.valid_until_utc.isoformat()), venue_use.expires_utc_ns),
+                         (selected.producer_root_ref, selected.producer_receipt_ref, *selected.validation_receipt_refs,
+                          venue_use.receipt_ref, venue_use.metadata_ref, *venue_use.original_source_refs))
+            except ComputationControlPlaneError as error:
+                failures = tuple(dict.fromkeys((*failures, error.reason_code.value)))
+        if matched.method is not None:
+            method = matched.method
+            gate("AP2-G07", method.issued_utc_ns, method.available_utc_ns, method.expires_utc_ns,
+                 (method.registration_ref, method.validation_ref))
+        if matched.economics is not None:
+            economic = matched.economics
+            for gate_id, refs in economic.owner_input_refs.items():
+                gate(gate_id, economic.evaluation_utc_ns, economic.available_utc_ns,
+                     economic.expires_utc_ns, refs)
+            gate("AP2-G12", economic.evaluation_utc_ns, economic.available_utc_ns, economic.expires_utc_ns,
+                 (economic.receipt_ref, *economic.evidence_refs))
+            if not record:
+                proofs = (*proofs, GateApplicabilityProofV2(
+                    _lp08_ref_v1("MATCH_NO_COMMAND", matched.subject.subject_ref, economic.receipt_ref, admission.decision_id),
+                    context.operation_profile_ref, "AP2-G08", "NOT_APPLICABLE_WITH_PROOF",
+                    "CURRENT_OPERATION_PROFILE_OWNER", context.context_id,
+                    (context.operation_profile_ref, admission.decision_id, economic.receipt_ref),
+                    context.valid_until_utc, context.policy_revocation_epoch,
+                ))
+        return AgentPolicyEvidenceViewV2(
+            predecessors=predecessors, gate_evidence=tuple(gates), inapplicability_proofs=proofs,
+            material_dependencies=() if record else ("accounting_material", "custody_material", "risk_material"),
+            blocking_reason_codes=failures,
+            restrictive_controls=("KEEP_RESERVATIONS", "KEEP_OBLIGATIONS", "NO_NEW_EXPOSURE"),
+        )
+
+    def _component_lease_v1(
+        self, service, request, admission, resolved, dependencies, decision, *, matched, precompute_lock, started_ns,
+    ):
+        """Hold one exact local attempt until its native result and claim commit together."""
+        from dataclasses import asdict
+        from ..pr168_rp5e_stack_generator.stack_generator import (
+            ResearchRecipeCandidateV1, _select_research_recipe_v1,
+        )
+        from .parameter_policy import MarketAlphaStageProfileV1
+        from .agent_policy import AgentCapabilityResolverV1
+        from .input_resolver import _require_lp08_resolved_spread_v1
+
+        _native_require(service is self._qku and admission.eligible
+                        and type(service.agent_capability_resolver) is AgentCapabilityResolverV1
+                        and admission.principal_id == "research_agent" == admission.current_agent_id
+                        and admission.operation_id == "compute_component" and request.component_id == "MATH-04",
+                        "LP08_EXACT_OP05_AUTHORITY")
+        binding = self._capability_binding_v1(request.capability_bundle_id, "compute_component", "research_agent",
+                                               request.context.context_id)
+        ancestry = matched.material_v1()
+        self._recheck_lp08_match_v1(decision, matched)
+        with self._lock, self._source_fence_v1(decision, tuple(fence for _, fence in dependencies)) as (entry, context):
+            _native_require(request.context == context and dependencies
+                            and any(owner_entry[0] is entry[0] for owner_entry, _ in dependencies),
+                            "LP08_ORIGINAL_OP05_INPUT_AUTHORITY")
+            _require_lp08_resolved_spread_v1(matched.subject, publication=entry[0], context=context, resolved=resolved)
+            with self._database_v1(read_only=True) as writer:
+                self._require_enrollment_v1(writer)
+                reserve, intent = self._read_v1(writer, "WORKFLOW_RESERVATION",
+                                               _lp08_ref_v1("WORKFLOW_RESERVATION", decision))
+                expires = min(reserve.expires_utc_ns, binding["authority_expiry"], matched.expires_ns)
+                now = self._now_v1(expires)
+                _native_require(reserve.observed_utc_ns <= now
+                                and intent["context_json"] == deterministic_json(request.context),
+                                "LP08_OP05_RESERVATION_CONTEXT")
+                ordered_values = tuple((item.input_name, item.value, item.binding_id, item.packet_id, item.producer_receipt_id)
+                                       for item in resolved.inputs)
+                lock = _lp08_ref_v1("LOCK", decision, intent["context_json"], ordered_values, intent["source_ref"],
+                                    intent["source_generation"], admission.decision_id, precompute_lock, ancestry,
+                                    "MATH-04::1.1R1", request.expected_output_schema_ref)
+                selector_profile = MarketAlphaStageProfileV1(
+                    self._profile_ref, self._generation, "STAGE_1_PREDICTION_MARKETS", (context.scope.venue_scope_id,),
+                    ("owner_directed", "venue_native"), self._limits["registered_components_per_decision"],
+                    self._limits["registered_components_per_decision"], _lp08_utc_v1(self._issued),
+                    _lp08_utc_v1(expires), self._limits["active_local_processing_elapsed_ns"],
+                    context.scope.market_scope_id,
+                )
+                retained = ResearchRecipeCandidateV1(
+                    "MATH-04", "1.1R1", "MARKET_SPREAD", lock, intent["source_ref"],
+                )
+                recipe = _select_research_recipe_v1(
+                    (retained,), profile=selector_profile, context=context, input_lock_ref=lock,
+                    owner_registry=service.owner_registry, policy_priorities=((retained.component_key, 1),),
+                )
+                if recipe.selected != (retained.component_key,):
+                    raise ContractValidationError(ReasonCode.NO_APPLICABLE_STACK, "LP08 owner thesis recipe lacks current readiness")
+                result_ref = _lp08_ref_v1("OP05_RESULT", decision, lock, "MATH-04::1.1R1")
+                material = dict(decision_ref=decision, input_lock_ref=lock, producer_decision_ref=admission.decision_id,
+                                producer_binding=binding,
+                                ordered_values=ordered_values, input_version=intent["input_version"],
+                                source_ref=intent["source_ref"], source_generation=intent["source_generation"],
+                                valuation_cutoff=intent["value_cutoff"], reservation_ref=reserve.record_id,
+                                implementation_id="MATH-04::1.1R1", output_schema=request.expected_output_schema_ref,
+                                receipt_refs=resolved.receipt_refs, generation_recipe=asdict(recipe),
+                                matched_ancestry=ancestry, precompute_lock_ref=precompute_lock)
+                claim_key = _lp08_ref_v1("OP05_CLAIM", decision)
+                existing = self._receiver_result_ref_v1(writer, claim_key)
+                if existing is not None:
+                    if existing != result_ref:
+                        raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_OP05_CLAIM_JOIN")
+                    original, body = self._read_v1(writer, "OP05_RESULT", result_ref)
+                    self._verify_producer_result_v1(decision, reserve, intent, original, body)
+                    _native_require(all(deterministic_json(body[key]) == deterministic_json(value)
+                                        for key, value in material.items()), "LP08_ORIGINAL_OP05_MATERIAL_CHANGED")
+                    return result_ref, body["output_value"], None
+                if claim_key in self._unresolved_commits:
+                    raise PersistenceContractError(ReasonCode.EVIDENCE_COMMIT_AMBIGUOUS, "LP08_OP05_COMMIT_UNRESOLVED")
+                _native_require(all(active[4]["decision_ref"] != decision for active in self._compute_attempts.values()),
+                                "LP08_OP05_ATTEMPT_ACTIVE")
+            attempt = object()
+            timing = dict(
+                gate_evaluated_ns=matched.observed_ns, eligibility_expires_ns=expires,
+                prior_method_issued_ns=matched.method.issued_utc_ns, prior_method_available_ns=matched.method.available_utc_ns,
+                economic_evaluated_ns=matched.economics.evaluation_utc_ns, economic_available_ns=matched.economics.available_utc_ns,
+            )
+            self._compute_attempts[id(attempt)] = (attempt, service, result_ref, claim_key, material,
+                                                   expires, tuple(fence for _, fence in dependencies), timing, started_ns, matched)
+            return result_ref, None, attempt
+
+    def _require_lp08_compute_elapsed_v1(self, started_ns):
+        from .latency_policy import local_duration_now_ns
+
+        duration = local_duration_now_ns() - started_ns
+        if not 0 <= duration < self._limits["active_local_processing_elapsed_ns"]:
+            raise ContractValidationError(ReasonCode.DEADLINE_EXCEEDED, "LP08 matched compute processing interval expired")
+        return duration
+
+    def _abandon_component_v1(self, attempt):
+        with self._lock:
+            self._compute_attempts.pop(id(attempt), None)
+
+    def _complete_component_v1(self, service, attempt, value, frozen_output):
+        from decimal import Decimal
+
+        with self._lock:
+            active = self._compute_attempts.pop(id(attempt), None)
+            _native_require(active is not None and active[0] is attempt and active[1] is service is self._qku
+                            and type(value) is Decimal and value.is_finite() and value >= 0
+                            and frozen_output.implementation_id == "MATH-04::1.1R1"
+                            and frozen_output.value == value, "LP08_ORIGINAL_OP05_RESULT_REQUIRED")
+            _, _, ref, claim_key, material, expires, fences, timing, started_ns, matched = active
+            decision = material["decision_ref"]
+            body = dict(material, output_value=str(value), output_unit="USD_PER_CONTRACT",
+                        output_basis="YES_ASK_MINUS_BID_SAME_CONTIGUOUS_BOOK",
+                        output_schema_version=frozen_output.output_schema_version, compute_units=1,
+                        precompute_timing=dict(timing, processing_elapsed_ns=self._require_lp08_compute_elapsed_v1(started_ns)))
+
+            def verify_current(*, validate_parents=False):
+                self._recheck_lp08_match_v1(decision, matched, validate_parents=validate_parents)
+                self._require_lp08_compute_elapsed_v1(started_ns)
+                self._current_capability_v1(material["producer_binding"])
+                _native_require(self._now_v1(expires) > timing["gate_evaluated_ns"], "LP08_OP05_CLOCK_LADDER")
+
+            with self._source_fence_v1(decision, fences):
+                pass
+            verify_current()
+            self._write_v1("OP05_RESULT", ref, decision, body, expires=expires, current=verify_current,
+                           material=material, key=claim_key,
+                           before_commit=lambda: verify_current(validate_parents=True))
+            return ref
+
+    def record_independent_challenge_v1(self, *, decision_ref, producer_result_ref, capability_bundle_id, reviewer_context):
+        """Resolve current reviewer authority and reconstruct the exact same-lock output."""
+        from .agent_policy import AgentCapabilityResolverV1
+        from .context import ComputationContextKeyV1
+        from .evidence import IndependentReviewAuthorityRequestV1
+
+        _native_require(reviewer_context is self._contexts.reviewer and self._qku is not None
+                        and type(self._qku.agent_capability_resolver) is AgentCapabilityResolverV1,
+                        "LP08_ORIGINAL_INDEPENDENT_REVIEW_CONTEXT")
+        with self._lock:
+            with self._source_fence_v1(decision_ref) as (entry, context):
+                pass
+            with self._database_v1(read_only=True) as reader:
+                reserve, intent, producer, body, matched = self._result_values_v1(reader, decision_ref, producer_result_ref)
+            now = self._now_v1(producer.expires_utc_ns)
+            review_ref = _lp08_ref_v1("INDEPENDENT_CHALLENGE", decision_ref, body["input_lock_ref"],
+                                     producer_result_ref, "risk_manager_agent", "RISK_AGENT", "RATIONAL_FULL_SPREAD_V1")
+            with self._database_v1(read_only=True) as reader:
+                previous = self._read_v1(reader, "INDEPENDENT_CHALLENGE", review_ref, allow_missing=True)
+            request_observed = now if previous is None else previous[1]["producer_available"]
+            key_context = ComputationContextKeyV1(**{
+                name: getattr(context, name) for name in ComputationContextKeyV1.__dataclass_fields__
+            })
+            request = IndependentReviewAuthorityRequestV1(
+                request_id=review_ref, requested_at=_lp08_utc_v1(request_observed), principal_id="risk_manager_agent",
+                capability_bundle_id=capability_bundle_id, context=key_context,
+                idempotency_key=review_ref + "::ADMISSION", traceparent=review_ref + "::TRACE", tracestate="LP08",
+                prior_bundle_ref=producer_result_ref, input_lock_id=body["input_lock_ref"],
+                component_or_template_ref="MATH-04", reviewer_identity="risk_manager_agent",
+                bundle_producer_identity="research_agent",
+            )
+            decision = self._qku.agent_capability_resolver.admit_operation(request)
+            _native_require(decision.authorizes_independent_review(principal_id="risk_manager_agent",
+                            reviewer_identity="risk_manager_agent", authority_receipt_ref=decision.agent_orch_receipt_ref,
+                            context_ref=context.context_id, input_lock_id=body["input_lock_ref"],
+                            component_or_template_ref="MATH-04"), "LP08_INDEPENDENT_REVIEW_ADMISSION_DENIED")
+            review_binding = self._capability_binding_v1(capability_bundle_id, request.operation_name,
+                                                         "risk_manager_agent", context.context_id)
+            if previous is not None:
+                review, challenge = previous
+                if (
+                    challenge["reviewer_binding"] != review_binding
+                    or challenge["reviewer_admission_ref"] != decision.decision_id
+                    or challenge["reviewer_receipt_ref"] != decision.agent_orch_receipt_ref
+                ):
+                    raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_INDEPENDENT_REVIEW_AUTHORITY_CHANGED")
+                self._verify_challenge_join_v1(decision_ref, producer_result_ref, challenge)
+                self._verify_independent_reconstruction_v1(reserve, intent, producer, body, review, challenge)
+                self._recheck_lp08_match_v1(decision_ref, matched, validate_parents=True)
+                return review_ref
+            _native_require(now > producer.observed_utc_ns, "LP08_INDEPENDENT_CURRENT_RECONSTRUCTION")
+            value = self._reconstruct_lp08_challenge_value_v1(body, matched.subject)
+            result = dict(decision_ref=decision_ref, input_lock_ref=body["input_lock_ref"], result_ref=producer_result_ref,
+                          reviewer_admission_ref=decision.decision_id, reviewer_receipt_ref=decision.agent_orch_receipt_ref,
+                          reviewer_binding=review_binding,
+                          method="RATIONAL_FULL_SPREAD_V1", numerator=value.numerator, denominator=value.denominator,
+                          unit=body["output_unit"], producer_available=now,
+                          valuation_cutoff=intent["value_cutoff"], compute_units=self._limits["challenge_cost_units"])
+            expiry = min(producer.expires_utc_ns, review_binding["authority_expiry"])
+            def verify_current(*, validate_parents=False):
+                self._source_entry_v1(entry[0])
+                self._recheck_lp08_match_v1(decision_ref, matched, validate_parents=validate_parents)
+                self._current_capability_v1(body["producer_binding"])
+                self._current_capability_v1(review_binding)
+
+            self._write_v1("INDEPENDENT_CHALLENGE", review_ref, decision_ref, result, expires=expiry,
+                           current=verify_current, material={key: value for key, value in result.items()
+                                                             if key != "producer_available"},
+                           before_commit=lambda: verify_current(validate_parents=True))
+            return review_ref
+
+    @staticmethod
+    def _reconstruct_lp08_challenge_value_v1(body, source):
+        from fractions import Fraction
+
+        ordered = {member[0]: member[1] for member in body["ordered_values"]}
+        bid, ask, payout = (Fraction(ordered[name]) for name in ("best_bid", "best_ask", "payout"))
+        _native_require(ordered["same_instrument_snapshot"] is True
+                        and ordered["snapshot_state"] == "CURRENT_CONTIGUOUS_BOOK"
+                        and 0 <= bid <= ask <= payout and payout > 0
+                        and ask - bid == Fraction(body["output_value"]), "LP08_INDEPENDENT_EXACT_NUMERICAL_DISAGREEMENT")
+        scaled = tuple(Fraction(item) * 1000 for item in (source.payout_text, source.native_no_bid_text, source.yes_bid_text))
+        _native_require(all(item.denominator == 1 for item in scaled), "LP08_REVIEW_SOURCE_GRANULARITY")
+        whole_payout, whole_no_bid, whole_yes_bid = (item.numerator for item in scaled)
+        value = Fraction(whole_payout - whole_no_bid - whole_yes_bid, 1000)
+        _native_require(value == Fraction(body["output_value"]), "LP08_INDEPENDENT_CURRENT_RECONSTRUCTION")
+        return value
+
+    def _verified_parents_v1(self, reader, decision_ref, producer_result_ref, review_ref):
+        reserve, intent, producer, result, matched = self._result_values_v1(reader, decision_ref, producer_result_ref)
+        review, challenge = self._read_v1(reader, "INDEPENDENT_CHALLENGE", review_ref)
+        self._verify_challenge_join_v1(decision_ref, producer_result_ref, challenge)
+        self._verify_independent_reconstruction_v1(reserve, intent, producer, result, review, challenge)
+        return reserve, intent, producer, result, review, challenge, matched
+
+    def _verify_challenge_join_v1(self, decision_ref, producer_result_ref, challenge):
+        self._current_capability_v1(challenge["reviewer_binding"])
+        _native_require(challenge["decision_ref"] == decision_ref
+                        and challenge["result_ref"] == producer_result_ref, "LP08_INDEPENDENT_REVIEW_RESULT_JOIN")
+
+    def _verify_independent_reconstruction_v1(self, reserve, intent, producer, result, review, challenge):
+        from fractions import Fraction
+
+        _native_require(challenge["input_lock_ref"] == result["input_lock_ref"]
+                        and producer.observed_utc_ns < challenge["producer_available"] <= review.observed_utc_ns
+                        and challenge["reviewer_admission_ref"] != result["producer_decision_ref"]
+                        and challenge["method"] == "RATIONAL_FULL_SPREAD_V1"
+                        and Fraction(challenge["numerator"], challenge["denominator"]) == Fraction(result["output_value"])
+                        and result["output_unit"] == challenge["unit"] == "USD_PER_CONTRACT"
+                        and result["compute_units"] + challenge["compute_units"] == intent["reserved"],
+                        "LP08_INDEPENDENT_REVIEW_RESULT_JOIN")
+        self._now_v1(min(reserve.expires_utc_ns, producer.expires_utc_ns, review.expires_utc_ns))
+
+    def _proposal_policy_context_v1(self, context, intent, input_lock_ref, implementation_id, now, expires):
+        from .agent_policy import AgentCapabilityResolverV1, AgentPolicyContextV2, NO_EFFECT_PROFILE_REF, POLICY_VERSION
+        from .stage1_launch_graph import STAGE1_SELECTED_PROFILE_IDS_V2
+
+        resolver = self._qku.agent_capability_resolver
+        _native_require(type(resolver) is AgentCapabilityResolverV1, "LP08_EXACT_AGENT_CAPABILITY_OWNER")
+        scope = context.scope
+        return AgentPolicyContextV2(
+            context.context_id, input_lock_ref, tuple(profile.value for profile in STAGE1_SELECTED_PROFILE_IDS_V2),
+            scope.market_scope_id, scope.venue_scope_id,
+            "TradePlanCandidateV1::" + intent["candidate_ref"], "EXPLICIT_ABSENCE", "AP2-OPPROFILE-11", POLICY_VERSION,
+            resolver.policy_store.snapshot.registry_version, (implementation_id,), (intent["source_epoch"],),
+            (intent["input_version"],), self._profile_ref, _lp08_utc_v1(now), _lp08_utc_v1(expires),
+            self._generation, NO_EFFECT_PROFILE_REF,
+        )
+
+    def _encode_lp08_proposal_policy_v1(self, bundle):
+        from base64 import b64encode
+        from hashlib import sha256
+        from zlib import compress
+
+        payload = deterministic_json(bundle).encode("utf-8")
+        _native_require(len(payload) <= self._limits["upto_read_bytes_per_receiver_operation"],
+                        "LP08_PROPOSAL_POLICY_BYTES")
+        return dict(raw_bytes=len(payload), sha256=sha256(payload).hexdigest(),
+                    zlib_b64=b64encode(compress(payload)).decode("ascii"))
+
+    def _verify_lp08_proposal_policy_v1(self, encoded, expected_refs, *, record_eligible=True):
+        from base64 import b64decode
+        from hashlib import sha256
+        from json import loads
+        from zlib import decompressobj, error as DecompressionError
+
+        maximum = self._limits["upto_read_bytes_per_receiver_operation"]
+        decoder = decompressobj()
+        try:
+            raw = decoder.decompress(b64decode(encoded["zlib_b64"], validate=True), maximum + 1)
+            _native_require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail
+                            and type(encoded["raw_bytes"]) is int
+                            and 0 < len(raw) == encoded["raw_bytes"] <= maximum
+                            and sha256(raw).hexdigest() == encoded["sha256"],
+                            "LP08_PROPOSAL_POLICY_ORIGINAL_BYTES")
+            bundle = loads(raw)
+            refs = (bundle["task_dag"]["dag_id"], bundle["fusion"]["binding_id"],
+                    bundle["disagreements"]["registry_id"], bundle["budgets"]["policy_id"],
+                    bundle["capability_receipt"]["receipt_id"])
+        except (KeyError, TypeError, ValueError, DecompressionError) as error:
+            raise PersistenceContractError(ReasonCode.EVIDENCE_PROJECTION_MISMATCH,
+                                           "LP08 original proposal policy cannot be read") from error
+        _native_require(refs == tuple(expected_refs) and bundle["record_eligible"] is record_eligible
+                        and bundle["runtime_effect_authorized"] is False,
+                        "LP08_PROPOSAL_POLICY_ORIGINAL_ROOTS")
+        return raw
+
+    def _blocked_proposal_v1(self, admission, context, intent, operator, expires, started, reasons):
+        from .agent_policy import AgentPolicyEvidenceViewV2, _compose_agent_policy_evaluation_v1
+
+        def current_owner_state():
+            with self._lock:
+                self._current_capability_v1(operator)
+                return _lp08_utc_v1(self._now_v1(expires)), self._generation
+
+        _native_require(0 <= self._monotonic_ns() - started < self._limits["active_local_processing_elapsed_ns"],
+                        "LP08_OP11_CURRENT_CLOCK_LADDER")
+        now = self._now_v1(expires)
+        policy_context = self._proposal_policy_context_v1(
+            context, intent, _lp08_ref_v1("BLOCKED_POLICY_SCOPE", intent["decision_ref"]),
+            context.implementation_versions[0].implementation_id, now, expires,
+        )
+        bundle = _compose_agent_policy_evaluation_v1(
+            admission, context=policy_context, current_owner_state=current_owner_state,
+            evidence=AgentPolicyEvidenceViewV2(require_independent_review=True,
+                blocking_reason_codes=tuple(reason.value for reason in reasons),
+                restrictive_controls=("KEEP_RESERVATIONS", "KEEP_OBLIGATIONS", "NO_NEW_EXPOSURE"),
+                owner_view_available=False, quantum_requested=True),
+        )
+        return intent["candidate_ref"], None, None, bundle.root_refs, bundle, None, current_owner_state
+
+    def _evaluate_proposal_v1(self, admission, context, intent, producer, result, review, challenge, now, expires, duration, matched):
+        from dataclasses import replace
+        from .agent_policy import (
+            AgentPolicyPeerEvidenceV2, _AP2_OPERATION_PROFILES_V2,
+            _compose_agent_policy_evaluation_v1, _project_lp08_economic_use_v1,
+            build_lp08_agent_budget_consumption_v1,
+        )
+
+        policy_context = self._proposal_policy_context_v1(context, intent, result["input_lock_ref"],
+                                                           result["implementation_id"], now, expires)
+        evidence = self._lp08_match_policy_evidence_v1(
+            matched, policy_context, admission, _AP2_OPERATION_PROFILES_V2[admission.operation_id], record=True,
+        )
+        peer = AgentPolicyPeerEvidenceV2(
+            "NUMERICAL_RECONSTRUCTION", result["input_lock_ref"], "research_agent", "SCOUT_AGENT", producer.record_id,
+            result["implementation_id"], intent["source_ref"], "risk_manager_agent", "RISK_AGENT",
+            challenge["reviewer_admission_ref"], challenge["method"], intent["source_ref"],
+            review.record_id, _lp08_utc_v1(review.observed_utc_ns), _lp08_utc_v1(expires),
+        )
+        cap = self._limits["active_local_processing_elapsed_ns"]
+        budget = build_lp08_agent_budget_consumption_v1(
+            context=policy_context, receipt_ref=_lp08_ref_v1("BUDGET", intent["decision_ref"]),
+            reserved_units=0, consumed_units=intent["reserved"], duration_consumed_ns=duration,
+            remaining_ns=cap - duration, observed_at_utc=_lp08_utc_v1(now),
+        )
+        economic = _project_lp08_economic_use_v1(
+            policy_context, source_refs=(intent["source_ref"], producer.record_id), matched_baseline=matched.economics,
+        )
+        bundle = _compose_agent_policy_evaluation_v1(admission, context=policy_context,
+            evidence=replace(evidence, independent_peer=peer,
+                require_independent_review=True, budget=budget, quantum_requested=True,
+                restrictive_controls=economic.restrictive_controls,
+                economic_decision_ref=economic.economic_decision_ref, no_trade_alternative_ref=economic.no_trade_alternative_ref,
+                record_integrity_ref=producer.record_id,
+                accepted_owner_receipt_refs=(producer.record_id, review.record_id, economic.economic_decision_ref)),
+            current_owner_state=lambda: (_lp08_utc_v1(self._now_v1(expires)), self._generation))
+        return bundle, economic
+
+    def _proposal_v1(self, service, request, admission):
+        from re import fullmatch
+        from .errors import ComputationControlPlaneError
+
+        from .context import _native_reference_reason
+        from .models import ComputationExecutionContextV1
+
+        _native_require(service is self._qku and admission.eligible and type(request.context) is ComputationExecutionContextV1
+                        and admission.principal_id == "commander_agent" == admission.current_agent_id
+                        and admission.operation_id == "submit_candidate_proposal"
+                        and request.candidate_kind == "LP08_OWNER_THESIS" and request.requested_owner_review is True,
+                        "LP08_EXACT_OP11_AUTHORITY")
+        start = self._monotonic_ns()
+        refs = request.source_candidate_refs
+        _native_require(type(refs) is tuple and 4 <= len(refs) <= 3 + self._limits["origin_refs_per_decision"],
+                        "LP08_ORIGINAL_HANDOFF_REFERENCE_SHAPE")
+        decision, producer_result_ref, review_ref, *origin_refs = refs
+        origin_refs = tuple(origin_refs)
+        _native_require(len(set(origin_refs)) == len(origin_refs), "LP08_DISTINCT_ORIGINAL_HANDOFF_ORIGINS")
+        _native_require(all(
+            type(ref) is str and fullmatch("LP08_RESEARCH::" + kind + "::[0-9a-f]{64}", ref)
+            for ref, kind in zip((decision, producer_result_ref, review_ref),
+                                 ("DECISION", "OP05_RESULT", "INDEPENDENT_CHALLENGE"), strict=True)
+        ), "LP08_ORIGINAL_HANDOFF_REFERENCE_KIND")
+        with self._lock:
+            context = request.context
+            operator = self._capability_binding_v1(request.capability_bundle_id, request.operation_name,
+                                                   "commander_agent", context.context_id)
+            with self._database_v1(read_only=True) as reader:
+                self._require_enrollment_v1(reader)
+                reserve, intent = self._read_v1(reader, "WORKFLOW_RESERVATION",
+                                               _lp08_ref_v1("WORKFLOW_RESERVATION", decision))
+                operator_task = self._capability_owner._bundles[operator["bundle_ref"]].task_envelope
+                _native_require(intent["decision_ref"] == decision
+                                and intent["context_json"] == deterministic_json(context)
+                                and operator_task.get("candidate_scope_ref") == "TradePlanCandidateV1::" + intent["candidate_ref"],
+                                "LP08_OP11_RESEARCH_CONTEXT")
+                if intent["canonical_specification"] != deterministic_json(request.proposed_specification):
+                    raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_RESEARCH_PROPOSAL_BODY_CHANGED")
+                origin_expiries = tuple(self._require_lp08_workflow_origin_v1(reader, intent, context.context_id, origin)
+                                        for origin in origin_refs)
+                expires = min(reserve.expires_utc_ns, operator["authority_expiry"], *origin_expiries)
+                self._now_v1(expires)
+                try:
+                    with self._source_fence_v1(decision) as (entry, source_context):
+                        pass
+                except ContractValidationError as error:
+                    if _native_reference_reason(error, frozenset((
+                        "LP08_ORIGINAL_SOURCE_LEASE_UNAVAILABLE",
+                        "response dependency generation, custody or exclusive deadline changed",
+                        "response dependency generation changed",
+                        "response metadata version changed",
+                    ))) is None:
+                        raise
+                    return self._blocked_proposal_v1(admission, context, intent, operator, expires, start,
+                                                     (ReasonCode.SOURCE_RIGHTS_BLOCKED,))
+                _native_require(source_context == context and entry[7].record_id == intent["source_ref"],
+                                "LP08_OP11_RESEARCH_CONTEXT")
+                original_result = self._read_v1(reader, "OP05_RESULT", producer_result_ref, allow_missing=True)
+                original_review = self._read_v1(reader, "INDEPENDENT_CHALLENGE", review_ref, allow_missing=True)
+                missing = []
+                if original_result is None:
+                    missing.append(ReasonCode.INPUT_OWNER_MISSING)
+                else:
+                    producer, result = original_result
+                    try:
+                        matched = self._verify_producer_result_v1(decision, reserve, intent, producer, result)
+                    except ContractValidationError as error:
+                        if (error.reason_code is not ReasonCode.INPUT_OWNER_MISSING and _native_reference_reason(
+                            error, frozenset(("LP08_AUTHORITY_CLOCK_EXPIRED_OR_REGRESSED",)),
+                        ) is None):
+                            raise
+                        missing.append(ReasonCode.INPUT_OWNER_MISSING)
+                    else:
+                        expires = min(expires, producer.expires_utc_ns, matched.expires_ns)
+                if original_review is None:
+                    missing.append(ReasonCode.PEER_CHALLENGE_REQUIRED)
+                else:
+                    review, challenge = original_review
+                    try:
+                        self._verify_challenge_join_v1(decision, producer_result_ref, challenge)
+                        self._now_v1(review.expires_utc_ns)
+                    except ComputationControlPlaneError as error:
+                        if (error.reason_code is not ReasonCode.TASK_ENVELOPE_STALE and _native_reference_reason(
+                            error, frozenset(("LP08_AUTHORITY_CLOCK_EXPIRED_OR_REGRESSED",)),
+                        ) is None):
+                            raise
+                        missing.append(ReasonCode.PEER_CHALLENGE_REQUIRED)
+                    else:
+                        expires = min(expires, review.expires_utc_ns)
+                if missing:
+                    return self._blocked_proposal_v1(admission, context, intent, operator, expires, start, tuple(missing))
+                self._verify_independent_reconstruction_v1(reserve, intent, producer, result, review, challenge)
+            candidate = intent["candidate_ref"]
+            delivery = _lp08_ref_v1("DELIVERY", self._enrollment, "SVC1", "RESEARCH_PROPOSAL_INBOX", decision)
+            terminal = _lp08_ref_v1("WORKFLOW_TERMINAL", decision, self._profile_ref)
+            operation_key = _lp08_ref_v1("OP11_CLAIM", self._enrollment, admission.principal_id,
+                                        request.operation_name, request.idempotency_key)
+            material = dict(decision_ref=decision, candidate_ref=candidate, input_lock_ref=result["input_lock_ref"],
+                            source_ref=intent["source_ref"], canonical_specification=intent["canonical_specification"],
+                            producer_result_ref=producer.record_id, review_ref=review.record_id,
+                            matched_ancestry=result["matched_ancestry"], receiving_owner="SVC1", profile_ref=self._profile_ref)
+            required_origins = origin_refs
+            original_operator = operator
+
+            def verify_current():
+                self._source_entry_v1(entry[0])
+                self._recheck_lp08_match_v1(decision, matched, validate_parents=True)
+                for binding in (result["producer_binding"], challenge["reviewer_binding"], original_operator, operator):
+                    self._current_capability_v1(binding)
+                with self._database_v1(read_only=True) as reader:
+                    for origin in required_origins:
+                        self._require_lp08_workflow_origin_v1(reader, intent, context.context_id, origin)
+                return _lp08_utc_v1(self._now_v1(expires)), self._generation
+
+            with self._database_v1(read_only=True) as reader:
+                previous = self._read_v1(reader, "WORKFLOW_TERMINAL", terminal, allow_missing=True)
+                transport_claim = self._receiver_result_ref_v1(reader, operation_key)
+            if previous is not None:
+                previous_receipt, retained = previous
+                if any(deterministic_json(retained[key]) != deterministic_json(value) for key, value in material.items()):
+                    raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_ORIGINAL_PROPOSAL_CHANGED")
+                expires = min(expires, previous_receipt.expires_utc_ns)
+                roots = tuple(retained["policy_root_refs"])
+                eligible = retained["delivery_ref"] == delivery
+                raw = self._verify_lp08_proposal_policy_v1(retained["policy_original"], roots, record_eligible=eligible)
+                witness = self._proposal_policy_witnesses.get(terminal)
+                if witness is None:
+                    raise PersistenceContractError(ReasonCode.EVIDENCE_COMMIT_AMBIGUOUS,
+                                                   "LP08 original typed OP11 publication requires reconciliation")
+                bundle, economic = witness
+                _native_require(deterministic_json(bundle).encode("utf-8") == raw
+                                and deterministic_json(economic.to_portable_v1())
+                                == deterministic_json(retained["economic_use"]),
+                                "LP08_ORIGINAL_TYPED_PROPOSAL_POLICY_CHANGED")
+                required_origins = tuple(dict.fromkeys((*retained["origin_refs"], *origin_refs)))
+                original_operator = retained["op11_binding"]
+                verify_current()
+                self._bind_lp08_proposal_transport_v1(
+                    request, admission, operator, operation_key, transport_claim, terminal, retained, origin_refs, expires,
+                    verify_current,
+                )
+                return candidate, retained["delivery_ref"], terminal, roots, bundle, economic, verify_current
+            if transport_claim is not None:
+                raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_TRANSPORT_BOUND_TO_DIFFERENT_ORIGINAL")
+            review_available = self._now_v1(expires)
+            now = self._now_v1(expires)
+            elapsed = self._monotonic_ns() - start
+            _native_require(0 <= elapsed < self._limits["active_local_processing_elapsed_ns"]
+                            and intent["value_cutoff"] <= producer.observed_utc_ns < challenge["producer_available"]
+                            <= review.observed_utc_ns < review_available <= now,
+                            "LP08_OP11_CURRENT_CLOCK_LADDER")
+            bundle, economic = self._evaluate_proposal_v1(admission, context, intent, producer, result, review, challenge,
+                                                          now, expires, elapsed, matched)
+            material["delivery_ref"] = delivery if bundle.record_eligible else None
+            body = dict(material, valuation_cutoff=intent["value_cutoff"], producer_available=challenge["producer_available"],
+                        review_available=review_available, op11_evaluated=now, op11_authority=admission.decision_id,
+                        origin_refs=origin_refs, op11_request_id=request.request_id,
+                        producer_binding=result["producer_binding"], reviewer_binding=challenge["reviewer_binding"],
+                        op11_binding=operator,
+                        policy_root_refs=bundle.root_refs, policy_original=self._encode_lp08_proposal_policy_v1(bundle),
+                        consumed=intent["reserved"], reserved=0, economic_use=economic.to_portable_v1(),
+                        optional_lane="CLASSICAL_ONLY", source_truth_accepted=False)
+            self._proposal_policy_witnesses[terminal] = (bundle, economic)
+            _, retained = self._write_v1("WORKFLOW_TERMINAL", terminal, decision, body, expires=expires,
+                current=verify_current, material=material,
+                key=delivery if bundle.record_eligible else terminal, secondary_key=operation_key)
+            _native_require(tuple(retained["policy_root_refs"]) == bundle.root_refs,
+                            "LP08_ORIGINAL_PROPOSAL_POLICY_ROOTS_CHANGED")
+            return candidate, retained["delivery_ref"], terminal, tuple(retained["policy_root_refs"]), bundle, economic, verify_current
+
+    def _require_delivery_v1(self, adapter, delivery):
+        self._require_enrollment_v1(adapter)
+        terminal_ref = self._receiver_result_ref_v1(adapter, delivery)
+        _native_require(type(terminal_ref) is str, "LP08_COMMITTED_WORKFLOW_DELIVERY_REQUIRED")
+        terminal, body = self._read_v1(adapter, "WORKFLOW_TERMINAL", terminal_ref)
+        self._current_capability_v1(body["op11_binding"])
+        decision = body["decision_ref"]
+        expected = _lp08_ref_v1("DELIVERY", self._enrollment, "SVC1", "RESEARCH_PROPOSAL_INBOX", decision)
+        _native_require(delivery == body["delivery_ref"] == expected and body["receiving_owner"] == "SVC1"
+                        and body["profile_ref"] == self._profile_ref and body["source_truth_accepted"] is False
+                        and body["reserved"] == 0 and body["consumed"] == self._limits["compute_units_reserved"]
+                        and len(body["policy_root_refs"]) == 5, "LP08_WORKFLOW_TERMINAL_PROPOSAL_ONLY")
+        self._verify_lp08_proposal_policy_v1(body["policy_original"], body["policy_root_refs"])
+        _, intent, producer, result, review, challenge, matched = self._verified_parents_v1(
+            adapter, decision, body["producer_result_ref"], body["review_ref"],
+        )
+        expiry = min(terminal.expires_utc_ns, producer.expires_utc_ns, review.expires_utc_ns)
+        now = self._now_v1(expiry)
+        _native_require(body["input_lock_ref"] == result["input_lock_ref"]
+                        and body["source_ref"] == intent["source_ref"] and body["candidate_ref"] == intent["candidate_ref"]
+                        and body["matched_ancestry"] == result["matched_ancestry"]
+                        and body["economic_use"]["economic_decision_ref"] == body["matched_ancestry"]["LP06_kernel_ref"]
+                        and body["economic_use"]["blocker_ref"] == "LP06::PAIRWISE_COMPARISON_UNAVAILABLE"
+                        and body["producer_binding"] == result["producer_binding"]
+                        and body["reviewer_binding"] == challenge["reviewer_binding"]
+                        and body["valuation_cutoff"] == intent["value_cutoff"] <= producer.observed_utc_ns
+                        < body["producer_available"] == challenge["producer_available"] <= review.observed_utc_ns < body["review_available"]
+                        <= body["op11_evaluated"] <= terminal.observed_utc_ns <= now,
+                        "LP08_RECEIVER_CURRENT_CLOCK_OR_ORIGINAL_JOIN")
+        return terminal, body, expiry, matched
+
+    def _read_item_v1(self, reader, item_ref, *, delivery_proof=None):
+        from hashlib import sha256
+
+        receipt, body = self._read_v1(reader, "RECEIVER_ACCEPTANCE", item_ref)
+        delivery = body["delivery_ref"]
+        terminal, proposal, expiry, matched = (
+            self._require_delivery_v1(reader, delivery) if delivery_proof is None else delivery_proof
+        )
+        claim = _lp08_ref_v1("DELIVERY_CLAIM", delivery)
+        material_hash = sha256(terminal.body_json.encode("utf-8")).hexdigest()
+        _native_require(item_ref == _lp08_ref_v1("RECEIVER_ACCEPTANCE", delivery)
+                        and proposal["delivery_ref"] == delivery
+                        and self._receiver_result_ref_v1(reader, claim) == item_ref
+                        and body["terminal_ref"] == terminal.record_id
+                        and body["terminal_sha256"] == material_hash
+                        and body["receiving_owner"] == "SVC1" and body["queue"] == "RESEARCH_PROPOSAL_INBOX"
+                        and all(body[key] == proposal[key] for key in (
+                            "candidate_ref", "decision_ref", "input_lock_ref", "producer_result_ref", "review_ref"))
+                        and terminal.observed_utc_ns <= body["receiver_admitted"] <= receipt.observed_utc_ns,
+                        "LP08_SVC1_STABLE_ITEM_READBACK_JOIN")
+        self._now_v1(min(expiry, receipt.expires_utc_ns))
+        self._recheck_lp08_match_v1(proposal["decision_ref"], matched, validate_parents=True)
+        return LP08ResearchAcceptedItemV1(item_ref, delivery, body["candidate_ref"], body["decision_ref"],
+            body["input_lock_ref"], body["producer_result_ref"], body["review_ref"], terminal.record_id,
+            receipt.observed_utc_ns, receipt.expires_utc_ns, receipt.signature_hex)
+
+    def _receive_v1(self, service, delivery, receiver_context):
+        _native_require(service is self._receiver and receiver_context is self._contexts.receiver,
+                        "LP08_ORIGINAL_SVC1_RECEIVER_CONTEXT")
+        _native_ident(delivery)
+        _native_require(delivery.startswith("LP08_RESEARCH::DELIVERY::"), "LP08_SVC1_DELIVERY_IDENTITY")
+        with self._receiver_read_budget_v1():
+            return self._receive_current_v1(delivery)
+
+    def _receive_current_v1(self, delivery):
+        from hashlib import sha256
+
+        start = self._monotonic_ns()
+        with self._lock, self._database_v1(read_only=True) as reader:
+            proof = self._require_delivery_v1(reader, delivery)
+            terminal, proposal, expiry, matched = proof
+        decision = proposal["decision_ref"]
+        with self._lock:
+            with self._source_fence_v1(decision) as (entry, _):
+                pass
+            now = self._now_v1(expiry)
+            expires = min(expiry, now + self._limits["accepted_current_lease_wall_ns"])
+            item_ref = _lp08_ref_v1("RECEIVER_ACCEPTANCE", delivery)
+            material = dict(delivery_ref=delivery, terminal_ref=terminal.record_id,
+                            terminal_sha256=sha256(terminal.body_json.encode("utf-8")).hexdigest(),
+                            receiving_owner="SVC1", queue="RESEARCH_PROPOSAL_INBOX",
+                            **{key: proposal[key] for key in (
+                                "candidate_ref", "decision_ref", "input_lock_ref", "producer_result_ref", "review_ref")})
+
+            def check_current(*, validate_parents=False):
+                self._source_entry_v1(entry[0])
+                self._recheck_lp08_match_v1(decision, matched, validate_parents=validate_parents)
+                for key in ("producer_binding", "reviewer_binding", "op11_binding"):
+                    self._current_capability_v1(proposal[key])
+                self._now_v1(expires)
+                _native_require(0 <= self._monotonic_ns() - start < self._limits["local_commit_and_current_readback_elapsed_ns"],
+                                "LP08_SVC1_RECEIPT_BUDGET_EXHAUSTED")
+
+            self._write_v1("RECEIVER_ACCEPTANCE", item_ref, decision, dict(material, receiver_admitted=now),
+                           expires=expires, current=check_current, material=material,
+                           key=_lp08_ref_v1("DELIVERY_CLAIM", delivery),
+                           before_commit=lambda: check_current(validate_parents=True))
+            with self._database_v1(read_only=True) as reader:
+                result = self._read_item_v1(reader, item_ref, delivery_proof=proof)
+            check_current()
+            return result
+
+    def _read_accepted_v1(self, service, item_ref, reader_context):
+        _native_require(service in self._readers and reader_context is self._contexts.reader,
+                        "LP08_ORIGINAL_SVC1_READER_CONTEXT")
+        with self._receiver_read_budget_v1(), self._lock, self._database_v1(read_only=True) as reader:
+            _, body = self._read_v1(reader, "RECEIVER_ACCEPTANCE", item_ref)
+            with self._source_fence_v1(body["decision_ref"]):
+                pass
+            return self._read_item_v1(reader, item_ref)
+
+    def _lp08_offline_archive_current_v1(self, enrollment_ref, *, grant_ref=None):
+        from .errors import SourcePolicyError
+
+        _native_require(enrollment_ref == self._enrollment, "LP08_ARCHIVE_ENROLLMENT_MISMATCH")
+        with self._lock, self._database_v1(read_only=True) as database:
+            self._require_enrollment_v1(database)
+            now = self._now_v1()
+            if grant_ref is not None:
+                revoked_ref = _lp08_ref_v1("ARCHIVE_ORIGINAL", self._enrollment, grant_ref, "REVOKED")
+                revoked = self._read_v1(database, "ARCHIVE_ORIGINAL", revoked_ref, allow_missing=True)
+                if revoked is not None:
+                    _native_require(revoked[1]["grant_ref"] == grant_ref, "LP08_OFFLINE_ARCHIVE_REVOCATION_JOIN")
+                    raise SourcePolicyError(ReasonCode.EVIDENCE_GENERATION_STALE, "archive use withdrawn")
+            issuer = self._ISSUER["ARCHIVE_ORIGINAL"]
+            return _lp08_utc_v1(now), self._generation, self._public[issuer]
+
+    def _admit_lp08_offline_archive_v1(self, grant, *, publication, terms, owner_context):
+        import base64
+        from hashlib import sha256
+
+        from .context import _native_utc_nanoseconds
+        from .source_policy import LP08OfflineSourceGrantV1, _LP08OfflineSourceUseV1
+
+        _native_require(owner_context is self._contexts.owner and type(grant) is LP08OfflineSourceGrantV1
+                        and grant.enrollment_ref == self._enrollment and grant.stage_policy_ref == self._profile_ref
+                        and type(publication) is bytes and type(terms) is bytes
+                        and len(publication) == grant.publication_bytes and len(terms) == grant.reuse_terms_bytes
+                        and len(publication) + len(terms) < self._limits["canonical_request_utf8_bytes"] // 2
+                        and sha256(publication).hexdigest() == grant.publication_sha256
+                        and sha256(terms).hexdigest() == grant.reuse_terms_sha256,
+                        "LP08_EXACT_OFFLINE_ARCHIVE_USE_REQUIRED")
+        expires = min(self._expires, *(
+            _native_utc_nanoseconds(instant.isoformat())
+            for instant in (grant.expires_at, grant.retention_expires_at)
+        ))
+
+        def current():
+            now, generation, _ = self._lp08_offline_archive_current_v1(grant.enrollment_ref, grant_ref=grant.grant_ref)
+            _native_require(grant.valid_from <= now < min(grant.expires_at, grant.retention_expires_at)
+                            and generation == grant.generation, "LP08_OFFLINE_ARCHIVE_USE_EXPIRED")
+
+        identity = self._enrollment, grant.source_ref, grant.source_version
+        original_ref = _lp08_ref_v1("ARCHIVE_ORIGINAL", *identity, "ORIGINAL")
+        availability_ref = _lp08_ref_v1("ARCHIVE_ORIGINAL", *identity, "AVAILABLE")
+        issuer = self._ISSUER["ARCHIVE_ORIGINAL"]
+        with self._lock:
+            current()
+            signature = self._keys[issuer].sign(grant.signing_bytes())
+            grant_info = dict(
+                grant_body=grant.signing_bytes().decode("utf-8"), signature_hex=signature.hex(),
+                publication_b64=base64.b64encode(publication).decode("ascii"),
+                terms_b64=base64.b64encode(terms).decode("ascii"),
+            )
+            original, _ = self._write_v1(
+                "ARCHIVE_ORIGINAL", original_ref, grant.source_ref, grant_info,
+                expires=expires, current=current,
+            )
+            observed_after_read = self._now_v1(expires)
+            available_info = dict(
+                original_ref=original.record_id, original_observed_ns=original.observed_utc_ns,
+                first_readback_ns=observed_after_read,
+            )
+            self._write_v1(
+                "ARCHIVE_ORIGINAL", availability_ref, grant.source_ref, available_info,
+                expires=expires, current=current, material=dict(original_ref=original.record_id),
+            )
+            return _LP08OfflineSourceUseV1(
+                owner=self, grant=grant, signature=signature,
+                original_ref=original_ref, availability_ref=availability_ref,
+            )
+
+
+    def _revoke_lp08_offline_archive_v1(self, use, *, owner_context):
+        from .source_policy import _LP08OfflineSourceUseV1
+
+        _native_require(type(use) is _LP08OfflineSourceUseV1 and use._owner is self
+                        and owner_context is self._contexts.owner, "LP08_OFFLINE_ARCHIVE_REVOCATION_SCOPE")
+        grant = use._grant
+        ref = _lp08_ref_v1("ARCHIVE_ORIGINAL", self._enrollment, grant.grant_ref, "REVOKED")
+
+        def current():
+            self._lp08_offline_archive_current_v1(self._enrollment)
+
+        revoked, _ = self._write_v1(
+            "ARCHIVE_ORIGINAL", ref, grant.source_ref,
+            dict(grant_ref=grant.grant_ref, original_ref=use._original_ref),
+            expires=self._expires, current=current,
+        )
+        return revoked.record_id
+
+    def _read_lp08_offline_archive_v1(self, *, grant, signature, original_ref, availability_ref):
+        import base64
+
+        from .source_policy import LP08OfflineSourceOriginalV1
+
+        identity = self._enrollment, grant.source_ref, grant.source_version
+        _native_require(grant.enrollment_ref == self._enrollment
+                        and original_ref == _lp08_ref_v1("ARCHIVE_ORIGINAL", *identity, "ORIGINAL")
+                        and availability_ref == _lp08_ref_v1("ARCHIVE_ORIGINAL", *identity, "AVAILABLE"),
+                        "LP08_OFFLINE_ARCHIVE_REFERENCE_MISMATCH")
+        with self._lock, self._database_v1(read_only=True) as database:
+            self._require_enrollment_v1(database)
+            original, original_body = self._read_v1(database, "ARCHIVE_ORIGINAL", original_ref)
+            observed, availability = self._read_v1(database, "ARCHIVE_ORIGINAL", availability_ref)
+            now = self._now_v1(min(original.expires_utc_ns, observed.expires_utc_ns))
+            _native_require(set(original_body) == {"grant_body", "signature_hex", "publication_b64", "terms_b64"}
+                            and original_body["grant_body"].encode("utf-8") == grant.signing_bytes()
+                            and original_body["signature_hex"] == signature.hex()
+                            and set(availability) == {"original_ref", "original_observed_ns", "first_readback_ns"}
+                            and availability["original_ref"] == original_ref
+                            and availability["original_observed_ns"] == original.observed_utc_ns
+                            and original.observed_utc_ns <= availability["first_readback_ns"] <= observed.observed_utc_ns <= now,
+                            "LP08_OFFLINE_ARCHIVE_ORIGINAL_READBACK_MISMATCH")
+            return LP08OfflineSourceOriginalV1(
+                source_ref=grant.source_ref,
+                source_version=grant.source_version,
+                original_publication=base64.b64decode(original_body["publication_b64"], validate=True),
+                original_reuse_terms=base64.b64decode(original_body["terms_b64"], validate=True),
+                qtt_received_at=_lp08_utc_v1(original.observed_utc_ns),
+                qtt_available_at=_lp08_utc_v1(availability["first_readback_ns"]),
+            )
+
+    def register_lp08_scan_venue_publication_v1(self, publication, *, owner_context):
+        from ..orderbook_event_state_snapshot.handoff import _require_public_publication_handle_v1
+        from .receipts import PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1
+
+        _native_require(owner_context is self._contexts.owner, "LP08_ORIGINAL_SCANNER_VENUE_OWNER")
+        entry = _require_public_publication_handle_v1(publication=publication)
+        _native_require(entry[12] is False and PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1
+                        in entry[1]._scope.permitted_consumer_ids, "LP08_OFFLINE_SCANNER_VENUE_PURPOSE")
+        ref = entry[7].record_id
+        with self._lock:
+            registered = getattr(self, "_scanner_venues", None)
+            if registered is None:
+                self._scanner_venues = registered = {}
+            previous = registered.get(ref)
+            _native_require(previous is publication or (
+                previous is None and len(registered) < self._limits["origin_refs_per_decision"]
+            ), "LP08_SCANNER_VENUE_SET_BOUND")
+            registered[ref] = publication
+            return ref
+
+    def _resolve_lp08_scanner_venue_v1(self, source_ref):
+        with self._lock:
+            return getattr(self, "_scanner_venues", {}).get(source_ref)
+
+    def admit_lp08_owner_intake_v1(
+        self, *, submission, candidate, reader_principal, reader_bundle_ref, context_ref,
+        expires_at, owner_context, author_bundle_ref=None,
+    ):
+        from .context import _native_utc_nanoseconds
+        from .market_alpha_intelligence import ResearchCandidateKeyV1
+        from ...plugins.source_intake import ResearchSubmissionV1
+
+        _native_require(owner_context is self._contexts.owner and type(candidate) is ResearchCandidateKeyV1
+                        and type(submission) is ResearchSubmissionV1, "LP08_AUTHENTICATED_RESEARCH_SUBMISSION")
+        reader = self._capability_binding_v1(reader_bundle_ref, "submit_candidate_proposal", reader_principal, context_ref)
+        author = self._ISSUER["WORKFLOW_RESERVATION"]
+        author_binding = None
+        if author_bundle_ref is not None:
+            original = self._capability_owner._bundles.get(author_bundle_ref)
+            _native_require(original is not None, "LP08_ORIGINAL_RESEARCH_AUTHOR_REQUIRED")
+            author = original.principal_id
+            author_binding = self._capability_binding_v1(author_bundle_ref, "submit_candidate_proposal", author, context_ref)
+        expires = min(self._expires, reader["authority_expiry"], _native_utc_nanoseconds(expires_at.isoformat()),
+                      self._expires if author_binding is None else author_binding["authority_expiry"])
+        ref = _lp08_ref_v1("SCAN_TERMINAL", self._enrollment, author, submission.proposal_ref, "OWNER_INTAKE")
+        def current():
+            self._now_v1(expires)
+            self._current_capability_v1(reader)
+            if author_binding is not None:
+                self._current_capability_v1(author_binding)
+
+        body = dict(
+            submission=deterministic_json(submission), candidate=deterministic_json(candidate),
+            source_version=submission.component_version, original_evidence_ref=submission.original_evidence_ref,
+            author=author, reader=reader, author_binding=author_binding,
+        )
+        retained, _ = self._write_v1(
+            "SCAN_TERMINAL", ref, candidate.candidate_ref, body, expires=expires, current=current,
+        )
+        return retained.record_id
+
+    def _resolve_lp08_owner_intake_v1(self, source_ref, *, expected_candidate, reader_principal):
+        with self._lock, self._database_v1(read_only=True) as database:
+            self._require_enrollment_v1(database)
+            available = self._read_v1(database, "SCAN_TERMINAL", source_ref, allow_missing=True)
+            if available is None:
+                return None
+            retained, body = available
+            _native_require(set(body) == {"submission", "candidate", "source_version", "original_evidence_ref",
+                                          "author", "reader", "author_binding"},
+                            "LP08_AUTHORIZED_OWNER_INTAKE_RECORD")
+            self._now_v1(retained.expires_utc_ns)
+            self._current_capability_v1(body["reader"])
+            if body["author_binding"] is not None:
+                self._current_capability_v1(body["author_binding"])
+            _native_require(body["candidate"] == deterministic_json(expected_candidate)
+                            and body["reader"]["principal"] == reader_principal,
+                            "LP08_OWNER_INTAKE_SCOPE_MISMATCH")
+            return retained, body
+
+    def _read_lp08_owner_intake_v1(self, source_ref, *, expected_candidate, reader_principal):
+        from .market_alpha_intelligence import AdmittedOwnerResearchRequestV1
+        from .serialization import safe_json_loads
+        from ...plugins.source_intake import ResearchSubmissionKindV1, ResearchSubmissionV1
+
+        available = self._resolve_lp08_owner_intake_v1(
+            source_ref, expected_candidate=expected_candidate, reader_principal=reader_principal,
+        )
+        if available is not None:
+            retained, body = available
+            submission = safe_json_loads(body["submission"])
+            submission["kind"] = ResearchSubmissionKindV1(submission["kind"])
+            _native_require((submission["component_version"], submission["original_evidence_ref"])
+                            == (body["source_version"], body["original_evidence_ref"]),
+                            "LP08_ORIGINAL_OWNER_INTAKE_SOURCE_IDENTITY")
+            return AdmittedOwnerResearchRequestV1(
+                source_ref, body["author"], retained.record_id, ResearchSubmissionV1(**submission),
+                expected_candidate, _lp08_utc_v1(retained.observed_utc_ns),
+                _lp08_utc_v1(retained.expires_utc_ns), reader_principal,
+            )
+
+    def bind_lp08_scanner_v1(self, scanner, *, owner_context):
+        from .market_alpha_intelligence import MarketAlphaIntelligenceControlPlaneV1
+
+        with self._lock:
+            _native_require(type(scanner) is MarketAlphaIntelligenceControlPlaneV1
+                            and scanner._owner_store is self and owner_context is self._contexts.owner
+                            and getattr(self, "_scanner", None) is None,
+                            "LP08_ORIGINAL_SCANNER_COMPOSITION_REQUIRED")
+            self._scanner = scanner
+
+    def _scanner_lifecycle_owner_check_v1(self, database, state, prior_terminal_ref):
+        prior, old = self._read_v1(database, "SCAN_TERMINAL", prior_terminal_ref)
+        self._now_v1(prior.expires_utc_ns)
+        _native_require(old["material"]["candidate_ref"] == state.candidate_ref
+                        and old["lifecycle"]["depth"] == state.depth.value
+                        and prior_terminal_ref in state.admitted_receipt_refs, "LP08_ORIGINAL_LIFECYCLE_PARENT")
+        expected = {prior_terminal_ref}
+        for ref, kind in (
+            (state.independent_challenge_ref, "INDEPENDENT_CHALLENGE"),
+            (state.owner_review_ref, "WORKFLOW_TERMINAL"),
+            (state.retire_ref, "SCAN_TERMINAL"),
+        ):
+            if ref is None:
+                continue
+            receipt, body = self._read_v1(database, kind, ref)
+            self._now_v1(receipt.expires_utc_ns)
+            candidate_ref = body.get("candidate_ref", body.get("material", {}).get("candidate_ref"))
+            if kind == "INDEPENDENT_CHALLENGE":
+                _, original = self._read_v1(
+                    database, "WORKFLOW_RESERVATION", _lp08_ref_v1("WORKFLOW_RESERVATION", body["decision_ref"]),
+                )
+                candidate_ref = original["candidate_ref"]
+                self._current_capability_v1(body["reviewer_binding"])
+            _native_require(candidate_ref == state.candidate_ref, "LP08_ORIGINAL_LIFECYCLE_CANDIDATE")
+            expected.add(ref)
+        if state.attention is not None:
+            _native_require(state.attention.policy_ref == self._scanner._profile.owner_attention_policy_ref
+                            and state.attention.owner_binding_ref in expected
+                            and all(value is None or value in expected for value in (
+                                state.attention.acknowledgement_ref, state.attention.critical_control_ref,
+                            )), "LP08_ORIGINAL_ATTENTION_CONTROL")
+        _native_require(set(state.admitted_receipt_refs) == expected
+                        and all(row.evidence_ref in expected or row.evidence_ref in old["origin_refs"]
+                                or row.availability == "UNAVAILABLE_EXACT_OWNER_EVIDENCE" for row in state.metrics),
+                        "LP08_ORIGINAL_LIFECYCLE_EVIDENCE_RECEIPTS")
+
+    def admit_lp08_lifecycle_view_v1(self, *, state, prior_terminal_ref, evi_inputs, owner_context):
+        from dataclasses import asdict
+        from .agent_policy import AgentResearchEVIInputV2, _evaluate_launch_agent_evi_v2
+        from .context import _native_utc_nanoseconds
+        from .market_alpha_intelligence import ResearchLifecycleOwnerStateV1
+
+        _native_require(owner_context is self._contexts.owner and type(state) is ResearchLifecycleOwnerStateV1
+                        and state.profile_ref == self._profile_ref and state.profile_generation == self._generation
+                        and (evi_inputs is None or type(evi_inputs) is AgentResearchEVIInputV2),
+                        "LP08_ORIGINAL_LIFECYCLE_OWNER")
+        if evi_inputs is not None:
+            _native_require(_evaluate_launch_agent_evi_v2(evi_inputs) is not None
+                            and evi_inputs.policy_ref == self._profile_ref,
+                            "LP08_ORIGINAL_LIFECYCLE_EVI_POLICY")
+        expires = min(self._expires, _native_utc_nanoseconds(state.expires_at.isoformat()))
+        ref = _lp08_ref_v1("SCAN_TERMINAL", self._enrollment, state.candidate_ref, prior_terminal_ref, "LIFECYCLE")
+
+        def current():
+            now = self._now_v1(expires)
+            _native_require(state.observed_at <= _lp08_utc_v1(now), "LP08_LIFECYCLE_OWNER_OBSERVATION")
+            with self._database_v1(read_only=True) as database:
+                self._require_enrollment_v1(database)
+                self._scanner_lifecycle_owner_check_v1(database, state, prior_terminal_ref)
+
+        retained, _ = self._write_v1(
+            "SCAN_TERMINAL", ref, state.candidate_ref,
+            dict(state=state.to_portable_v1(), prior_terminal_ref=prior_terminal_ref,
+                 evi_inputs=asdict(evi_inputs) if evi_inputs is not None else None),
+            expires=expires, current=current,
+        )
+        return retained.record_id
+
+    def _read_lp08_lifecycle_view_v1(self, database, lifecycle_ref, candidate_ref):
+        from decimal import Decimal
+        from .agent_policy import AgentResearchEVIInputV2
+        from .market_alpha_intelligence import ResearchLifecycleOwnerStateV1
+
+        retained, body = self._read_v1(database, "SCAN_TERMINAL", lifecycle_ref)
+        self._now_v1(retained.expires_utc_ns)
+        state = ResearchLifecycleOwnerStateV1.from_portable_v1(body["state"])
+        _native_require(candidate_ref == state.candidate_ref and state.profile_ref == self._profile_ref
+                        and state.profile_generation == self._generation, "LP08_CURRENT_LIFECYCLE_STATE")
+        self._scanner_lifecycle_owner_check_v1(database, state, body["prior_terminal_ref"])
+        projection = body["evi_inputs"]
+        evi = None if projection is None else AgentResearchEVIInputV2(
+            tuple(projection["action_ids"]), tuple(map(Decimal, projection["current_action_values"])),
+            tuple((Decimal(weight), tuple(map(Decimal, values))) for weight, values in projection["scenarios"]),
+            tuple((kind, Decimal(amount)) for kind, amount in projection["acquisition_costs"]),
+            Decimal(projection["uncertainty_reserve"]), Decimal(projection["coherence_tolerance"]),
+            projection["remaining_ns"], projection["policy_ref"],
+        )
+        return state, evi, retained.expires_utc_ns
+
+    def _check_lp08_lifecycle_v1(self, lifecycle_ref, candidate_ref):
+        if lifecycle_ref is None:
+            return
+        with self._lock, self._database_v1(read_only=True) as database:
+            self._require_enrollment_v1(database)
+            self._read_lp08_lifecycle_view_v1(database, lifecycle_ref, candidate_ref)
+
+    def admit_lp08_scan_request_v1(
+        self, *, intent, operation_context, capability_bundle_ref, principal_ref, idempotency_key,
+        proposed_specification, owner_context, lifecycle_ref=None,
+    ):
+        from .context import ComputationContextKeyV1, _native_utc_nanoseconds
+        from .market_alpha_intelligence import ResearchScanRequestV1
+        from .models import TypedValueRecordV1
+
+        _native_require(owner_context is self._contexts.owner and getattr(self, "_scanner", None) is not None
+                        and isinstance(operation_context, ComputationContextKeyV1)
+                        and type(intent) is ResearchScanRequestV1
+                        and type(proposed_specification) is TypedValueRecordV1,
+                        "LP08_ORIGINAL_SCANNER_REQUEST_OWNER")
+        profile = self._scanner._profile
+        _native_ident(idempotency_key)
+        binding = self._capability_binding_v1(
+            capability_bundle_ref, "submit_candidate_proposal", principal_ref, operation_context.context_id,
+        )
+        expiry = min(self._expires, binding["authority_expiry"], _native_utc_nanoseconds(
+            min(profile.expires_at_utc, intent.opportunity_expires_at).isoformat(),
+        ))
+        request_ref = _lp08_ref_v1("SCAN_TERMINAL", self._enrollment, principal_ref, idempotency_key, "REQUEST")
+
+        def current():
+            now, generation = self._lp08_scanner_state_v1()
+            profile.require_current(observed_at_utc=now, generation=generation, scope_ref=profile.scope_ref)
+            self._current_capability_v1(binding)
+
+        body = dict(
+            intent=deterministic_json(intent), operation_context=deterministic_json(operation_context),
+            proposed_specification=deterministic_json(proposed_specification),
+            idempotency_key=idempotency_key, authority_binding=binding, lifecycle_ref=lifecycle_ref,
+        )
+        retained, _ = self._write_v1(
+            "SCAN_TERMINAL", request_ref, intent.candidate.candidate_ref, body, expires=expiry, current=current,
+        )
+        return retained.record_id
+
+    def _scan_admitted_v1(self, service, request, admission):
+        from .agent_policy import (
+            AGENT_POLICY_EXPLICIT_ABSENCE_V2, AgentPolicyContextV2, AgentPolicyEvidenceViewV2,
+            build_lp08_agent_budget_consumption_v1,
+        )
+        from .context import parse_utc
+        from .models import ComputationExecutionContextV1
+        from .market_alpha_intelligence import (
+            ResearchCandidateKeyV1, ResearchConditionVersionV1, ResearchScanRequestV1, ResearchScanRouteV1,
+        )
+        from .serialization import safe_json_loads
+        from .stage1_launch_graph import STAGE1_SELECTED_PROFILE_IDS_V2
+
+        scanner = getattr(self, "_scanner", None)
+        _native_require(service is self._qku and scanner is not None and admission.eligible
+                        and admission.operation_id == "submit_candidate_proposal"
+                        and len(request.source_candidate_refs) == 1
+                        and not request.requested_owner_review,
+                        "LP08_ORIGINAL_SCANNER_ADMISSION_REQUIRED")
+        source_ref = request.source_candidate_refs[0]
+        expect_ref = _lp08_ref_v1(
+            "SCAN_TERMINAL", self._enrollment, admission.principal_id, admission.idempotency_key, "REQUEST",
+        )
+        _native_require(source_ref == expect_ref, "LP08_ORIGINAL_SCANNER_REQUEST_REF")
+        with self._lock, self._database_v1(read_only=True) as database:
+            self._require_enrollment_v1(database)
+            retained, saved = self._read_v1(database, "SCAN_TERMINAL", source_ref)
+            _native_require(
+                saved["operation_context"] == deterministic_json(request.context)
+                and saved["proposed_specification"] == deterministic_json(request.proposed_specification)
+                and saved["idempotency_key"] == admission.idempotency_key
+                and saved["authority_binding"]["bundle_ref"] == request.capability_bundle_id
+                and saved["authority_binding"]["principal"] == admission.principal_id,
+                "LP08_ORIGINAL_SCANNER_REQUEST_CHANGED",
+            )
+            self._current_capability_v1(saved["authority_binding"])
+            self._now_v1(retained.expires_utc_ns)
+            projected = safe_json_loads(saved["intent"])
+            owner_state = None
+            evi = None
+            effective_expiry = retained.expires_utc_ns
+            if saved["lifecycle_ref"] is not None:
+                owner_state, evi, owner_expiry = self._read_lp08_lifecycle_view_v1(
+                    database, saved["lifecycle_ref"],
+                    ResearchCandidateKeyV1(**projected["candidate"]).candidate_ref,
+                )
+                effective_expiry = min(effective_expiry, owner_expiry)
+        intent = ResearchScanRequestV1(
+            ResearchScanRouteV1(projected["route"]), ResearchCandidateKeyV1(**projected["candidate"]),
+            tuple(projected["source_refs"]), parse_utc(projected["decision_at"], field_name="decision cutoff"),
+            parse_utc(projected["opportunity_expires_at"], field_name="opportunity expiry"),
+            ResearchConditionVersionV1(**projected["condition"]),
+        )
+        context = AgentPolicyContextV2(
+            request.context.context_id,
+            _lp08_ref_v1("SCANNER_LOCK", retained.record_id, intent.candidate.candidate_ref),
+            tuple(profile.value for profile in STAGE1_SELECTED_PROFILE_IDS_V2),
+            scanner._profile.scope_ref, intent.candidate.venue_id or AGENT_POLICY_EXPLICIT_ABSENCE_V2,
+            intent.candidate.candidate_ref, AGENT_POLICY_EXPLICIT_ABSENCE_V2, "AP2-OPPROFILE-11",
+            admission.policy_version, self._capability_owner.policy_store.snapshot.registry_version, (),
+            (request.context.source_epoch_id,), (request.context.input_version,), self._profile_ref,
+            _lp08_utc_v1(retained.observed_utc_ns), _lp08_utc_v1(effective_expiry),
+            self._generation, admission.no_effect_profile_ref,
+        )
+        budget = None
+        if evi is not None:
+            now = self._now_v1(effective_expiry)
+            remaining = min(effective_expiry - now, self._limits["active_local_processing_elapsed_ns"])
+            budget = build_lp08_agent_budget_consumption_v1(
+                context=context, receipt_ref=_lp08_ref_v1("SCANNER_AFFORDABILITY", retained.record_id),
+                reserved_units=0, consumed_units=0, duration_consumed_ns=0,
+                remaining_ns=remaining, observed_at_utc=context.evaluated_at_utc,
+            )
+        return scanner._evaluate_admitted_v1(
+            intent, admission=admission, context=context,
+            evidence=AgentPolicyEvidenceViewV2(
+                record_integrity_ref=retained.record_id, accepted_owner_receipt_refs=(retained.record_id,),
+                budget=budget, evi_input=evi,
+            ), lifecycle_owner_state=owner_state,
+            computation_context=request.context if type(request.context) is ComputationExecutionContextV1 else None,
+            lifecycle_ref=saved["lifecycle_ref"],
+            owner_registry=service.owner_registry, authorized_retest_limit=int(evi is not None),
+        )
+
+    def _lp08_scanner_state_v1(self):
+        now, generation, _ = self._lp08_offline_archive_current_v1(self._enrollment)
+        return now, generation
+
+    def _lp08_scan_selector_v1(self, request, admission, context):
+        from dataclasses import asdict
+
+        identity = self._enrollment, admission.principal_id, admission.operation_id, admission.idempotency_key
+        return _lp08_ref_v1("SCAN_TERMINAL", *identity), dict(
+            candidate_ref=request.candidate.candidate_ref, route=request.route.value,
+            source_refs=tuple(sorted(request.source_refs)), decision_at=request.decision_at.isoformat(),
+            opportunity_expires_at=request.opportunity_expires_at.isoformat(),
+            condition=asdict(request.condition), input_lock_ref=context.input_lock_id,
+        )
+
+    def _load_lp08_scan_terminal_v1(self, request, admission, context):
+        ref, material = self._lp08_scan_selector_v1(request, admission, context)
+        with self._lock, self._database_v1(read_only=True) as database:
+            self._require_enrollment_v1(database)
+            retained = self._read_v1(database, "SCAN_TERMINAL", ref, allow_missing=True)
+            if retained is not None:
+                event, body = retained
+                self._now_v1(event.expires_utc_ns)
+                if deterministic_json(body["material"]) != deterministic_json(material):
+                    raise PersistenceContractError(ReasonCode.IDEMPOTENCY_CONFLICT, "LP08_SCANNER_MATERIAL_CHANGED")
+                if body["condition_memory_ref"] is not None:
+                    _, memory = self._read_v1(database, "SCAN_TERMINAL", body["condition_memory_ref"])
+                    _native_require(memory["terminal_ref"] == event.record_id
+                                    and memory["candidate_ref"] == material["candidate_ref"]
+                                    and memory["condition"] == material["condition"], "LP08_SCAN_ATOMIC_MEMORY_READBACK")
+            return retained
+
+    def _reserve_lp08_scan_depth_v1(
+        self, candidate_ref, work_scope_ref, depth, *, holder_ref, source_bindings, current, expires,
+    ):
+        """One work claim per candidate and original transition or remembered condition."""
+        from .errors import SourcePolicyError
+        from .serialization import safe_json_loads
+
+        ref = _lp08_ref_v1("SCAN_TERMINAL", self._enrollment, candidate_ref, work_scope_ref, str(depth), "WORK_CLAIM")
+        identity = dict(candidate_ref=candidate_ref, work_scope_ref=work_scope_ref, depth=str(depth),
+                        reserved_compute_units=self._limits["component_cost_units"])
+        inputs = safe_json_loads(deterministic_json(source_bindings))
+        with self._lock:
+            with self._database_v1(read_only=True) as database:
+                prior = self._read_v1(database, "SCAN_TERMINAL", ref, allow_missing=True)
+            if prior is not None:
+                _native_require({name: prior[1][name] for name in identity} == identity,
+                                "LP08_ORIGINAL_SCANNER_DEPTH_CLAIM")
+                current()
+                self._now_v1(prior[0].expires_utc_ns)
+                if prior[1]["holder_ref"] != holder_ref:
+                    return None
+                if prior[1]["source_bindings"] != inputs:
+                    raise SourcePolicyError(ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "reserved scanner origin changed")
+                return ref
+            self._write_v1(
+                "SCAN_TERMINAL", ref, candidate_ref,
+                dict(**identity, holder_ref=holder_ref, source_bindings=inputs),
+                expires=expires, current=current,
+            )
+            return ref
+
+    def _load_lp08_scan_work_v1(self, claim_ref, holder_ref):
+        ref = _lp08_ref_v1("SCAN_TERMINAL", claim_ref, "WORK_SETTLEMENT")
+        with self._lock, self._database_v1(read_only=True) as database:
+            self._require_enrollment_v1(database)
+            claim, claim_body = self._read_v1(database, "SCAN_TERMINAL", claim_ref)
+            self._now_v1(claim.expires_utc_ns)
+            _native_require(claim_body["holder_ref"] == holder_ref
+                            and claim_body["reserved_compute_units"] == self._limits["component_cost_units"],
+                            "LP08_ORIGINAL_SCANNER_WORK_RESERVATION")
+            result = self._read_v1(database, "SCAN_TERMINAL", ref, allow_missing=True)
+            if result is not None:
+                retained, body = result
+                self._now_v1(retained.expires_utc_ns)
+                _native_require(body["claim_ref"] == claim_ref and body["holder_ref"] == holder_ref
+                                and body["consumed_compute_units"] == claim_body["reserved_compute_units"]
+                                and type(body["duration_ns"]) is int and body["duration_ns"] >= 0,
+                                "LP08_ORIGINAL_SCANNER_WORK_SETTLEMENT")
+                return body["duration_ns"], body["outcome"]
+            return None
+
+    def _settle_lp08_scan_work_v1(self, claim_ref, candidate_ref, holder_ref, duration_ns, outcome, *, current, expires):
+        from hashlib import sha256
+
+        ref = _lp08_ref_v1("SCAN_TERMINAL", claim_ref, "WORK_SETTLEMENT")
+        body = dict(claim_ref=claim_ref, holder_ref=holder_ref, duration_ns=duration_ns, outcome=outcome,
+                    consumed_compute_units=self._limits["component_cost_units"])
+        self._write_v1(
+            "SCAN_TERMINAL", ref, candidate_ref, body,
+            expires=expires, current=current,
+            material=dict(claim_ref=claim_ref, settlement_sha256=sha256(deterministic_json(body).encode("utf-8")).hexdigest()),
+        )
+        return self._load_lp08_scan_work_v1(claim_ref, holder_ref)
+
+    def _scan_memory_ref_v1(self, candidate_ref, condition_ref, slot):
+        return _lp08_ref_v1("SCAN_TERMINAL", self._enrollment, candidate_ref, condition_ref, "MEM1", slot)
+
+    def _read_lp08_scan_memory_v1(self, candidate_ref, condition_ref):
+        from ...memory.pr168_mem1.query_api import ResearchConditionVersionV1, ResearchNegativeMemoryV1
+
+        with self._lock, self._database_v1(read_only=True) as database:
+            self._require_enrollment_v1(database)
+            now = self._now_v1()
+            for slot in (1, 0):
+                ref = self._scan_memory_ref_v1(candidate_ref, condition_ref, slot)
+                retained = self._read_v1(database, "SCAN_TERMINAL", ref, allow_missing=True)
+                if retained is not None:
+                    event, body = retained
+                    _native_require(body["candidate_ref"] == candidate_ref and body["condition"]["condition_ref"] == condition_ref
+                                    and body["retests_consumed"] == slot, "LP08_CONDITION_MEMORY_JOIN")
+                    if now < event.expires_utc_ns:
+                        return ResearchNegativeMemoryV1(
+                            candidate_ref, ResearchConditionVersionV1(**body["condition"]),
+                            body["reason"], _lp08_utc_v1(event.expires_utc_ns), slot,
+                        )
+            return None
+
+    def _lp08_scan_memory_companion_v1(self, request, result, *, terminal_ref):
+        from dataclasses import asdict
+        from ...memory.pr168_mem1.query_api import ResearchRetestDispositionV1
+
+        if "RESEARCH_DEPTH_ALREADY_RESERVED" in result.reason_codes or result.prior_disposition is ResearchRetestDispositionV1.SUPPRESSED or (
+            not result.reason_codes and result.prior_disposition is not ResearchRetestDispositionV1.RETEST
+        ):
+            return
+        slot = int(result.prior_disposition is ResearchRetestDispositionV1.RETEST)
+        ref = self._scan_memory_ref_v1(result.candidate_ref, request.condition.condition_ref, slot)
+        body = dict(
+            candidate_ref=result.candidate_ref, condition=asdict(request.condition),
+            reason=result.reason_codes[0] if result.reason_codes else "CONTROLLED_RETEST_CONSUMED",
+            retests_consumed=slot, terminal_ref=terminal_ref,
+        )
+        return ref, body
+
+    def _commit_lp08_scan_terminal_v1(self, request, result, admission, context, publication_fence):
+        import base64
+        import zlib
+        from dataclasses import asdict, replace
+        from hashlib import sha256
+
+        from .agent_policy import AgentCapabilityDecisionV1, AgentPolicyContextV2
+        from .context import _native_utc_nanoseconds
+        from .market_alpha_intelligence import ResearchScanRequestV1, ResearchScanResultV1
+        from .serialization import safe_json_loads
+
+        _native_require(type(request) is ResearchScanRequestV1 and type(result) is ResearchScanResultV1
+                        and type(admission) is AgentCapabilityDecisionV1 and admission.eligible
+                        and type(context) is AgentPolicyContextV2
+                        and result.candidate_ref == request.candidate.candidate_ref == context.candidate_scope_ref
+                        and result.policy is not None and len(result.policy.root_refs) == 5
+                        and context.parameter_policy_ref == self._profile_ref,
+                        "LP08_EXACT_SCANNER_TERMINAL_CONTEXT")
+        ref, material = self._lp08_scan_selector_v1(request, admission, context)
+        companion = self._lp08_scan_memory_companion_v1(request, result, terminal_ref=ref)
+        policy_json = deterministic_json(result.policy)
+        policy_bytes = policy_json.encode("utf-8")
+        _native_require(len(policy_bytes) <= self._limits["upto_read_bytes_per_receiver_operation"],
+                        "LP08_SCANNER_ORIGINAL_POLICY_BYTE_BOUND")
+        policy_digest = sha256(deterministic_json((
+            result.policy.root_refs, policy_json, result.policy_evidence_json,
+        )).encode("utf-8")).hexdigest()
+        body = dict(
+            condition_memory_ref=None if companion is None else companion[0],
+            source_bindings=result.source_bindings, policy_digest=policy_digest, policy_bytes=len(policy_bytes),
+            policy_zlib_b64=base64.b64encode(zlib.compress(policy_bytes)).decode("ascii"),
+            policy_evidence_json=result.policy_evidence_json,
+            material=material, root_refs=result.policy.root_refs, reason_codes=result.reason_codes,
+            origin_refs=result.admitted_origin_refs, retained_recipe=asdict(result.recipe) if result.recipe else None,
+            economic_decision_ref=result.economic_decision_ref, diagnostic=result.diagnostic,
+            origins=tuple(asdict(origin) for origin in result.origins),
+            prior_disposition=result.prior_disposition, lifecycle=result.lifecycle.to_portable_v1(),
+        )
+        expires = min(self._expires, _native_utc_nanoseconds(context.valid_until_utc.isoformat()))
+        retained, retained_body = self._write_v1(
+            "SCAN_TERMINAL", ref, result.candidate_ref, body, expires=expires,
+            current=publication_fence, material=material, companion=companion,
+        )
+        _native_require(retained_body == safe_json_loads(deterministic_json(body)),
+                        "LP08_ORIGINAL_SCANNER_TERMINAL_CHANGED")
+        return replace(result, terminal_readback_ref=retained.record_id)
 
 
 class _QuarantineStoragePinsV1:
@@ -5085,6 +7452,9 @@ class InMemoryPersistenceAdapterV1(PersistenceAdapterV1):
         if record.record_type is EconomicRecordTypeV1.LP03_EVIDENCE_CONTROL_V1:
             raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
                                            "LP03_CONTROL_REQUIRES_ORIGINAL_ROLE_STORE")
+        if _lp08_record_reserved_v1(record):
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                                           "LP08 research requires its original signed store")
         tx = self._transaction(transaction)
         payload = record.typed_payload
         if (record.record_type == EconomicRecordTypeV1.SOURCE_USE_CONTROL
@@ -5388,6 +7758,8 @@ class InMemoryPersistenceAdapterV1(PersistenceAdapterV1):
                 ReasonCode.INVALID_CONTRACT,
                 "record_ref must be an exact string",
             )
+        if record_ref.startswith("LP08_RESEARCH::"):
+            raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "LP08 research requires its typed owner reader")
         if record_ref.startswith("SOURCE_USE::"):
             return self.load_committed_source_use_record_v1(record_ref)
         if record_ref.startswith(("SOURCE_ACTION::", '["PUBLIC_')):
@@ -5395,6 +7767,9 @@ class InMemoryPersistenceAdapterV1(PersistenceAdapterV1):
         with self._lock:
             for rows in self._tables.values():
                 if record_ref in rows:
+                    if _lp08_record_reserved_v1(rows[record_ref]):
+                        raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                                                       "LP08 research requires its typed owner reader")
                     if _source_action_reserved_v1(rows[record_ref]) or _public_record_reserved_v1(rows[record_ref]):
                         raise PersistenceContractError(ReasonCode.PERSISTENCE_CONFLICT, "unexpected attributed action in reference storage")
                     return rows[record_ref]
@@ -5416,7 +7791,12 @@ class InMemoryPersistenceAdapterV1(PersistenceAdapterV1):
             for table, rows in self._tables.items():
                 if table == "idempotency_claims":
                     continue
-                for record in rows.values():
+                for record_ref, record in rows.items():
+                    if _lp08_record_reserved_v1(record) or (
+                        type(record_ref) is str and record_ref.startswith("LP08_RESEARCH::")
+                    ):
+                        raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
+                                                       "LP08 research requires its typed owner reader")
                     if _public_record_reserved_v1(record):
                         raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE,
                             "public records require their purpose-specific owner")
@@ -5429,6 +7809,12 @@ class InMemoryPersistenceAdapterV1(PersistenceAdapterV1):
                         records.append(record)
         minimum = datetime.min.replace(tzinfo=UTC)
         return tuple(sorted(records, key=lambda row: (getattr(row, "aggregate_id", ""), getattr(row, "sequence", getattr(row, "event_sequence", 0)), getattr(row, "recorded_at", getattr(row, "created_at", minimum)), getattr(row, "record_id", getattr(row, "economic_event_id", getattr(row, "journal_transaction_id", getattr(row, "transition_id", "")))))))
+
+
+def _lp08_record_reserved_v1(record: object) -> bool:
+    return (getattr(record, "record_type", None) is EconomicRecordTypeV1.LP08_RESEARCH_CONTROL_V1
+            or any(type(value) is str and value.startswith("LP08_RESEARCH::")
+                   for value in (getattr(record, "record_id", None), getattr(record, "aggregate_id", None))))
 
 
 def _public_record_reserved_v1(record: object) -> bool:

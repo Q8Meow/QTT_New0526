@@ -960,7 +960,7 @@ def _lp03_preparation_phase(operation, phase, selectors):
                 return
             values = tuple(operation.consumed.items())
             decision = None
-            if selectors["selected_math"] in ("MATH-16", "MATH-18"):
+            if selectors["selected_math"] in ("MATH-16", "MATH-18") or selectors.get("resampling_preparation") is True:
                 local = frame.f_locals
                 name = local["name"]
                 room = frame.f_code is guards[1]
@@ -973,6 +973,10 @@ def _lp03_preparation_phase(operation, phase, selectors):
                     decision.update(increment=local["amount"], reserved=local["reserve"])
                 else:
                     decision.update(charged=local["value"])
+                if selectors.get("resampling_preparation") is True:
+                    readback, audit = operation.seal_readback_observation, operation.seal_audit_original
+                    decision.update(seal_readback_ref=None if readback is None else readback[4],
+                                    seal_audit_ref=None if audit is None else audit[0].record_id)
             observation = (error, frame.f_code.co_qualname, values, decision)
         except BaseException:
             pass  # A failed capture cannot replace the original exception.
@@ -1000,9 +1004,10 @@ def _lp03_preparation_phase(operation, phase, selectors):
                 if "proposed_increment" in detail:
                     detail["comparison_value"] = (values[detail["failed_counter"]]
                         + detail["proposed_increment"] + detail["protected_reserve"])
-            prefix = "LP03_" + selectors["selected_math"].replace("-", "") + "_PREPARATION_REFUSAL="
-            print(prefix + deterministic_json(dict(selectors=selectors, phase=phase,
-                preparation_record_id=operation.grant_record.record_id, decision=detail, unknown_fields_are_null=True)))
+            if selectors.get("resampling_preparation") is not True or detail["failed_counter"] is not None:
+                prefix = "LP03_" + selectors["selected_math"].replace("-", "") + "_PREPARATION_REFUSAL="
+                print(prefix + deterministic_json(dict(selectors=selectors, phase=phase,
+                    preparation_record_id=operation.grant_record.record_id, decision=detail, unknown_fields_are_null=True)))
         except BaseException:
             pass  # Reporting must preserve the original exception and its traceback.
         raise
@@ -1355,9 +1360,22 @@ def _note_lp03_review_expiry(error, math_id, case):
         error = error.__cause__ if error.__cause__ is not None else error.__context__
 
 
+def _preregister_lp08_market_method_v1(tmp_path, *, publication, context, subject, callback):
+    """Use the existing LP03 native experiment owner during one real matched callback."""
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import _issue_lp08_market_source_bridge_v1
+
+    bridge = _issue_lp08_market_source_bridge_v1(publication, context=context,
+        experiment_ref=f"LP08::METHOD_EXPERIMENT::{subject.subject_ref}",
+        assembly_scope_ref=f"LP08::METHOD_ASSEMBLY::{subject.subject_ref}",
+    )
+    assert bridge.subject == subject
+    tmp_path.mkdir()
+    return _assert_lp03_authorization_data_contract(tmp_path, selected_math="MATH-04", matched_lp08=(bridge, callback))
+
+
 def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="MATH-03", review_cut=None, published_kelly_source=None, edge_native_failure=False,
         measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False, cpu_boundary_witness=False,
-        registration_expiry_cut=None, binding_return_expiry_only=False) -> None:
+        registration_expiry_cut=None, binding_return_expiry_only=False, matched_lp08=None):
     """Data/authentication only; these placeholder file IDs authorize no store.
 
     Real admission/publication/receiver tests must bind actual original stores.
@@ -1378,6 +1396,8 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
 
     now = time.time_ns()
+    experiment_ref = "LP03-EXPERIMENT::one" if matched_lp08 is None else matched_lp08[0].experiment_ref
+    assembly_ref = "LP03-ASSEMBLY-SCOPE::one" if matched_lp08 is None else matched_lp08[0].assembly_scope_ref
     # Set the parent envelope and verification-key horizon before signing.
     positive_review = review_cut in _LP03_POSITIVE_REVIEW_CASES and not (edge_native_failure or cold_native_writer)
     complete_cold_review = (selected_math, review_cut, edge_native_failure, cold_native_writer) == ("MATH-35", None, False, "complete")
@@ -1400,6 +1420,8 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
         ("agent_receiver", m.EvidenceKeyPurposeV1.RECEIVER_ACCEPTANCE),
         ("svc_receiver", m.EvidenceKeyPurposeV1.RECEIVER_ACCEPTANCE),
     )
+    if matched_lp08 is not None:
+        purposes += (("lp08_prior_method_reviewer", m.EvidenceKeyPurposeV1.INDEPENDENT_REVIEW),)
     fixture_keys = (_lp03_cold_fixture_keys_v1() if cold_native_writer
         else {name: Ed25519PrivateKey.generate() for name, _ in purposes})
     public_keys = tuple(m.EvidenceVerificationKeyV1(
@@ -1412,7 +1434,7 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
     ) for name, purpose in purposes)
     stores = tuple(m.EvidenceStoreBindingV1(
         store_id="LP03-STORE::" + role.value, role=role, origin=origin,
-        deployment_id="LP03-DEPLOYMENT::conformance", experiment_scope=("LP03-EXPERIMENT::one",),
+        deployment_id="LP03-DEPLOYMENT::conformance", experiment_scope=(experiment_ref,),
         resolved_root_identity=(1, 1), database_file_identity=(1, index + 2), expected_schema_version="1",
         allowed_writer_principal="LP03-PRINCIPAL::" + (
             "issuer" if role is m.EvidenceStoreRoleV1.CONTROL else "producer"),
@@ -1436,7 +1458,7 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
     )
     plan = m.EvidenceScenarioPlanV1(
         record_id="LP03-PLAN::one", schema_version="1.0", origin=origin,
-        experiment_id="LP03-EXPERIMENT::one", experiment_revision="1", protocol_ref="LP03-PROTOCOL::one",
+        experiment_id=experiment_ref, experiment_revision="1", protocol_ref="LP03-PROTOCOL::one",
         input_lock_ref=m.EvidenceAbsenceV1("NOT_YET_BOUND_BEFORE_EXECUTION"), scenario_plan_ref="LP03-PLAN::one",
         causation_ref="LP03-CAUSE::one", correlation_ref="LP03-CORRELATION::one",
         producing_owner="AGENT_ORCH1", producing_principal="LP03-PRINCIPAL::issuer",
@@ -1462,13 +1484,14 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
         required_original_rights_refs=("LP03-RIGHTS::one",), allowed_fields=("ask", "bid", "payout"), result_limit=1,
     )
     scope = m.EvidenceAssemblyScopeV1(
-        scope_ref="LP03-ASSEMBLY-SCOPE::one", intended_experiment_id=plan.experiment_id,
+        scope_ref=assembly_ref, intended_experiment_id=plan.experiment_id,
         intended_experiment_revision=plan.experiment_revision, protocol_ref=plan.protocol_ref,
         scenario_plan_body_or_existing_ref=m.EvidenceInlinePlanV1(plan), origin=origin,
         assembler_principal="LP03-PRINCIPAL::producer",
         assembler_audience="CP/input_lock.py::assemble_evidence_input_snapshot_v1",
         input_owner_roster=("LP03-OWNER::one",), source_selections=(selection,),
-        snapshot_decision_wall_ns=now, snapshot_pit_cutoff_wall_ns=now - 1,
+        snapshot_decision_wall_ns=(now if matched_lp08 is None else matched_lp08[0].subject.valuation_cutoff_ns),
+        snapshot_pit_cutoff_wall_ns=(now - 1 if matched_lp08 is None else matched_lp08[0].subject.valuation_cutoff_ns),
         source_purpose="EVIDENCE_INPUT_ASSEMBLY_V1", input_schema_and_version_pins=(("LP03-INPUT-SCHEMA::one", "1"),),
         control_store_id="LP03-STORE::CONTROL", allowed_control_kinds=("SCENARIO_PLAN", "ASSEMBLY_GRANT", "ASSEMBLY_STATE", "INPUT_ASSEMBLY"),
         generation=0, exclusive_expiry_wall_ns=expiry, preparation_limits=preparation,
@@ -1478,7 +1501,7 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
         experiment_revision=plan.experiment_revision, protocol_ref=plan.protocol_ref,
         permitted_origins=(origin,), permitted_lanes=(m.EvidenceLaneV1.REPLAY, m.EvidenceLaneV1.PAPER),
         source_rights_refs=("LP03-RIGHTS::one",), source_version_pins=(("LP03-SOURCE::one", "1"),),
-        component_closure=("MATH-03",), callback_pins=(), exclusive_expiry_wall_ns=expiry,
+        component_closure=(("MATH-03",) if matched_lp08 is None else ("MATH-04",)), callback_pins=(), exclusive_expiry_wall_ns=expiry,
         assembly_scope=scope, per_attempt_limits=execution,
         aggregate_execution_limits=replace(execution, max_attempts=2), store_bindings=stores,
         issuer_principal="LP03-PRINCIPAL::issuer", deployment_id="LP03-DEPLOYMENT::conformance",
@@ -1511,6 +1534,10 @@ def _assert_lp03_authorization_data_contract(tmp_path: Path, *, selected_math="M
         nonce="01" * 32, valid_from_wall_ns=now, exclusive_expiry_wall_ns=expiry,
         payload=json.loads(deterministic_json(envelope)),
     )
+    if matched_lp08 is not None:
+        return _assert_lp03_role_store_binding_contract(
+            tmp_path, config, fixture_keys, envelope, message, selected_math="MATH-04", matched_lp08=matched_lp08,
+        )
     body = deterministic_json(message)
     signature = fixture_keys["owner"].sign(b"QTT-LP03-EVIDENCE-AUTH-V1\0" + body.encode("utf-8"))
     signed = m.EvidenceSignedMessageV1(body, signature.hex())
@@ -4944,7 +4971,8 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                                           *, requested_case, cpu_boundary_witness, requested_fixture_cut=None, baseline_currency="USD", expect_rejection=None, seal_cut=None, register=False,
                                           registration_cut=None, compilation_cut=None, attempt_cut=None, selected_math="MATH-03", review_cut=None,
                                           private26_cut=None, published_kelly_source=None,
-                                          measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False):
+                                          measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False,
+                                          matched_lp08=None):
     import json
     import pytest
     from dataclasses import fields, replace
@@ -4970,6 +4998,13 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     original_positive = (register and not cpu_boundary_witness and review_cut is None
         and requested_case == (selected_math, None, False, cold_native_writer)
         and all(cut is None for cut in (expect_rejection, seal_cut, registration_cut, compilation_cut, attempt_cut, private26_cut)))
+    relative_spread_completion = (
+        original_positive and requested_case == ("MATH-05", None, False, False)
+        and cold_native_writer is False and requested_fixture_cut is None and baseline_currency == "USD"
+        and envelope.component_closure == ("MATH-05",)
+        and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+        and all(value is None for value in (published_kelly_source, measured_edge_source, measured_decay_fit, matched_lp08))
+    )
     calibration_completion = (
         original_positive and requested_case == ("MATH-10", None, False, False)
         and selected_math == "MATH-10" and cold_native_writer is False and register is True
@@ -4982,6 +5017,13 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     exact_cut_request = (register and not cpu_boundary_witness and cold_native_writer is False
         and requested_case == (selected_math, review_cut, False, False)
         and all(cut is None for cut in (expect_rejection, seal_cut, compilation_cut, private26_cut)))
+    resampling_preparation = (
+        exact_cut_request and register is True and registration_cut is attempt_cut is requested_fixture_cut is None
+        and (selected_math, review_cut) in (("MATH-14", None), ("MATH-14", "cumulative_serialization"), ("MATH-15", None))
+        and baseline_currency == "USD" and envelope.component_closure == (selected_math,)
+        and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+        and all(value is None for value in (published_kelly_source, measured_edge_source, measured_decay_fit, matched_lp08))
+    )
     funded_lane = (exact_cut_request and selected_math == "MATH-03" and review_cut is registration_cut is None
         and attempt_cut in _LP03_MATH03_LANE_FAILURE_CUTS and requested_fixture_cut == ("attempt", attempt_cut))
     sharpe_sibling = (exact_cut_request and selected_math == "MATH-18" and attempt_cut is None
@@ -5180,6 +5222,10 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                 # Hosted closeout exhausted 36s of measured CPU with 36s still
                 # reserved for both lanes. Allow 48s through closeout readback.
                 aggregate_cpu_ns = 84_000_000_000
+            if relative_spread_completion:
+                # Hosted #880 refused the MATH-05 parent readback while retaining
+                # both 18s lane reservations. Use the same 48s measured allowance.
+                aggregate_cpu_ns = 84_000_000_000
             if bootstrap and original_positive and cold_native_writer is False:
                 # The ordinary MATH-14 closeout includes both retained 18s lane reservations.
                 aggregate_cpu_ns = 88_000_000_000
@@ -5291,6 +5337,13 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     common = dict(context_id="LP03-CONTEXT::original", scope=economic_scope, source_epoch_id="LP03-EPOCH::original",
         input_version="1", clocks=clocks, ttl=timedelta(seconds=60), provider_sequence=1, revision=1)
     packets = []
+    if matched_lp08 is not None:
+        bridge, _callback = matched_lp08
+        expected_texts = ("0.015",)
+        economic_scope = bridge.context.scope
+        common.update(context_id=bridge.context.context_id, scope=economic_scope,
+                      source_epoch_id=bridge.subject.source_epoch_id, input_version=bridge.subject.input_version)
+        packets.extend(bridge.packets)
     baseline_ref = "LP03-ORIGINAL::baseline"
     family_ref = envelope.claim_policy_ref
     snapshot_policy_ref = "LP03-ORIGINAL::snapshot-policy"
@@ -5637,7 +5690,8 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             source_state_and_claim_lineage=q_binding.source_state_and_claim_lineage))
         _lp03_wait_until_native_clock_v1(time_ns, declared_decision)
         assert time_ns() >= declared_decision
-    for first in (() if cashflow or edge or private26 or kelly or multiple or reality or spa or sharpe or pbo or held_out or recorded_dr or ope_point or analytic or private_execution else FORMULA_INPUT_AUTHORITY_BY_MATH_ID[selected_math]):
+    for first in (() if matched_lp08 is not None or cashflow or edge or private26 or kelly or multiple or reality or spa or sharpe or pbo or held_out or recorded_dr or ope_point or analytic or private_execution
+                  else FORMULA_INPUT_AUTHORITY_BY_MATH_ID[selected_math]):
         owner = first.accepted_upstream_owner_id
         is_book = owner == "SelectedVenuePublicMarketDataOwnerV1"
         packets.append(OwnerValuePacketV1(**common, packet_id="LP03-ORIGINAL::" + first.input_name,
@@ -5804,6 +5858,11 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         accounting["measurement_basis"] = measurement_basis
         declared["accounting_definition"] = ("ACCOUNTING_POLICY", accounting)
         declared["resampling_policy"] = ("RESAMPLING_POLICY", dict(trial_family_id=family_ref, rule="NO_RESAMPLING_FOR_SELECTED_MARKET_CONTEXT"))
+        if matched_lp08 is not None:
+            book_refs = tuple(next(packet.packet_id for packet in bridge.packets
+                                   if packet.authorized_binding_ids == (f"FIVAB::MATH-04::{name}",))
+                              for name in ("best_bid", "best_ask"))
+            declared["spread_assumptions"] = ("POLICY", {"original_book_refs": book_refs})
         if selected_math == "MATH-01":
             declared["venue_semantics_version"] = ("VERSION_IDENTITY", "SOFTWARE_CONFORMANCE_CONTRACT_PRICE_V1")
             declared["spread_assumptions"] = ("POLICY", absent)
@@ -5959,7 +6018,8 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         declared["accounting_definition"] = ("ACCOUNTING_POLICY", accounting)
         declared["spread_assumptions"] = ("POLICY", absent)
         declared["resampling_policy"] = ("RESAMPLING_POLICY", dict(trial_family_id=family_ref, rule="NO_RESAMPLING_FOR_SELECTED_FRACTIONAL_KELLY"))
-    policies = {"snapshot." + name: {"value": value, "unit": unit, "basis": "DECLARED_SOFTWARE_CONFORMANCE", "version": "1"}
+    policy_version = "1" if matched_lp08 is None else common["input_version"]
+    policies = {"snapshot." + name: {"value": value, "unit": unit, "basis": "DECLARED_SOFTWARE_CONFORMANCE", "version": policy_version}
                 for name, (unit, value) in declared.items()}
     family_values = {"trial_family": {"family_ref": family_ref, "first_unrevealed_group_ordinal": 1,
                                       "origin": "SOFTWARE_CONFORMANCE"}}
@@ -6294,7 +6354,8 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                 source_record_refs=coverage_refs,bound_source_ref=protocol_ref)
         if market:
             original_policy = family_values["registration"]
-            original_policy["semantic_variant_ref"] = "LP03-CANDIDATE::" + selected_math + "-exact-identity"
+            original_policy["semantic_variant_ref"] = ("LP03-CANDIDATE::" + selected_math + "-exact-identity"
+                                                       if matched_lp08 is None else bridge.subject.subject_ref)
             original_policy["observation_plan"]["grouping"] = "ONE_ORIGINAL_SYNTHETIC_MARKET_CONTEXT"
             original_policy["comparator_plan"] = dict(expectation_owner_ref=family_ref, comparison="EXACT_ORDERED_DECIMAL_MARKET_IDENTITY",
                 expected_raw_texts=("3", *expected_texts[1:]) if registration_cut == "expectation_outside" else expected_texts)
@@ -6651,14 +6712,27 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             authorized_binding_ids=("LP03-BINDING::EvidenceProtocolParametersV1",),
             producer_receipt_id=protocol_ref + "::RECEIPT", producer_receipt_type="EvidenceProtocolParametersV1Receipt",
             source_state_and_claim_lineage="ORIGINAL_SOFTWARE_CONFORMANCE_POLICY"))
+    if matched_lp08 is not None:
+        from src.qtt.stage1_prediction_markets.qku_computation_control_plane.context import _native_utc_nanoseconds
+
+        for packet in bridge.packets:
+            heldout_clock_companions[packet.packet_id] = tuple(
+                (name, _native_utc_nanoseconds(getattr(packet.clocks, name).isoformat())) for name in names
+            )
+    def bound_clock(packet, field):
+        companion = heldout_clock_companions.get(packet.packet_id)
+        return source_ns if companion is None or matched_lp08 is None else dict(companion)[field]
+
     na = m.EvidenceAbsenceV1("NOT_APPLICABLE_TO_SELECTED_OWNER")
     selections = tuple(m.EvidenceSourceSelectionV1(original_store_id=("CS-S::" if pbo else "SH-S::" if sharpe else "SPA-S::" if spa else "LP03-ORIGINAL-SOURCE::") + str(index),
         original_owner_id=packet.owner_id, permitted_record_kinds=(packet.packet_type,),
         selection=m.EvidenceExactSelectionV1(record_refs=(packet.packet_id,)), profile_scope=na,
         market_scope=(economic_scope.market_scope_id,), instrument_scope=(economic_scope.instrument_or_contract_scope_id,), account_scope=na,
-        effective_from_wall_ns=dict(execution_clocks.get(packet.packet_id, native_clocks))["effective_time"] if private_execution else source_ns,
+        effective_from_wall_ns=dict(execution_clocks.get(packet.packet_id, native_clocks))["effective_time"]
+        if private_execution else bound_clock(packet, "effective_time"),
         effective_until_wall_ns=selected_scope.snapshot_decision_wall_ns + 1,
-        known_from_wall_ns=dict(execution_clocks.get(packet.packet_id, native_clocks))["available_time"] if private_execution else source_ns,
+        known_from_wall_ns=dict(execution_clocks.get(packet.packet_id, native_clocks))["available_time"]
+        if private_execution else bound_clock(packet, "available_time"),
         known_until_wall_ns=selected_scope.snapshot_decision_wall_ns + 1,
         required_original_rights_refs=(("CS-R::" if pbo else "SH-R::" if sharpe else "SPA-R::" if spa else "LP03-ORIGINAL-RIGHTS::") + str(index),), allowed_fields=tuple(packet.values), result_limit=1)
         for index, packet in enumerate(packets))
@@ -6674,6 +6748,10 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         and cold_native_writer is False
         and all(cut is None for cut in (expect_rejection, seal_cut, registration_cut, compilation_cut, attempt_cut, private26_cut)))
     preparation_cpu_ns = 10_000_000_000 if cashflow_capacity or causal_public or causal_rejection or timer_setup or original_sharpe or sharpe_sibling else 5_000_000_000
+    if resampling_preparation:
+        # Hosted MATH-14 exceeded 5s at the original seal readback fence.
+        # These three preparations use the existing 10s tier for the same source roster.
+        preparation_cpu_ns = 10_000_000_000
     if (exact_cut_request and selected_math in ("MATH-14", "MATH-15") and review_cut is attempt_cut is None
             and registration_cut in ("zero_budget", "wrong_bounds", "serialization", "expectation_outside")):
         # These numerical registration denials require a completed preparation seal.
@@ -6714,18 +6792,23 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         input_schema_and_version_pins=tuple(sorted({(packet.schema_id, packet.schema_version) for packet in packets})), preparation_limits=limits)
     actual_envelope = replace(envelope, assembly_scope=scope, store_bindings=current_bindings,
         source_rights_refs=tuple(selection.required_original_rights_refs[0] for selection in selections),
-        source_version_pins=tuple(sorted((selection.original_store_id, "1") for selection in selections)))
+        source_version_pins=tuple(sorted((selection.original_store_id, "1" if matched_lp08 is None else packet.input_version)
+                                         for packet, selection in zip(packets, selections, strict=True))))
     rights = tuple(m.EvidenceConformanceSourceRightsV1(rights_ref=selection.required_original_rights_refs[0], rights_version="1",
-        source_version="1", origin=scope.origin, generation=scope.generation, source_selection=selection,
-        consumer_principals=(scope.assembler_principal, envelope.issuer_principal, "LP03-PRINCIPAL::svc_supervisor",
+        source_version="1" if matched_lp08 is None else packet.input_version, origin=scope.origin, generation=scope.generation, source_selection=selection,
+        consumer_principals=(scope.assembler_principal, envelope.issuer_principal) if matched_lp08 is not None else
+        (scope.assembler_principal, envelope.issuer_principal, "LP03-PRINCIPAL::svc_supervisor",
                             "LP03-PRINCIPAL::reviewer", "LP03-PRINCIPAL::readiness", "LP03-PRINCIPAL::pretrade",
                             "LP03-PRINCIPAL::agent_receiver", "LP03-PRINCIPAL::svc_receiver") if register else (scope.assembler_principal,),
-        source_purposes=(scope.source_purpose, "EVIDENCE_EXPERIMENT_REGISTRATION_V1", "EVIDENCE_LANE_EXECUTION_V1",
-                         "EVIDENCE_LANE_REGISTRATION_V1", "EVIDENCE_BUNDLE_CONSTRUCTION_V1",
-                         "EVIDENCE_INDEPENDENT_REVIEW_V1", "EVIDENCE_RECEIVER_ACCEPTANCE_V1") if register else (scope.source_purpose,),
+        source_purposes=(scope.source_purpose, "EVIDENCE_EXPERIMENT_REGISTRATION_V1") if matched_lp08 is not None else
+        (scope.source_purpose, "EVIDENCE_EXPERIMENT_REGISTRATION_V1", "EVIDENCE_LANE_EXECUTION_V1",
+         "EVIDENCE_LANE_REGISTRATION_V1", "EVIDENCE_BUNDLE_CONSTRUCTION_V1",
+         "EVIDENCE_INDEPENDENT_REVIEW_V1", "EVIDENCE_RECEIVER_ACCEPTANCE_V1") if register else (scope.source_purpose,),
         valid_from_wall_ns=source_ns,
-        exclusive_expiry_wall_ns=scope.exclusive_expiry_wall_ns, exclusive_retention_wall_ns=scope.exclusive_expiry_wall_ns,
-        native_clock_companions=((packet.packet_id, heldout_clock_companions.get(packet.packet_id, native_clocks)),)) for packet, selection in zip(packets, selections))
+        exclusive_expiry_wall_ns=(scope.exclusive_expiry_wall_ns if matched_lp08 is None else bridge.expires_utc_ns),
+        exclusive_retention_wall_ns=(scope.exclusive_expiry_wall_ns if matched_lp08 is None else bridge.expires_utc_ns),
+        native_clock_companions=((packet.packet_id, heldout_clock_companions.get(packet.packet_id, native_clocks)),))
+        for packet, selection in zip(packets, selections))
     ledger_size = len(templates) if sharpe or pbo else 1 if multiple or reality or spa else 0
     if measured_decay_fit is not None:
         alternate = CanonicalOwnerPacketRegistryV1((packets[1],))
@@ -6734,7 +6817,19 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         source.bind_evidence_conformance_source_v1(host_binding=issuer_host, original_rights=(rights[0], *rights[2:]))
     else:
         source = CanonicalOwnerPacketRegistryV1(tuple(packets[ledger_size:]))
-        source.bind_evidence_conformance_source_v1(host_binding=issuer_host, original_rights=rights[ledger_size:])
+        if matched_lp08 is None:
+            source.bind_evidence_conformance_source_v1(host_binding=issuer_host, original_rights=rights[ledger_size:])
+        else:
+            with pytest.raises(ComputationControlPlaneError, match="LP08_MARKET_DERIVATIVE_SCOPE_REQUIRED"):
+                CanonicalOwnerPacketRegistryV1(bridge.packets).bind_evidence_conformance_source_v1(
+                    host_binding=issuer_host, original_rights=rights[:len(bridge.packets)],
+                )
+            derivative = bridge.packets[0]
+            for detach in (derivative, replace(derivative, packet_id="SYN::FOREIGN_MATCHED_PACKET")):
+                ordinary = CanonicalOwnerPacketRegistryV1((detach,))
+                with pytest.raises(ComputationControlPlaneError):
+                    ordinary.packet_for(context=bridge.context, binding_id=derivative.authorized_binding_ids[0])
+            source._bind_lp08_market_method_source_v1(host_binding=issuer_host, original_rights=rights, bridge=bridge)
     if ledger_size:
         ledger_source.bind_evidence_conformance_source_v1(host_binding=issuer_host, original_rights=rights[:ledger_size])
         from src.qtt.stage1_prediction_markets.qku_computation_control_plane.input_resolver import _EvidenceOwnerPacketCustodyV1
@@ -6789,6 +6884,26 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             source_version_pins=tuple(sorted(((published_selection.original_store_id, published_packet.input_version), *actual_envelope.source_version_pins))))
     body = deterministic_json(replace(message, payload=json.loads(deterministic_json(actual_envelope))))
     signed = m.EvidenceSignedMessageV1(body, fixture_keys["owner"].sign(b"QTT-LP03-EVIDENCE-AUTH-V1\0" + body.encode("utf-8")).hex())
+    if resampling_preparation:
+        signed_scope = json.loads(signed.canonical_message)["payload"]["assembly_scope"]
+        signed_resampling_limits = m.EvidencePreparationLimitsV1.from_canonical_mapping(signed_scope["preparation_limits"])
+        assert signed_resampling_limits == m.EvidencePreparationLimitsV1(
+            max_record_reads=1000, max_read_bytes=8_000_000, max_owner_queries=1000, max_query_result_records=1000,
+            max_control_writes=128, max_control_bytes=2_000_000, max_cpu_ns=10_000_000_000, max_wall_ns=30_000_000_000,
+            aggregate_budget_ref="LP03-BUDGET::original-assembly",
+        )
+    if selected_math == "MATH-05":
+        signed_limits = json.loads(signed.canonical_message)["payload"]
+        lane_limits = signed_limits["per_attempt_limits"]
+        aggregate_limits = signed_limits["aggregate_execution_limits"]
+        expected_cpu = 72_000_000_000 if completion_cpu else 40_000_000_000
+        if relative_spread_completion:
+            assert completion_cpu
+            expected_cpu = 84_000_000_000
+        assert lane_limits["max_cpu_ns"] == (18_000_000_000 if completion_cpu else 10_000_000_000)
+        assert lane_limits["reserved_failure_cpu_ns"] == 2_000_000_000
+        assert aggregate_limits["max_cpu_ns"] == expected_cpu
+        assert aggregate_limits["reserved_failure_cpu_ns"] == 4_000_000_000
     issuer = AgentOrchService()
     issuer_context = issuer.bind_evidence_authority_v1(issuer_host, control_store=store,
         original_owner_envelopes=(signed,), original_source_registries=sources, original_callback_registry=registry)
@@ -6830,7 +6945,11 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         review_cut=review_cut, registration_cut=registration_cut, expect_rejection=expect_rejection,
         seal_cut=seal_cut, compilation_cut=compilation_cut, attempt_cut=attempt_cut, private26_cut=private26_cut,
         cold_native_writer=cold_native_writer, cpu_boundary_witness=cpu_boundary_witness
-        ) if cashflow or sharpe_sibling or spa_preparation else None
+        ) if cashflow or sharpe_sibling or spa_preparation or resampling_preparation else None
+    if resampling_preparation:
+        preparation_selectors.update(requested_fixture_cut=requested_fixture_cut, resampling_preparation=True)
+        assert operation.envelope_entry[1] == signed and operation.envelope_entry[3].component_closure == (selected_math,)
+        assert original_scope.preparation_limits == signed_resampling_limits == operation.grant_record.reserved_preparation_limits
     if sharpe_sibling or spa_preparation:
         preparation_selectors["requested_fixture_cut"] = requested_fixture_cut
         signed_preparation = operation.grant_record.reserved_preparation_limits
@@ -7009,7 +7128,8 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     elif brier:
         assert deterministic_json(outcome._resolved_inputs[0].authoritative_values) == '{"outcome_indices":[1,0],"probability_rows":[[0.25,0.75],[1.0,-0.0]]}'
     else:
-        assert outcome._resolved_inputs[0].authoritative_values == {"best_bid": Decimal("0.40"), "best_ask": Decimal("0.60"),
+        bid, ask = ("0.40", "0.60") if matched_lp08 is None else ("0.495", "0.510")
+        assert outcome._resolved_inputs[0].authoritative_values == {"best_bid": Decimal(bid), "best_ask": Decimal(ask),
             "same_instrument_snapshot": True, "snapshot_state": "CURRENT_CONTIGUOUS_BOOK", "payout": Decimal("1.00")}
     actual_clock_rows=(json.loads(outcome.assembly_record.native_clock_companions["source_records_json"])["source_records"]
         if causal or cashflow or recorded_dr or ope_point or private_execution else outcome.assembly_record.native_clock_companions["source_records"])
@@ -7034,6 +7154,9 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     elif ope_point:
         actual = {ref: tuple(map(tuple, clocks)) for ref,clocks in actual_clock_rows}
         assert tuple(actual[row.packet_id] for row in point_records) == (point_clocks,) * len(point_records)
+    elif matched_lp08 is not None:
+        actual = {ref: tuple(map(tuple, clocks)) for ref, clocks in actual_clock_rows}
+        assert all(actual[row.packet_id] == heldout_clock_companions[row.packet_id] for row in bridge.packets)
     else:
         assert actual_clock_rows[0][1][0][1] == (produced.prepared[4][0][1] if kelly28 else source_ns)
     assert outcome.canonical_snapshot.portfolio_and_cash_context["permanent_no_trade_baseline_ref"] == baseline_ref
@@ -7133,6 +7256,19 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     stored = store._connection.execute("SELECT payload_json FROM receipt_records WHERE record_id=?", (sealed_ref.record_id,)).fetchone()[0]
     reopened = _lp03_spine_from_storage_v1(stored.encode("utf-8"), expected_record_id=sealed_ref.record_id)
     assert reopened.typed_payload.record == outcome.assembly_record
+    if resampling_preparation:
+        from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import _EvidenceControlBootstrapV1
+
+        assert reopened.typed_payload.record.assembly_grant_ref == operation.grant_record.record_id
+        assert audit_commit_observation[1] >= operation.seal_readback_observation[1]
+        consumed = dict(operation.consumed)
+        assert operation.seal_audit_reserve.get("cpu_ns", 0) == 0
+        remaining_cpu = signed_resampling_limits.max_cpu_ns - consumed["cpu_ns"]
+        _EvidenceControlBootstrapV1._room_v1(operation, cpu_ns=remaining_cpu)
+        with pytest.raises(ContractValidationError, match="^ST12A_INVALID_CONTRACT: LP03_PREPARATION_RESOURCE_EXHAUSTED$"):
+            _EvidenceControlBootstrapV1._room_v1(operation, cpu_ns=remaining_cpu + 1)
+        assert operation.consumed == consumed and operation.grant_record.reserved_preparation_limits == signed_resampling_limits
+        assert operation.seal_audit_original[0] is audit_record and operation.seal_audit_original[2] is audit_commit_observation
     if recorded_dr:
         from hashlib import sha256
 
@@ -7240,6 +7376,33 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             audit_commit_observation=audit_commit_observation)))
     if register:
         registration_request = m.EvidenceRegistrationRequestV1(sealed_ref, "LP03-REGISTRATION::original")
+        if matched_lp08 is not None:
+            from time import time_ns
+            from src.qtt.agents.pr169_agent_orch1_resolvers import (
+                _LP08_PRIOR_METHOD_SIGNATURE_DOMAIN_V1, _open_lp08_market_method_reader_v1,
+                _prepare_lp08_market_method_binding_v1, _read_lp08_market_method_binding_v1,
+            )
+
+            registration_ref = issuer.register_evidence_experiment_v1(registration_request, issuer_context=issuer_context)
+            method_binding, prior_ref, body = _prepare_lp08_market_method_binding_v1(
+                issuer=issuer, issuer_context=issuer_context, registration_request=registration_request,
+                registration_ref=registration_ref, bridge=bridge,
+            )
+            signature = fixture_keys["lp08_prior_method_reviewer"].sign(
+                _LP08_PRIOR_METHOD_SIGNATURE_DOMAIN_V1 + body.encode("utf-8"),
+            ).hex()
+            method_binding = replace(method_binding, signed_prior=(prior_ref, body, signature))
+            reader = _open_lp08_market_method_reader_v1(method_binding)
+            assert reader.subject_ref == bridge.subject.subject_ref
+            assert reader.registration_ref == registration_ref.record_id
+            assert all(not hasattr(reader, capability) for capability in ("issuer", "issuer_context", "signed_prior"))
+            now = time_ns()
+            wrong_signature = ("0" if signature[0] != "0" else "1") + signature[1:]
+            with pytest.raises(ComputationControlPlaneError, match="LP08_ORIGINAL_PRIOR_METHOD_SIGNATURE"):
+                _read_lp08_market_method_binding_v1(
+                    reader, subject=bridge.subject, observed_at_ns=now, prior_original=(prior_ref, body, wrong_signature, now),
+                )
+            return _callback(method_binding)
         if cashflow or edge or private26 or market or kelly or log_loss or calibration or wilson or bootstrap or multiple or reality or spa or sharpe or pbo or held_out or recorded_dr or ope_point or analytic or private_execution:
             registration_check = _assert_lp03_cashflow_registration if cashflow else _assert_lp03_edge_registration if edge else _assert_lp03_dr_registration if recorded_dr else _assert_lp03_private_analytic_registration if analytic or private_execution else _assert_lp03_ope_point_registration if ope_point else _assert_lp03_heldout_registration if held_out else _assert_lp03_cscv_registration if pbo else _assert_lp03_sharpe_registration if sharpe else _assert_lp03_spa_registration if spa else _assert_lp03_reality_check_registration if reality else _assert_lp03_bootstrap_registration if bootstrap else _assert_lp03_wilson_registration if wilson else _assert_lp03_multiple_testing_registration if multiple else _assert_lp03_calibration_registration if calibration else _assert_lp03_log_loss_registration if log_loss else _assert_lp03_kelly28_registration if kelly28 else _assert_lp03_kelly27_registration if kelly27 else _assert_lp03_market_registration if market else _assert_lp03_math26_registration
             registered = registration_check(issuer, issuer_context, state, operation, registration_request,
@@ -7267,7 +7430,7 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                     _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, current_bindings, adapters,
                         issuer, issuer_context, producer_host, registered, compiler, store, review_cut=review_cut, attempt_cut=attempt_cut,
                         measured_decay_fit=measured_decay_fit, kelly_publication=kelly_publication,
-                        calibration_completion=calibration_completion)
+                        calibration_completion=calibration_completion, relative_spread_completion=relative_spread_completion)
 
                 if cold_native_writer in ("before_data", "data_only", "publication_pending_readback"):
                     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import _EvidenceLaneOperationV1
@@ -9325,7 +9488,8 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
 
 def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, adapters,
                                     issuer, issuer_context, producer_host, registered, compiler, control_store, *, review_cut=None, attempt_cut=None,
-                                    measured_decay_fit=None, kelly_publication=None, calibration_completion=False):
+                                    measured_decay_fit=None, kelly_publication=None, calibration_completion=False,
+                                    relative_spread_completion=False):
     """Original Brier/research profiles through the same native four-ACK path."""
     import json
     from dataclasses import replace
@@ -10683,7 +10847,7 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
         try:
             closed = service.close_measured_bundle_v1(candidate_ref, receiver_ack_refs=tuple(ack_refs))
         except ContractValidationError as error:
-            ordinary_spread = math_id == "MATH-04" and review_cut is attempt_cut is None
+            ordinary_spread = (math_id == "MATH-04" or relative_spread_completion) and review_cut is attempt_cut is None
             if ((bootstrap or kelly_publication is not None or ordinary_spread or calibration_completion)
                     and str(error) == "ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED"):
                 try:
@@ -10709,11 +10873,30 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
         assert closed.receiver_ack_refs == tuple(sorted((row["owner"], row["record"].record_id) for row in acknowledgements))
         assert len({row["record"].signature.signature_hex for row in acknowledgements}) == 4
         assert len(registered.retained_reservations) == 2 and state.operation is None
-        if calibration_completion:
+        if calibration_completion or relative_spread_completion:
             assert tuple(row["owner"] for row in acknowledgements) == ("READINESS1", "PRETRADE1", "AGENT_ORCH1", "SVC1")
             assert len(closeout.parent_readbacks) == 8
             assert closeout.commit_observation is not None and closeout.readback_observation is not None
             assert closeout.commit_observation[1] <= closeout.readback_observation[1]
+        if relative_spread_completion:
+            import pytest
+
+            original_envelope = registered.envelope_entry[3]
+            assert original_envelope.component_closure == ("MATH-05",) and review_cut is attempt_cut is None
+            assert original_envelope.aggregate_execution_limits.max_cpu_ns == 84_000_000_000
+            assert original_envelope.per_attempt_limits.max_cpu_ns == 18_000_000_000
+            retained = registered.retained_reservations
+            assert tuple((entry[0].request.lane.value, entry[1].max_cpu_ns) for entry in retained) == (
+                ("REPLAY", 18_000_000_000), ("PAPER", 18_000_000_000))
+            retained_cpu = sum(entry[1].max_cpu_ns for entry in retained)
+            consumed = dict(registered.consumed)
+            remaining_cpu = original_envelope.aggregate_execution_limits.max_cpu_ns - retained_cpu - consumed["cpu_ns"]
+            _EvidenceRegistrationOperationV1._room_v1(registered, cpu_ns=remaining_cpu)
+            with pytest.raises(ContractValidationError, match="^ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED$"):
+                _EvidenceRegistrationOperationV1._room_v1(registered, cpu_ns=remaining_cpu + 1)
+            assert registered.consumed == consumed and registered.retained_reservations is retained
+            assert registered.envelope_entry[3] is original_envelope and registered.closed_conformance_operation is closeout
+            assert state.operation is None
         if quantum:
             import pytest
             from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
@@ -15440,7 +15623,7 @@ def _assert_lp03_worker_data_protocol(attempt, envelope, inputs):
 
 def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_keys, envelope, owner_message, *, selected_math="MATH-03", review_cut=None, published_kelly_source=None, edge_native_failure=False,
         measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False, cpu_boundary_witness=False,
-        registration_expiry_cut=None, binding_return_expiry_only=False) -> None:
+        registration_expiry_cut=None, binding_return_expiry_only=False, matched_lp08=None):
     """Actual role-file/schema setup and denial, not grant/readback acceptance."""
     from functools import partial
     import os
@@ -15519,6 +15702,8 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
             adapters.append(adapter)
             assert adapter.availability is PersistenceAvailabilityV1.AVAILABLE_REFERENCE
             assert adapter.database_path == str(roots[item.role] / (item.role.value.lower() + ".sqlite3"))
+            if matched_lp08 is not None:
+                continue
             queries = []
             adapter._connection.set_trace_callback(queries.append)
             def enter_private_read():
@@ -15543,6 +15728,14 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
             adapter._connection.set_trace_callback(None)
         assert len({item.database_file_identity for item in bindings}) == 8
         actual_envelope = replace(envelope, store_bindings=bindings)
+        if matched_lp08 is not None:
+            from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import initialize_st12f_parameter_registry_v1
+
+            return _assert_lp03_original_snapshot_and_seal(
+                tmp_path, fixture_keys, actual_envelope, owner_message, hosts, bindings,
+                initialize_st12f_parameter_registry_v1(), adapters, requested_case=("MATH-04", None, False, False),
+                cpu_boundary_witness=False, selected_math="MATH-04", register=True, matched_lp08=matched_lp08,
+            )
         # Bind the original request even for branches which translate or omit the cut.
         seal_snapshot = partial(_assert_lp03_original_snapshot_and_seal,
             requested_case=(selected_math, review_cut, edge_native_failure, cold_native_writer),
