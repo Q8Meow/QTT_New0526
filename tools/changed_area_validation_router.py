@@ -14,7 +14,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.ci_branch_context import G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
+from tools.ci_branch_context import (
+    G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+    G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
+)
 from tools.repo_path_refs import normalize_repo_ref
 from tools.validation_scope_registry import (
     S1_LAUNCH_GRAPH_ALLOWED_EXACT_PATHS,
@@ -529,12 +532,12 @@ def build_router_result(router_input: RouterInput) -> RouterResult:
         }
         for validator_ids in classified_files.values():
             required_ids.update(validator_ids)
-        if (
-            router_input.current_branch == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
-            or (
-                router_input.is_pull_request
-                and router_input.github_head_ref == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
-            )
+        g1_scope_branches = {
+            G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+            G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
+        }
+        if router_input.current_branch in g1_scope_branches or (
+            router_input.is_pull_request and router_input.github_head_ref in g1_scope_branches
         ):
             # G1's path guard must run even when the diff contains no admitted paths.
             required_ids.add("validate_idempotence_runtime_containment")
