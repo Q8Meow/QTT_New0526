@@ -229,6 +229,7 @@ S1_LP05_EXECUTION_SCIENCE_BRANCH = "s1-lp05-execution-science"
 S1_LP06_PORTFOLIO_ECONOMICS_BRANCH = "s1-lp06-portfolio-economics"
 S1_LP07_GROUNDED_LLM_BRANCH = "s1-lp07-grounded-llm"
 S1_LP08_BOUNDED_RESEARCH_BRANCH = "s1-lp08-bounded-research-scouting"
+G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH = "codex/g1-treasury-no-llm-qualification"
 EXACT_SCOPE_LAUNCH_BRANCHES = frozenset(
     {
         S1_LP03_EVIDENCE_PLATFORM_RESTART_BRANCH,
@@ -237,6 +238,7 @@ EXACT_SCOPE_LAUNCH_BRANCHES = frozenset(
         S1_LP06_PORTFOLIO_ECONOMICS_BRANCH,
         S1_LP07_GROUNDED_LLM_BRANCH,
         S1_LP08_BOUNDED_RESEARCH_BRANCH,
+        G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
     }
 )
 S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH = (
@@ -306,6 +308,7 @@ OWNER_AUTHORIZED_VALIDATION_BRANCHES = frozenset(
         S1_LP06_PORTFOLIO_ECONOMICS_BRANCH,
         S1_LP07_GROUNDED_LLM_BRANCH,
         S1_LP08_BOUNDED_RESEARCH_BRANCH,
+        G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
         S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH,
         F12_EXACT_TIME_COMPOSITION_BRANCH,
         F13_PRIVATE_CLOCK_STORAGE_REPLAY_BRANCH,
@@ -2907,6 +2910,11 @@ def is_owner_authorized_validation_branch(branch: str) -> bool:
     """Recognize an exact validation-only branch without roadmap authority."""
 
     normalized = normalize_branch_context(branch)
+    if (
+        normalized == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
+        and github_actions_pull_request_detached_context_active()
+    ):
+        return os.getenv("GITHUB_HEAD_REF") == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
     return normalized in OWNER_AUTHORIZED_VALIDATION_BRANCHES
 
 
