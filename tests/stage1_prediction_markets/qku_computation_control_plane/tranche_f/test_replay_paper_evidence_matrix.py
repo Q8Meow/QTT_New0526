@@ -960,7 +960,7 @@ def _lp03_preparation_phase(operation, phase, selectors):
                 return
             values = tuple(operation.consumed.items())
             decision = None
-            if selectors["selected_math"] in ("MATH-16", "MATH-18"):
+            if selectors["selected_math"] in ("MATH-16", "MATH-18") or selectors.get("resampling_preparation") is True:
                 local = frame.f_locals
                 name = local["name"]
                 room = frame.f_code is guards[1]
@@ -973,6 +973,10 @@ def _lp03_preparation_phase(operation, phase, selectors):
                     decision.update(increment=local["amount"], reserved=local["reserve"])
                 else:
                     decision.update(charged=local["value"])
+                if selectors.get("resampling_preparation") is True:
+                    readback, audit = operation.seal_readback_observation, operation.seal_audit_original
+                    decision.update(seal_readback_ref=None if readback is None else readback[4],
+                                    seal_audit_ref=None if audit is None else audit[0].record_id)
             observation = (error, frame.f_code.co_qualname, values, decision)
         except BaseException:
             pass  # A failed capture cannot replace the original exception.
@@ -1000,9 +1004,10 @@ def _lp03_preparation_phase(operation, phase, selectors):
                 if "proposed_increment" in detail:
                     detail["comparison_value"] = (values[detail["failed_counter"]]
                         + detail["proposed_increment"] + detail["protected_reserve"])
-            prefix = "LP03_" + selectors["selected_math"].replace("-", "") + "_PREPARATION_REFUSAL="
-            print(prefix + deterministic_json(dict(selectors=selectors, phase=phase,
-                preparation_record_id=operation.grant_record.record_id, decision=detail, unknown_fields_are_null=True)))
+            if selectors.get("resampling_preparation") is not True or detail["failed_counter"] is not None:
+                prefix = "LP03_" + selectors["selected_math"].replace("-", "") + "_PREPARATION_REFUSAL="
+                print(prefix + deterministic_json(dict(selectors=selectors, phase=phase,
+                    preparation_record_id=operation.grant_record.record_id, decision=detail, unknown_fields_are_null=True)))
         except BaseException:
             pass  # Reporting must preserve the original exception and its traceback.
         raise
@@ -5012,6 +5017,13 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     exact_cut_request = (register and not cpu_boundary_witness and cold_native_writer is False
         and requested_case == (selected_math, review_cut, False, False)
         and all(cut is None for cut in (expect_rejection, seal_cut, compilation_cut, private26_cut)))
+    resampling_preparation = (
+        exact_cut_request and register is True and registration_cut is attempt_cut is requested_fixture_cut is None
+        and (selected_math, review_cut) in (("MATH-14", None), ("MATH-14", "cumulative_serialization"), ("MATH-15", None))
+        and baseline_currency == "USD" and envelope.component_closure == (selected_math,)
+        and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+        and all(value is None for value in (published_kelly_source, measured_edge_source, measured_decay_fit, matched_lp08))
+    )
     funded_lane = (exact_cut_request and selected_math == "MATH-03" and review_cut is registration_cut is None
         and attempt_cut in _LP03_MATH03_LANE_FAILURE_CUTS and requested_fixture_cut == ("attempt", attempt_cut))
     sharpe_sibling = (exact_cut_request and selected_math == "MATH-18" and attempt_cut is None
@@ -6736,6 +6748,10 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         and cold_native_writer is False
         and all(cut is None for cut in (expect_rejection, seal_cut, registration_cut, compilation_cut, attempt_cut, private26_cut)))
     preparation_cpu_ns = 10_000_000_000 if cashflow_capacity or causal_public or causal_rejection or timer_setup or original_sharpe or sharpe_sibling else 5_000_000_000
+    if resampling_preparation:
+        # Hosted MATH-14 exceeded 5s at the original seal readback fence.
+        # These three preparations use the existing 10s tier for the same source roster.
+        preparation_cpu_ns = 10_000_000_000
     if (exact_cut_request and selected_math in ("MATH-14", "MATH-15") and review_cut is attempt_cut is None
             and registration_cut in ("zero_budget", "wrong_bounds", "serialization", "expectation_outside")):
         # These numerical registration denials require a completed preparation seal.
@@ -6868,6 +6884,14 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
             source_version_pins=tuple(sorted(((published_selection.original_store_id, published_packet.input_version), *actual_envelope.source_version_pins))))
     body = deterministic_json(replace(message, payload=json.loads(deterministic_json(actual_envelope))))
     signed = m.EvidenceSignedMessageV1(body, fixture_keys["owner"].sign(b"QTT-LP03-EVIDENCE-AUTH-V1\0" + body.encode("utf-8")).hex())
+    if resampling_preparation:
+        signed_scope = json.loads(signed.canonical_message)["payload"]["assembly_scope"]
+        signed_resampling_limits = m.EvidencePreparationLimitsV1.from_canonical_mapping(signed_scope["preparation_limits"])
+        assert signed_resampling_limits == m.EvidencePreparationLimitsV1(
+            max_record_reads=1000, max_read_bytes=8_000_000, max_owner_queries=1000, max_query_result_records=1000,
+            max_control_writes=128, max_control_bytes=2_000_000, max_cpu_ns=10_000_000_000, max_wall_ns=30_000_000_000,
+            aggregate_budget_ref="LP03-BUDGET::original-assembly",
+        )
     if selected_math == "MATH-05":
         signed_limits = json.loads(signed.canonical_message)["payload"]
         lane_limits = signed_limits["per_attempt_limits"]
@@ -6921,7 +6945,11 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         review_cut=review_cut, registration_cut=registration_cut, expect_rejection=expect_rejection,
         seal_cut=seal_cut, compilation_cut=compilation_cut, attempt_cut=attempt_cut, private26_cut=private26_cut,
         cold_native_writer=cold_native_writer, cpu_boundary_witness=cpu_boundary_witness
-        ) if cashflow or sharpe_sibling or spa_preparation else None
+        ) if cashflow or sharpe_sibling or spa_preparation or resampling_preparation else None
+    if resampling_preparation:
+        preparation_selectors.update(requested_fixture_cut=requested_fixture_cut, resampling_preparation=True)
+        assert operation.envelope_entry[1] == signed and operation.envelope_entry[3].component_closure == (selected_math,)
+        assert original_scope.preparation_limits == signed_resampling_limits == operation.grant_record.reserved_preparation_limits
     if sharpe_sibling or spa_preparation:
         preparation_selectors["requested_fixture_cut"] = requested_fixture_cut
         signed_preparation = operation.grant_record.reserved_preparation_limits
@@ -7228,6 +7256,19 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
     stored = store._connection.execute("SELECT payload_json FROM receipt_records WHERE record_id=?", (sealed_ref.record_id,)).fetchone()[0]
     reopened = _lp03_spine_from_storage_v1(stored.encode("utf-8"), expected_record_id=sealed_ref.record_id)
     assert reopened.typed_payload.record == outcome.assembly_record
+    if resampling_preparation:
+        from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import _EvidenceControlBootstrapV1
+
+        assert reopened.typed_payload.record.assembly_grant_ref == operation.grant_record.record_id
+        assert audit_commit_observation[1] >= operation.seal_readback_observation[1]
+        consumed = dict(operation.consumed)
+        assert operation.seal_audit_reserve.get("cpu_ns", 0) == 0
+        remaining_cpu = signed_resampling_limits.max_cpu_ns - consumed["cpu_ns"]
+        _EvidenceControlBootstrapV1._room_v1(operation, cpu_ns=remaining_cpu)
+        with pytest.raises(ContractValidationError, match="^ST12A_INVALID_CONTRACT: LP03_PREPARATION_RESOURCE_EXHAUSTED$"):
+            _EvidenceControlBootstrapV1._room_v1(operation, cpu_ns=remaining_cpu + 1)
+        assert operation.consumed == consumed and operation.grant_record.reserved_preparation_limits == signed_resampling_limits
+        assert operation.seal_audit_original[0] is audit_record and operation.seal_audit_original[2] is audit_commit_observation
     if recorded_dr:
         from hashlib import sha256
 
