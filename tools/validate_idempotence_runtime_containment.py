@@ -15,10 +15,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.ci_branch_context import (  # noqa: E402
+    ENGVR_IMPLEMENTATION_BRANCH,
+    G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+    G1_TREASURY_VALIDATION_GOVERNANCE_BASE,
+    G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
+    G1_TREASURY_VALIDATION_GOVERNANCE_PATHS,
+    g1_governance_checkout_admitted,
+    github_actions_pull_request_detached_context_active,
+    normalize_branch_context,
+)
 from tools.validation_scope_registry import is_pr_scoped_changed_path_allowed  # noqa: E402
 from tools.validation_reliability import (  # noqa: E402
     GitPathIntegrityV1,
     classify_repository_changes,
+    resolve_verified_baseline,
     semantic_candidate_paths,
     text_integrity_failure_codes,
 )
@@ -674,6 +685,36 @@ def _validate_runtime_artifacts(
     return failures
 
 
+def _g1_scope_paths(repo_root: Path, *, baseline: str | None = None) -> tuple[str, ...]:
+    if baseline is None and github_actions_pull_request_detached_context_active():
+        rc, stdout, _stderr = _git(repo_root, ("show", "-s", "--format=%P", "HEAD"))
+        parents = stdout.split()
+        if rc or len(parents) != 2:
+            raise RuntimeError("G1 pull-request validation requires a two-parent merge checkout")
+        baseline = parents[0]
+    elif baseline is None:
+        baseline = resolve_verified_baseline(repo_root)
+    # Keep Git's exact path bytes and both sides of renames.
+    diff = ("diff", "--name-only", "--no-renames", "-z")
+    commands = (
+        (*diff, baseline, "HEAD", "--"),
+        (*diff, "--cached", "HEAD", "--"),
+        (*diff, "--"),
+        ("ls-files", "--others", "--exclude-standard", "-z"),
+    )
+    paths: set[str] = set()
+    for args in commands:
+        completed = subprocess.run(
+            ["git", *args], cwd=repo_root, check=True, capture_output=True,
+        )
+        paths.update(
+            path.decode("utf-8", errors="surrogateescape")
+            for path in completed.stdout.split(b"\0")
+            if path
+        )
+    return tuple(sorted(paths))
+
+
 def _validate_changed_files(
     inventory: Mapping[str, Any],
     changed_paths: Sequence[str],
@@ -684,13 +725,19 @@ def _validate_changed_files(
 ) -> list[Failure]:
     failures: list[Failure] = []
     forbidden = tuple(_active_inventory_entries(inventory.get("forbidden_touch_patterns", ())))
-    from tools.ci_branch_context import ENGVR_IMPLEMENTATION_BRANCH, normalize_branch_context
-
     normalized_branch = normalize_branch_context(current_branch)
-    for path in sorted(dict.fromkeys(normalize_path(path) for path in changed_paths)):
+    g1_product_scope = normalized_branch == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
+    g1_governance_scope = normalized_branch == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
+    paths = (
+        changed_paths if g1_product_scope or g1_governance_scope
+        else tuple(map(normalize_path, changed_paths))
+    )
+    for path in sorted(set(paths)):
         if (
-            normalized_branch == ENGVR_IMPLEMENTATION_BRANCH
+            (g1_product_scope or normalized_branch == ENGVR_IMPLEMENTATION_BRANCH)
             and not is_pr_scoped_changed_path_allowed(normalized_branch, path)
+        ) or (
+            g1_governance_scope and path not in G1_TREASURY_VALIDATION_GOVERNANCE_PATHS
         ):
             failures.append(_failure("SEMANTIC_CHANGED_PATH_OUTSIDE_SCOPE", path=path))
         if _allowed_explicit_roadmap_feature_touch(
@@ -804,7 +851,27 @@ def validate(
                     detail=exc,
                 )
             )
-    if changed_paths is not None:
+    branch = _current_branch(root)
+    normalized_branch = normalize_branch_context(branch)
+    if normalized_branch in {
+        G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+        G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
+    }:
+        selected_changed_paths = tuple(changed_paths or ())
+        baseline = None
+        if normalized_branch == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH:
+            baseline = G1_TREASURY_VALIDATION_GOVERNANCE_BASE
+            if not g1_governance_checkout_admitted(root):
+                integrity_discovery_failures.append(
+                    _failure("G1_GOVERNANCE_CHECKOUT_OUTSIDE_APPROVED_CHANGE")
+                )
+        try:
+            selected_changed_paths += _g1_scope_paths(root, baseline=baseline)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            integrity_discovery_failures.append(
+                _failure("G1_CHANGED_PATH_SCOPE_UNAVAILABLE", detail=exc)
+            )
+    elif changed_paths is not None:
         selected_changed_paths = tuple(changed_paths)
     elif _changed_paths is _DEFAULT_CHANGED_PATHS_DISCOVERY:
         selected_changed_paths = _semantic_nonruntime_integrity_paths(
@@ -813,7 +880,6 @@ def validate(
         )
     else:
         selected_changed_paths = _changed_paths(root)
-    branch = _current_branch(root)
     discovered = (
         discover_idempotence_tests(root)
         if discovered_idempotence is None

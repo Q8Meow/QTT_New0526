@@ -8,6 +8,7 @@ from fnmatch import fnmatchcase
 from tools.ci_branch_context import (
     F13_PRIVATE_CLOCK_STORAGE_REPLAY_BRANCH,
     F14_PRIVATE_EVIDENCE_JOIN_BRANCH,
+    G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
     normalize_branch_context,
     S1_KALSHI_FEE_ROUNDING_CASHFLOW_BRANCH,
     S1_KALSHI_QUADRATIC_TAKER_INPUTS_BRANCH,
@@ -30,6 +31,21 @@ from tools.ci_branch_context import (
     S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH,
 )
 
+
+G1_TREASURY_NO_LLM_QUALIFICATION_ALLOWED_EXACT_PATHS = frozenset(
+    {
+        "src/qtt/service/owner_source_use.py",
+        "src/qtt/service/owner_source_use_windows.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/evidence.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/persistence.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/receipts.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/source_policy.py",
+        "src/qtt/stage1_prediction_markets/qku_computation_control_plane/source_rights.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_b/test_service_operations.py",
+        "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_model_risk_llm_matrix.py",
+    }
+)
 
 S1_LP08_MARKET_ALPHA_PATH = (
     "src/qtt/stage1_prediction_markets/qku_computation_control_plane/market_alpha_intelligence.py"
@@ -3479,6 +3495,16 @@ def explain_pr_scope_decision(branch: str, path: str) -> dict[str, object]:
             "pr_id": None,
             "matched_rule": forbidden_reason,
             "reason": "forbidden_path",
+        }
+    if normalize_branch_context(branch_name) == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH:
+        allowed = path in G1_TREASURY_NO_LLM_QUALIFICATION_ALLOWED_EXACT_PATHS
+        return {
+            "allowed": allowed,
+            "branch": G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+            "normalized_path": normalized,
+            "pr_id": "PR321",
+            "matched_rule": f"exact:{path}" if allowed else "no_g1_treasury_exact_scope_rule",
+            "reason": "registered_exact_path" if allowed else "path_not_registered_for_pr_scope",
         }
     if normalize_branch_context(branch_name) == S1_LP08_BOUNDED_RESEARCH_BRANCH:
         allowed = normalized in S1_LP08_BOUNDED_RESEARCH_ALLOWED_EXACT_PATHS

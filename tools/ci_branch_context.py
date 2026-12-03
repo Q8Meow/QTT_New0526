@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 import os
 import pathlib
 import re
@@ -229,6 +231,21 @@ S1_LP05_EXECUTION_SCIENCE_BRANCH = "s1-lp05-execution-science"
 S1_LP06_PORTFOLIO_ECONOMICS_BRANCH = "s1-lp06-portfolio-economics"
 S1_LP07_GROUNDED_LLM_BRANCH = "s1-lp07-grounded-llm"
 S1_LP08_BOUNDED_RESEARCH_BRANCH = "s1-lp08-bounded-research-scouting"
+G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH = "codex/g1-treasury-no-llm-qualification"
+G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH = "codex/g1-treasury-validation-governance"
+G1_TREASURY_VALIDATION_GOVERNANCE_BASE = "8852e52c84cfc5a489bc16c05f6d95963291909a"
+_G1_GOVERNANCE_ENROLLMENT = "cf4dffb738eec3f6b4165042a100977c87bb0cba"
+_G1_GOVERNANCE_REPOSITORY = "Q8Meow/QTT_New0526"
+_G1_GOVERNANCE_CONTEXT_PATH = "tools/ci_branch_context.py"
+_G1_GOVERNANCE_CONTEXT_SHA256 = "ec4ae67b0b77fb5938b623599f2eb1ff13321007ab6ba8c2a7228dd4c18c0ae6"
+_G1_GOVERNANCE_POSTIMAGES = {
+    "tools/changed_area_validation_router.py": "87eb04ffa8f70972f21bca13fc13524b5df1d528",
+    "tools/validate_idempotence_runtime_containment.py": "c68a2df14cb5d008bc6673c0f0a63b30f1afd44d",
+    "tools/validation_scope_registry.py": "3db821b792e0227665f37eff9153090d792cc015",
+}
+G1_TREASURY_VALIDATION_GOVERNANCE_PATHS = frozenset(
+    {_G1_GOVERNANCE_CONTEXT_PATH, *_G1_GOVERNANCE_POSTIMAGES}
+)
 EXACT_SCOPE_LAUNCH_BRANCHES = frozenset(
     {
         S1_LP03_EVIDENCE_PLATFORM_RESTART_BRANCH,
@@ -237,6 +254,8 @@ EXACT_SCOPE_LAUNCH_BRANCHES = frozenset(
         S1_LP06_PORTFOLIO_ECONOMICS_BRANCH,
         S1_LP07_GROUNDED_LLM_BRANCH,
         S1_LP08_BOUNDED_RESEARCH_BRANCH,
+        G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+        G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
     }
 )
 S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH = (
@@ -306,6 +325,7 @@ OWNER_AUTHORIZED_VALIDATION_BRANCHES = frozenset(
         S1_LP06_PORTFOLIO_ECONOMICS_BRANCH,
         S1_LP07_GROUNDED_LLM_BRANCH,
         S1_LP08_BOUNDED_RESEARCH_BRANCH,
+        G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
         S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH,
         F12_EXACT_TIME_COMPOSITION_BRANCH,
         F13_PRIVATE_CLOCK_STORAGE_REPLAY_BRANCH,
@@ -2903,10 +2923,128 @@ def is_validation_execution_branch(branch: str) -> bool:
     return normalized in VALIDATION_EXECUTION_BRANCHES
 
 
+def _g1_governance_checkout_head(repo_root: pathlib.Path) -> str:
+    branch_rc, branch, _ = _git_stdout(repo_root, ["symbolic-ref", "--quiet", "HEAD"])
+    if not github_actions_active():
+        if (branch_rc, branch) != (0, f"refs/heads/{G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH}"):
+            return ""
+        rc, head, _ = _git_stdout(repo_root, ["rev-parse", "--verify", "HEAD"])
+        return head if rc == 0 else ""
+
+    pull_ref = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", os.getenv("GITHUB_REF", ""))
+    if (
+        branch_rc != 1
+        or not pull_ref
+        or os.getenv("GITHUB_REF_NAME") != f"{pull_ref[1]}/merge"
+        or os.getenv("GITHUB_EVENT_NAME") != "pull_request"
+        or os.getenv("GITHUB_HEAD_REF") != G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
+        or os.getenv("GITHUB_BASE_REF") != "main"
+        or os.getenv("GITHUB_REPOSITORY") != _G1_GOVERNANCE_REPOSITORY
+    ):
+        return ""
+    rc, merge, _ = _git_stdout(
+        repo_root, ["--no-replace-objects", "show", "-s", "--format=%H %T %P", "HEAD"]
+    )
+    merge_fields = merge.split()
+    if rc or len(merge_fields) != 4:
+        return ""
+    merge_sha, merge_tree, base, head = merge_fields
+    if merge_sha != os.getenv("GITHUB_SHA") or base != G1_TREASURY_VALIDATION_GOVERNANCE_BASE:
+        return ""
+
+    event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    if type(event["number"]) is not int or str(event["number"]) != pull_ref[1]:
+        return ""
+    request = event["pull_request"]
+    for role, ref, sha in (
+        ("head", G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH, head),
+        ("base", "main", base),
+    ):
+        endpoint = request[role]
+        if (
+            endpoint["ref"] != ref
+            or endpoint["sha"] != sha
+            or endpoint["repo"]["full_name"] != _G1_GOVERNANCE_REPOSITORY
+        ):
+            return ""
+    rc, head_tree, _ = _git_stdout(
+        repo_root, ["--no-replace-objects", "rev-parse", "--verify", f"{head}^{{tree}}"]
+    )
+    return head if (rc, head_tree) == (0, merge_tree) else ""
+
+
+def _g1_governance_postimages_match(repo_root: pathlib.Path, head: str) -> bool:
+    rc, parent, _ = _git_stdout(
+        repo_root, ["--no-replace-objects", "show", "-s", "--format=%P", head]
+    )
+    if (rc, parent) != (0, _G1_GOVERNANCE_ENROLLMENT):
+        return False
+    delta = subprocess.check_output(
+        [
+            "git", "--no-replace-objects", "diff-tree", "--raw", "--no-abbrev",
+            "--no-commit-id", "--no-renames", "--ignore-submodules=none", "-r", "-z",
+            G1_TREASURY_VALIDATION_GOVERNANCE_BASE, head, "--",
+        ],
+        cwd=repo_root,
+    )
+    entries = delta.split(b"\0")[:-1]
+    if len(entries) != 2 * len(G1_TREASURY_VALIDATION_GOVERNANCE_PATHS):
+        return False
+    postimages: dict[str, str] = {}
+    for metadata, path_bytes in zip(entries[::2], entries[1::2], strict=True):
+        match = re.fullmatch(rb":100644 100644 [0-9a-f]{40} ([0-9a-f]{40}) M", metadata)
+        path = path_bytes.decode("utf-8")
+        if not match or path not in G1_TREASURY_VALIDATION_GOVERNANCE_PATHS:
+            return False
+        postimages[path] = match[1].decode("ascii")
+    if set(postimages) != G1_TREASURY_VALIDATION_GOVERNANCE_PATHS:
+        return False
+    if any(postimages[path] != blob for path, blob in _G1_GOVERNANCE_POSTIMAGES.items()):
+        return False
+
+    source = subprocess.check_output(
+        ["git", "--no-replace-objects", "cat-file", "blob", postimages[_G1_GOVERNANCE_CONTEXT_PATH]],
+        cwd=repo_root,
+    )
+    # Only the exact digest assignment is zeroed to avoid a self-referential hash.
+    expected = _G1_GOVERNANCE_CONTEXT_SHA256
+    assignment = f'\n_G1_GOVERNANCE_CONTEXT_SHA256 = "{expected}"\n'.encode("ascii")
+    neutral = assignment.replace(expected.encode("ascii"), b"0" * 64)
+    if source.count(assignment) != 1:
+        return False
+    if sha256(source.replace(assignment, neutral)).hexdigest() != expected:
+        return False
+
+    paths = sorted(postimages)
+    if any((repo_root / path).is_symlink() for path in paths):
+        return False
+    rc, worktree, _ = _git_stdout(repo_root, ["hash-object", "--no-filters", "--", *paths])
+    if rc or worktree.splitlines() != [postimages[path] for path in paths]:
+        return False
+    rc, _, _ = _git_stdout(repo_root, ["diff", "--cached", "--quiet", "HEAD", "--", *paths])
+    return rc == 0
+
+
+def g1_governance_checkout_admitted(repo_root: pathlib.Path) -> bool:
+    """Recognize the one reviewed governance child in a native PR or local checkout."""
+    try:
+        head = _g1_governance_checkout_head(repo_root)
+        return bool(head and _g1_governance_postimages_match(repo_root, head))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return False
+
+
 def is_owner_authorized_validation_branch(branch: str) -> bool:
     """Recognize an exact validation-only branch without roadmap authority."""
 
     normalized = normalize_branch_context(branch)
+    if normalized == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH:
+        return g1_governance_checkout_admitted(pathlib.Path(__file__).resolve().parents[1])
+    if (
+        normalized == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
+        and github_actions_pull_request_detached_context_active()
+    ):
+        return os.getenv("GITHUB_HEAD_REF") == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
     return normalized in OWNER_AUTHORIZED_VALIDATION_BRANCHES
 
 
@@ -3521,6 +3659,14 @@ def is_downstream_or_main_validation_branch(
     *,
     allow_repair: bool = True,
 ) -> bool:
+    if (
+        not branch
+        and after_pr == 93
+        and github_actions_active()
+        and os.getenv("GITHUB_HEAD_REF") == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
+    ):
+        # PR93 supplies the empty symbolic branch from a detached native checkout.
+        branch = G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
     return (
         is_idempotence_runtime_containment_hardening_branch(branch)
         or is_validation_execution_branch(branch)
