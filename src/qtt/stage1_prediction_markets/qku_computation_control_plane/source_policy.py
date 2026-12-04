@@ -1994,6 +1994,100 @@ class _PendingSourceUseActionV1:
     public_inputs: object = None
 
 
+_TREASURY_OFFLINE_PROOF_SCHEMA_V1 = "TREASURY_OFFLINE_MODEL_PROOF_ACTION_V1"
+TREASURY_OFFLINE_TEST_RECIPIENT_V1 = "QTT::G1::TREASURY::IN_PROCESS_TEST_RECEIVER::V1"
+TREASURY_OFFLINE_CANDIDATE_V1 = (
+    "QTT::NEMOTRON_3_5_BOLT_E4B_Q4_K_M::0e5d71fc20036486786f71befa103d23a97b79b1"
+    "::SHA256::c8af2b8aea10a690a1d9491db744a9446660173cb38fc489612b556615a69612"
+)
+_TREASURY_OFFLINE_APPROVAL_ACTIONS_V1 = (
+    "ENDORSE_LOCAL_TREASURY_MODEL_USE", "AUTHORIZE_OFFLINE_TREASURY_TEST_EXECUTION",
+)
+_TREASURY_OFFLINE_WITHDRAW_ACTION_V1 = "WITHDRAW_LOCAL_TREASURY_MODEL_PERMISSION"
+
+
+def treasury_offline_proof_assignment_ref_v1(receipt_destination_ref: str) -> str:
+    _native_ident(receipt_destination_ref)
+    owner_design = "f709284134934217979de41d13caf74bbeb2f00f6539c0231caff2085d9dfbb8"
+    material = (owner_design, TREASURY_DOCUMENT_SET_REF_V1, TREASURY_OFFLINE_CANDIDATE_V1, receipt_destination_ref)
+    return "QTT::G1::TREASURY::OFFLINE_ASSIGNMENT::" + sha256(deterministic_json(material).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryOfflineProofBindingV1:
+    assignment_ref: str
+    case_ref: str
+    candidate_arm_ref: str
+    recipient_ref: str
+    receipt_destination_ref: str
+    task_ref: str
+    input_lock_ref: str
+    source_epoch_refs: tuple[str, ...]
+    packet_sha256: str
+    advisory_cutoff: datetime
+    expires_at: datetime
+    agent_ref: str = "AGENT_NL_02"
+    slot_ref: str = "S2_CLUSTER_FAST_REASONING_RESIDENT"
+    host_ref: str = "HOST_NEARLINE_01"
+
+    def __post_init__(self):
+        from .receipts import _source_use_require_v1, _source_use_utc_v1
+
+        for value in (self.assignment_ref, self.receipt_destination_ref, self.task_ref, self.input_lock_ref):
+            _native_ident(value)
+        _public_refs_v1(self.source_epoch_refs)
+        _source_use_utc_v1(self.advisory_cutoff)
+        _source_use_utc_v1(self.expires_at)
+        recipient_prefix = TREASURY_OFFLINE_TEST_RECIPIENT_V1 + "::"
+        _source_use_require_v1(
+            self.case_ref == TREASURY_DOCUMENT_SET_REF_V1
+            and self.candidate_arm_ref == TREASURY_OFFLINE_CANDIDATE_V1
+            and self.assignment_ref == treasury_offline_proof_assignment_ref_v1(self.receipt_destination_ref)
+            and type(self.recipient_ref) is str and self.recipient_ref.startswith(recipient_prefix)
+            and len(self.recipient_ref) == len(recipient_prefix) + 32
+            and all(digit in "0123456789abcdef" for digit in self.recipient_ref[len(recipient_prefix):])
+            and (self.agent_ref, self.slot_ref, self.host_ref)
+            == ("AGENT_NL_02", "S2_CLUSTER_FAST_REASONING_RESIDENT", "HOST_NEARLINE_01")
+            and type(self.packet_sha256) is str and len(self.packet_sha256) == 64
+            and all(digit in "0123456789abcdef" for digit in self.packet_sha256)
+            and self.advisory_cutoff < self.expires_at
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryOfflineProofAuthorizationV1:
+    approval_ref: str
+    action: str
+    binding: TreasuryOfflineProofBindingV1
+    process_ref: str
+    source_generation: int
+    declaration_ref: str
+    review_ref: str
+    use_ref: str
+    issued_at: datetime
+    issuer_ref: str
+    withdrawn_approval_ref: str | None = None
+
+
+def _parse_treasury_offline_proof_action_v1(row):
+    from .receipts import _source_use_mapping_v1, _source_use_require_v1, _source_use_stored_utc_v1
+
+    action = row.get("action")
+    if action == _TREASURY_OFFLINE_WITHDRAW_ACTION_V1:
+        _source_use_require_v1(set(row) == {"schema_version", "action", "target_ref"})
+        return MappingProxyType({"action": action, "target_ref": _native_ident(row["target_ref"])})
+    _source_use_require_v1(
+        type(action) is str and action in _TREASURY_OFFLINE_APPROVAL_ACTIONS_V1
+        and set(row) == {"schema_version", "action", "binding"}
+    )
+    binding = _source_use_mapping_v1(row["binding"], TreasuryOfflineProofBindingV1)
+    _source_use_require_v1(type(binding["source_epoch_refs"]) is list)
+    binding["source_epoch_refs"] = tuple(binding["source_epoch_refs"])
+    for name in ("advisory_cutoff", "expires_at"):
+        binding[name] = _source_use_stored_utc_v1(binding[name])
+    return MappingProxyType({"action": action, "binding": TreasuryOfflineProofBindingV1(**binding)})
+
+
 def _create_source_use_authority_v1(root):
     from uuid import uuid4
     from ...service.owner_source_use_windows import _require_native_root_v1
@@ -2018,6 +2112,7 @@ def _create_source_use_authority_v1(root):
     authority._public_input_view = None
     authority._head = authority._review = authority._use = None
     authority._last_use_event = None
+    authority._treasury_proof_approvals = {}
     authority._bindings = {}
     authority._active_permit = None
     authority._last_operating_permit = None
@@ -2085,6 +2180,7 @@ class SourceUseAuthorityV1:
             self._use = None
             self._active_permit = None
             self._bindings.clear()
+            self._treasury_proof_approvals.clear()
             self._public_input_view = None
             self._last_disposition = "STOPPED"
 
@@ -2201,14 +2297,15 @@ class SourceUseAuthorityV1:
         return view
 
     def prepare_action_v1(self, raw_proposal: bytes):
-        from dataclasses import replace
         from uuid import uuid4
-        from ...service.owner_source_use import _source_use_proposal_v1, _begin_source_use_authentication_v1
+        from ...service.owner_source_use import _source_use_proposal_v1
         from .receipts import (_source_use_require_v1, SourceUseControlRecordV1,
                               PublicSourceUseOriginalV1, PublicDataSourceUseScopeV1)
         from .serialization import deterministic_json
 
         proposal = _source_use_proposal_v1(raw_proposal)
+        if proposal["action"] in (*_TREASURY_OFFLINE_APPROVAL_ACTIONS_V1, _TREASURY_OFFLINE_WITHDRAW_ACTION_V1):
+            return self._prepare_treasury_offline_proof_v1(proposal)
         action, scope = proposal["action"], proposal["scope"]
         public = type(scope) is PublicDataSourceUseScopeV1
         treasury = public and scope.profile_id is PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6
@@ -2326,18 +2423,126 @@ class SourceUseAuthorityV1:
             pending = _PendingSourceUseActionV1(request, proposal, expected, originals, original, expiry,
                 min(mono + 120_000_000_000, self._deadline), None, preview, resources, public_inputs)
             self._pending = pending
+        return self._authenticate_prepared_action_v1(pending)
+
+    def _authenticate_prepared_action_v1(self, pending):
+        from dataclasses import replace
+        from ...service.owner_source_use import _begin_source_use_authentication_v1
+        from .receipts import _source_use_require_v1
+
         try:
             authentication = _begin_source_use_authentication_v1(self._root.enrollment, operation="GET")
             with self._lock:
                 self._live_v1()
                 _source_use_require_v1(self._pending is pending)
                 self._pending = replace(pending, authentication=authentication)
-                return request, preview
+                return pending.request_ref, pending.preview
         except BaseException:
             with self._lock:
                 if self._pending is pending:
                     self._pending = None
             raise
+
+    def _treasury_current_pair_v1(self, *, now):
+        from .receipts import _source_use_require_v1
+
+        head, originals = self._heads_v1()
+        scope, review, use = self._selected_scope, self._review, self._use
+        _source_use_require_v1(
+            scope is not None and scope.profile_id is PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6
+            and review is not None and use is not None and head == use
+            and all(original is not None for original in originals)
+            and review.typed_payload.action == "REVIEW_ACCEPT" and use.typed_payload.action == "USE_ADMIT"
+            and use.typed_payload.review_event_ref == review.record_id and use.typed_payload.scope == scope
+            and now < min(review.typed_payload.expires_at_utc, use.typed_payload.expires_at_utc)
+            and self._last_clock[0] < scope.retention_expires_at_ns
+        )
+        return head, originals
+
+    def _prepare_treasury_offline_proof_v1(self, proposal):
+        from uuid import uuid4
+        from .receipts import _source_use_require_v1
+
+        with self._lock:
+            now, mono = self._live_v1()
+            _source_use_require_v1(self._pending is None and self._completion_pending is None)
+            head, originals = self._treasury_current_pair_v1(now=now)
+            if proposal["action"] == _TREASURY_OFFLINE_WITHDRAW_ACTION_V1:
+                target = self._treasury_proof_approvals.get(proposal["target_ref"])
+                _source_use_require_v1(target is not None and target.use_ref == head.record_id)
+                expiry = target.binding.expires_at
+            else:
+                binding = proposal["binding"]
+                expiry = binding.expires_at
+                _source_use_require_v1(
+                    now < binding.advisory_cutoff < expiry <= self._expires
+                    and expiry <= min(self._review.typed_payload.expires_at_utc, head.typed_payload.expires_at_utc)
+                    and _native_utc_nanoseconds(expiry.isoformat()) <= self._selected_scope.retention_expires_at_ns
+                    and len(self._treasury_proof_approvals) < 24
+                )
+            request_ref = uuid4().hex
+            expected = (head.record_id, *(original.record_id for original in originals))
+            preview = deterministic_json({
+                "schema_version": _TREASURY_OFFLINE_PROOF_SCHEMA_V1, "request_ref": request_ref,
+                "proposal": dict(proposal), "source_review_ref": self._review.record_id,
+                "source_use_ref": head.record_id, "original_heads": expected[1:],
+                "owner_ref": self._root.enrollment.owner_ref, "process_ref": self._process_ref,
+                "generation": head.typed_payload.generation_after,
+            })
+            pending = _PendingSourceUseActionV1(
+                request_ref, proposal, expected, originals, None, expiry,
+                min(mono + 120_000_000_000, self._deadline), None, preview,
+            )
+            self._pending = pending
+        return self._authenticate_prepared_action_v1(pending)
+
+    def _commit_treasury_offline_proof_v1(self, pending, proof, now):
+        from .receipts import _source_use_require_v1
+
+        head, _ = self._treasury_current_pair_v1(now=now)
+        action = pending.proposal["action"]
+        withdrawn_ref = None
+        if action == _TREASURY_OFFLINE_WITHDRAW_ACTION_V1:
+            withdrawn_ref = pending.proposal["target_ref"]
+            target = self._treasury_proof_approvals.get(withdrawn_ref)
+            _source_use_require_v1(target is not None and target.use_ref == head.record_id)
+            binding = target.binding
+        else:
+            binding = pending.proposal["binding"]
+            _source_use_require_v1(now < binding.advisory_cutoff and now < pending.expires_at_utc)
+        approval_ref = "QTT::TREASURY::OFFLINE_APPROVAL::" + sha256(
+            deterministic_json((pending.preview, proof)).encode("utf-8")
+        ).hexdigest()
+        approval = TreasuryOfflineProofAuthorizationV1(
+            approval_ref, action, binding, self._process_ref, head.typed_payload.generation_after,
+            pending.expected[1], self._review.record_id, head.record_id, now, self._root.enrollment.owner_ref,
+            withdrawn_ref,
+        )
+        if withdrawn_ref is None:
+            self._treasury_proof_approvals[approval_ref] = approval
+        else:
+            del self._treasury_proof_approvals[withdrawn_ref]
+        return approval
+
+    def require_treasury_offline_proof_v1(self, *, binding, endorsement_ref, execution_grant_ref):
+        with self._lock:
+            now, _ = self._live_v1()
+            head, originals = self._treasury_current_pair_v1(now=now)
+            approvals = tuple(self._treasury_proof_approvals.get(ref) for ref in (endorsement_ref, execution_grant_ref))
+            if (
+                type(binding) is not TreasuryOfflineProofBindingV1
+                or self._pending is not None or self._completion_pending is not None
+                or not binding.advisory_cutoff <= now < binding.expires_at
+                or any(approval is None or approval.action != action or approval.binding != binding
+                       or approval.process_ref != self._process_ref
+                       or approval.source_generation != head.typed_payload.generation_after
+                       or approval.declaration_ref != originals[0].record_id
+                       or approval.review_ref != self._review.record_id or approval.use_ref != head.record_id
+                       or approval.issued_at > binding.advisory_cutoff
+                       for approval, action in zip(approvals, _TREASURY_OFFLINE_APPROVAL_ACTIONS_V1, strict=True))
+            ):
+                raise SourcePolicyError(ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "Treasury proof permission is not current")
+            return self._review.record_id, head.record_id
 
     def _spine_v1(self, payload, now, request):
         from .receipts import (EconomicReceiptEventSpineV1, EconomicRecordTypeV1, SourceUseControlRecordV1,
@@ -2393,7 +2598,7 @@ class SourceUseAuthorityV1:
             proof = _verify_source_use_response_v1(pending.authentication, raw_response, verified_at_utc=now)
             return self._commit_verified_action_v1(pending, proof, committed)
         except BaseException:
-            if pending.proposal["action"] in {"WITHDRAW_USE", "INVALIDATE_REVIEW"}:
+            if pending.proposal["action"] in {"WITHDRAW_USE", "INVALIDATE_REVIEW", _TREASURY_OFFLINE_WITHDRAW_ACTION_V1}:
                 with self._lock:
                     self.stop_v1()
                     self._last_disposition = ("STOPPED_WITHDRAWAL_COMMITTED" if committed[0] else
@@ -2411,7 +2616,7 @@ class SourceUseAuthorityV1:
                               PublicDataSourceUseScopeV1, PublicDataSourceUseActionV1)
 
         pending_ref = pending.request_ref
-        public = type(pending.proposal["scope"]) is PublicDataSourceUseScopeV1
+        public = type(pending.proposal.get("scope")) is PublicDataSourceUseScopeV1
         with self._lock:
             # Cryptographic success consumes the observed counter even when a
             # later protected-resource recheck fails outside this lock.
@@ -2440,6 +2645,10 @@ class SourceUseAuthorityV1:
             _source_use_require_v1(originals_before == pending.original_heads
                                    and (None if head is None else head.record_id) == pending.expected[0])
             proposal, action = pending.proposal, pending.proposal["action"]
+            if action in (*_TREASURY_OFFLINE_APPROVAL_ACTIONS_V1, _TREASURY_OFFLINE_WITHDRAW_ACTION_V1):
+                result = self._commit_treasury_offline_proof_v1(pending, proof, now)
+                committed[0] = True
+                return result
             if public and action == "OBSERVE_ONCE":
                 _source_use_require_v1(self._public_retained_inputs_v1(capture=proposal["capture"]) is pending.public_inputs)
                 if pending.public_inputs is not None:

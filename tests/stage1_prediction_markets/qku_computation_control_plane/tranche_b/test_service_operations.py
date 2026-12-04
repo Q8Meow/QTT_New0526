@@ -3019,6 +3019,8 @@ def test_lp04_public_terminal_capability_and_fallback_gates(tmp_path):
 
 
 def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from decimal import Decimal
     from time import time_ns
 
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.agent_policy import AgentCapabilityResolverV1
@@ -3112,7 +3114,84 @@ def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
             signed_review, _ = store._read_v1(adapter, "TREASURY_DOCUMENT_REVIEW", review.review_ref)
             assert adapter._connection.execute("SELECT count(*) FROM receipt_records").fetchone() == (3,)
             assert adapter._connection.execute("SELECT count(*) FROM outbox_intents").fetchone() == (0,)
+
+        advisory_cutoff = datetime.now(UTC)
+        numeric_inputs = dict(**source, research_store=store, reader_context=contexts.reader,
+                              review_ref=review.review_ref, advisory_cutoff=advisory_cutoff)
+
+        def require_numeric():
+            return ComputationEvidenceServiceV1.read_treasury_model_numeric_v1(
+                **numeric_inputs, evaluated_at=datetime.now(UTC),
+            )
+
+        numeric = require_numeric()
+        assert numeric.result_ref == result_ref and numeric.review_ref == review.review_ref
+        assert numeric.result_issuer_principal != numeric.review_issuer_principal
+        assert numeric.source_cutoff == cutoff and numeric.advisory_cutoff == advisory_cutoff
+        assert numeric.review_observed_utc_ns == signed_review.observed_utc_ns
+        assert numeric.result_observed_utc_ns <= numeric.review_observed_utc_ns < numeric.expires_utc_ns
+        assert numeric.evidence_ref == snapshots[1].evidence_ref and numeric.source_sha256 == snapshots[1].redacted_sha256
+        assert (numeric.start_byte, numeric.end_byte, numeric.numeric_start_byte, numeric.numeric_end_byte) == (78, 91, 85, 90)
+        assert numeric.text == "Spread 0.160%" and numeric.numeric_quote == str(numeric.value) == "0.160"
+        assert (numeric.value, numeric.unit, numeric.basis) == (Decimal("0.160"), "PERCENT", "ORIGINAL_FIXED_SPREAD")
+        assert (numeric.source_review_ref, numeric.source_use_ref) == (review.source_review_ref, review.source_use_ref)
+
+        with pytest.raises(ContractValidationError) as early:
+            ComputationEvidenceServiceV1.read_treasury_model_numeric_v1(
+                **dict(numeric_inputs, advisory_cutoff=cutoff), evaluated_at=datetime.now(UTC),
+            )
+        assert early.value.reason_code is ReasonCode.FUTURE_CONTEXT
+        with pytest.raises(ComputationControlPlaneError):
+            ComputationEvidenceServiceV1.read_treasury_model_numeric_v1(
+                **dict(numeric_inputs, review_ref=result_ref), evaluated_at=datetime.now(UTC),
+            )
+
+        custody_key = dict(assignment_ref="TEST::TREASURY::ASSIGNMENT", case_ref="TEST::TREASURY::PUBLIC",
+                           candidate_arm_ref="TEST::TREASURY::RECORDED")
+        dispatch_body = dict(
+            endorsement_ref="TEST::TREASURY::ENDORSEMENT", packet_sha256="a" * 64,
+            execution_grant_ref="TEST::TREASURY::GRANT", recipient_ref="TEST::TREASURY::LOCAL",
+            task_ref="TEST::TREASURY::TASK", advisory_cutoff=advisory_cutoff.isoformat(),
+            numeric_result_ref=numeric.result_ref, numeric_review_ref=numeric.review_ref,
+        )
+
+        def consume():
+            return store._consume_treasury_model_dispatch_v1(
+                **custody_key, owner_context=contexts.owner, body=dispatch_body,
+                expires_at=numeric.valid_until, current=require_numeric,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = tuple(pool.map(lambda _: consume(), range(2)))
+        dispatch = first[0]
+        assert dispatch == second[0] and first[1] == second[1] == dispatch_body
+        assert {first[2], second[2]} == {True, False}
+        with pytest.raises(ComputationControlPlaneError) as reissued:
+            store._consume_treasury_model_dispatch_v1(
+                **custody_key, owner_context=contexts.owner,
+                body=dict(dispatch_body, endorsement_ref="TEST::TREASURY::ENDORSEMENT::REISSUED"),
+                expires_at=numeric.valid_until, current=require_numeric,
+            )
+        assert reissued.value.reason_code is ReasonCode.IDEMPOTENCY_CONFLICT
+        terminal_body = dict(
+            disposition="ABSTAIN", reason=ReasonCode.SCHEMA_MISMATCH.value,
+            response_sha256="b" * 64, release_evidence="VALIDATION_ONLY",
+        )
+        terminal_inputs = dict(**custody_key, owner_context=contexts.owner, dispatch_ref=dispatch.record_id,
+                               current=require_numeric)
+        terminal, retained, created = store._finish_treasury_model_dispatch_v1(**terminal_inputs, body=terminal_body)
+        assert created and retained == terminal_body
+        assert store._finish_treasury_model_dispatch_v1(**terminal_inputs, body=terminal_body) == (
+            terminal, terminal_body, False,
+        )
+        with pytest.raises(ComputationControlPlaneError) as competing_terminal:
+            store._finish_treasury_model_dispatch_v1(
+                **terminal_inputs, body=dict(terminal_body, response_sha256="c" * 64),
+            )
+        assert competing_terminal.value.reason_code is ReasonCode.IDEMPOTENCY_CONFLICT
+
         trust = store.verification_anchor_v1(owner_context=contexts.owner)
+        writer_context = contexts.owner
         store.close_issuer_v1(owner_context=contexts.owner)
         del store, contexts
         reader_clock = time_ns
@@ -3123,6 +3202,16 @@ def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
         read_inputs = dict(**source, research_store=reopened, reader_context=reader_context, review_ref=review.review_ref,
                            evaluated_at=datetime.now(UTC))
         assert ComputationEvidenceServiceV1.read_treasury_document_review_v1(**read_inputs) == review
+        numeric_inputs.update(research_store=reopened, reader_context=reader_context)
+        assert require_numeric() == numeric
+        assert reopened._read_treasury_model_dispatch_v1(
+            **custody_key, reader_context=reader_context, evaluated_at=datetime.now(UTC), current=require_numeric,
+        ) == (dispatch, dispatch_body, terminal, terminal_body)
+        with pytest.raises(ContractValidationError, match="TREASURY_MODEL_RECEIPT_OWNER_REQUIRED"):
+            reopened._consume_treasury_model_dispatch_v1(
+                **custody_key, owner_context=writer_context, body=dispatch_body,
+                expires_at=numeric.valid_until, current=require_numeric,
+            )
 
         changed = replace(snapshots[1], redacted_bytes=snapshots[1].redacted_bytes.replace(b"0.157%", b"0.159%"))
         for altered_sources in (snapshots[:-1], (snapshots[0], changed, snapshots[2])):
@@ -3142,6 +3231,11 @@ def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
         with pytest.raises(ComputationControlPlaneError) as stopped:
             ComputationEvidenceServiceV1.read_treasury_document_review_v1(**dict(read_inputs, evaluated_at=datetime.now(UTC)))
         assert stopped.value.reason_code is ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE
+        with pytest.raises(ComputationControlPlaneError) as stopped_custody:
+            reopened._read_treasury_model_dispatch_v1(
+                **custody_key, reader_context=reader_context, evaluated_at=datetime.now(UTC), current=require_numeric,
+            )
+        assert stopped_custody.value.reason_code is ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE
 
 
 class TestLP07ModelIntelligence:
