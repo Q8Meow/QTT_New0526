@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
+from enum import StrEnum
 
 from .errors import (
     ReasonCode,
@@ -11,6 +12,10 @@ from .errors import (
     SourcePolicyError,
 )
 from .serialization import SECRET_KEY_POLICY
+
+
+class PublicDocumentSourceProfileV1(StrEnum):
+    TREASURY_FRN_91282CMX6 = "TREASURY_FRN_91282CMX6"
 
 
 @dataclass(frozen=True, slots=True)

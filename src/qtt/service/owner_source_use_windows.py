@@ -540,11 +540,14 @@ def _public_storage_facts_v1(qualified):
 def _public_scope_resources_v1(root, scope):
     """Reobserve only protected metadata; never load a key or open data storage."""
     from types import MappingProxyType
-    from ..stage1_prediction_markets.qku_computation_control_plane.receipts import PublicDataSourceUseScopeV1
+    from ..stage1_prediction_markets.qku_computation_control_plane.receipts import (
+        PublicDataSourceUseScopeV1, _public_profile_v1,
+    )
     import time
 
     _require(type(scope) is PublicDataSourceUseScopeV1)
     scope.__post_init__()
+    _public_profile_v1(scope.profile_id)
     configuration = _load_public_capture_configuration_v1(root)
     generation, aliases, qualified = configuration
     storage = _public_storage_facts_v1(qualified)

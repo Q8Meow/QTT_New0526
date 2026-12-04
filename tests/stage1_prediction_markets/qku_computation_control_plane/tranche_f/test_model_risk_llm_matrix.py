@@ -3626,3 +3626,81 @@ class TestLP07GroundedAdvisoryMatrix:
         from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import InMemoryPersistenceAdapterV1
 
         _assert_lp07_admitted_snapshot_checks_signed_source_text_rights_and_cutoff(InMemoryPersistenceAdapterV1())
+
+
+def _signed_treasury_source_v1(harness, *, consumer=None):
+    """Run real source-use signing and readback with the disposable OS harness."""
+    from datetime import UTC, datetime, timedelta
+    from time import monotonic_ns
+
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.context import _native_utc_nanoseconds
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.llm_gateway import LLMRedactedSourceV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import (
+        PUBLIC_LP07_REDACTED_RESEARCH_CONSUMER_V1, PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1,
+        PublicCaptureBudgetV1, PublicDataSourceUseScopeV1, SourceUseOriginalContentV1, SourceUseReviewFactsV1,
+    )
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.source_policy import (
+        PublicDocumentSourceProfileV1, TREASURY_CUSIP_V1, TREASURY_DOCUMENT_APPROVED_SPANS_V1,
+        TREASURY_DOCUMENT_CONTRACT_V1, TREASURY_DOCUMENT_SET_REF_V1, TREASURY_DOCUMENT_SET_SHA256_V1,
+        TREASURY_DOCUMENT_SOURCE_REFS_V1, TREASURY_DOCUMENT_STORAGE_V1, TREASURY_DOCUMENT_TEXT_V1,
+        TREASURY_DOCUMENTS_V1, TREASURY_REUSE_TERMS_REF_V1, TREASURY_REUSE_TERMS_VERSION_V1,
+    )
+    from tests.stage1_prediction_markets.qku_computation_control_plane.accounting.test_contract_matrix import (
+        _source_use_action_proposals,
+    )
+
+    now = datetime.now(UTC)
+    end = now + timedelta(seconds=50)
+    budget = PublicCaptureBudgetV1(
+        max_requests=1, max_application_messages=1, max_application_bytes=1024, max_message_bytes=1024,
+        max_selected_instruments=1, max_retained_records=3, max_retained_bytes=8192, open_timeout_ns=1_000_000_000,
+        receive_timeout_ns=1_000_000_000, close_timeout_ns=1_000_000_000, duration_ns=30_000_000_000,
+        max_recovery_attempts=0, queue_high_water=1, storage_busy_timeout_ms=0, maximum_wall_uncertainty_ns=1000,
+        deadline_monotonic_ns=monotonic_ns() + 60_000_000_000,
+    )
+    snapshots = tuple(
+        LLMRedactedSourceV1(
+            f"QTT::LP07::TREASURY::DOCUMENT::{index}", document.source_ref, document.payload,
+            (span,), now, end, "QTT::LP07::TREASURY::LOCK",
+            (TREASURY_DOCUMENT_SET_REF_V1,),
+        )
+        for index, (document, span) in enumerate(zip(TREASURY_DOCUMENTS_V1, TREASURY_DOCUMENT_APPROVED_SPANS_V1, strict=True))
+    )
+    retention = _native_utc_nanoseconds(end.isoformat())
+    if consumer is None:
+        scope = PublicDataSourceUseScopeV1(
+            "QTT_PUBLIC_DATA_SOURCE_USE_SCOPE_V1", PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6,
+            TREASURY_DOCUMENT_CONTRACT_V1, TREASURY_DOCUMENT_SOURCE_REFS_V1, (), (TREASURY_CUSIP_V1,),
+            "PHASE_A_PUBLIC_DATA_INTERNAL", "BOUNDED_LOCAL_DURABLE", "NO_REDISTRIBUTION_NO_EXTERNAL_AI_FORWARDING",
+            None, None, TREASURY_DOCUMENT_STORAGE_V1, retention, (PUBLIC_LP07_REDACTED_RESEARCH_CONSUMER_V1,),
+            budget, 2, (),
+        )
+        original = SourceUseOriginalContentV1(
+            TREASURY_DOCUMENT_TEXT_V1, None, None, "UTC_INSTANT", now.isoformat(),
+            TREASURY_DOCUMENT_SET_REF_V1, TREASURY_DOCUMENT_SET_SHA256_V1, now, end,
+        )
+        facts = SourceUseReviewFactsV1(
+            TREASURY_DOCUMENT_SET_REF_V1, TREASURY_DOCUMENT_SET_SHA256_V1,
+            TREASURY_REUSE_TERMS_REF_V1, TREASURY_REUSE_TERMS_VERSION_V1, now, now, now, end,
+            ("REVIEWED_PROJECTION_OR_REUSE_TERMS_CHANGED",),
+            (TREASURY_DOCUMENT_SET_REF_V1, *(row.exact_review_claim for row in snapshots)),
+            ("PUBLIC_TEXT_PROJECTIONS", "SOFTWARE_CONFORMANCE"),
+        )
+        declaration = replace(original, original_text="Admit this exact Treasury set to local LP07 deterministic use.")
+    else:
+        # This real peer test grant authorizes an unrelated source under its existing consumer.
+        assert consumer == PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1
+        peer, original, facts, declaration = _source_use_action_proposals(now)
+        scope = PublicDataSourceUseScopeV1(
+            "QTT_PUBLIC_DATA_SOURCE_USE_SCOPE_V1", peer.profile_id, "SYNTHETIC_PUBLIC_V1",
+            ("SYNTHETIC::PEER_DOCUMENT",), ("K_MARKET",), ("SYNTHETIC-MARKET",),
+            "PHASE_A_PUBLIC_DATA_INTERNAL", "BOUNDED_LOCAL_DURABLE", "NO_REDISTRIBUTION_NO_EXTERNAL_AI_FORWARDING",
+            None, None, "SYNTHETIC::STORAGE", retention, (consumer,), budget, 2, ("SELECTED_INSTRUMENTS",),
+        )
+
+    schema = "PUBLIC_SOURCE_USE_ACTION_V1"
+    reviewed = harness.sign(dict(schema_version=schema, action="REVIEW_ACCEPT", scope=scope, original=original,
+                                 review_facts=facts, requested_expires_at_utc=end))
+    harness.sign(dict(schema_version=schema, action="USE_ADMIT", scope=scope, original=declaration,
+                      expected_review_ref=reviewed.review.record_id, requested_expires_at_utc=end))
+    return harness.authority, snapshots

@@ -477,6 +477,8 @@ class GroundedLLMGatewayV1:
         *,
         evaluated_at: datetime,
     ) -> DeterministicEvidenceAnnotationContractV1:
+        if type(self._evidence_resolver) is _LP07SourceReadbackV1:
+            self._evidence_resolver.require_recorded_annotation_use_v1()
         if type(packet) is not PreexistingAnnotationPacketV1:
             raise ContractValidationError(
                 ReasonCode.ST12F_LLM_ANNOTATION_INVALID,
@@ -941,6 +943,17 @@ class _LP07SourceReadbackV1:
         self._numeric_evidence_owner = numeric_evidence_owner
         self.evidence_scope = "SOFTWARE_ONLY" if authority is None else "ADMITTED_INTERNAL_ADVISORY"
 
+    def require_recorded_annotation_use_v1(self) -> None:
+        from .source_policy import PublicDocumentSourceProfileV1
+
+        if self._authority is not None:
+            with self._authority._lock:
+                scope = self._authority._selected_scope
+                _lp07_require(
+                    scope is None or scope.profile_id is not PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6,
+                    ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "Treasury document scope permits deterministic review only",
+                )
+
     def cite(self, selection: LLMSourceSelectionV1, cutoff: datetime, evaluated_at: datetime):
         _lp07_require(
             self._authority is None or selection.claim_span_or_none is not None,
@@ -964,6 +977,7 @@ class _LP07SourceReadbackV1:
     def _current_admission(self, row: LLMRedactedSourceV1, *, cutoff: datetime, evaluated_at: datetime) -> str:
         from .context import _native_utc_nanoseconds
         from .receipts import PUBLIC_LP07_REDACTED_RESEARCH_CONSUMER_V1, PublicDataSourceUseActionV1
+        from .source_policy import PublicDocumentSourceProfileV1, validate_treasury_snapshot_v1
 
         authority = self._authority
         with authority._lock:
@@ -996,6 +1010,8 @@ class _LP07SourceReadbackV1:
                               facts.source_expires_at_utc, row.expires_at),
                 ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "source review/use does not admit this consumer, text and cutoff",
             )
+            if scope.profile_id is PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6:
+                validate_treasury_snapshot_v1(row)
             return use.record_id
 
     def resolve_numeric_evidence(self, *, numeric_fact_id: str, evidence_ref: str,
@@ -1258,6 +1274,7 @@ def _lp07_execute(
         )
         if recorded_output is None:
             return finish(LP07AdvisoryDispositionV1.DETERMINISTIC_FALLBACK, ReasonCode.LLM_INFERENCE_FORBIDDEN)
+        evidence.require_recorded_annotation_use_v1()
         rows, abstention = _lp07_response_rows(work.read_output(recorded_output))
         if abstention is not None:
             return finish(LP07AdvisoryDispositionV1.ABSTAIN, abstention)

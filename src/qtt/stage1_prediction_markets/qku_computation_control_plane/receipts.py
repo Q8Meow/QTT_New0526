@@ -36,7 +36,7 @@ from .models import (
     TypedValueV1,
 )
 from .serialization import _native_strict_json, deterministic_json, safe_json_loads
-from .source_rights import reject_secret_material
+from .source_rights import PublicDocumentSourceProfileV1, reject_secret_material
 from .point_in_time import (
     compose_exact_pit_v3,
     PITAnchorStateV1,
@@ -130,6 +130,8 @@ class LP08ResearchRecordKindV1(StrEnum):
     SCAN_TERMINAL = "SCAN_TERMINAL"
     LP06_NO_TRADE_KERNEL_ORIGINAL = "LP06_NO_TRADE_KERNEL_ORIGINAL"
     PRIOR_METHOD_VALIDATION = "PRIOR_METHOD_VALIDATION"
+    TREASURY_DOCUMENT_NUMBER = "TREASURY_DOCUMENT_NUMBER"
+    TREASURY_DOCUMENT_REVIEW = "TREASURY_DOCUMENT_REVIEW"
 
 
 @dataclass(frozen=True, slots=True)
@@ -873,6 +875,12 @@ def _public_profile_v1(profile):
     return profile
 
 
+def _parse_public_source_profile_v1(value: str):
+    if value == PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6.value:
+        return PublicDocumentSourceProfileV1(value)
+    return Stage1VenueProfileIdV1(value)
+
+
 def _public_identity_v1(kind: str, *parts: str | int) -> str:
     _native_ident(kind)
     for part in parts:
@@ -947,7 +955,7 @@ class PublicCaptureBudgetV1:
 @dataclass(frozen=True, slots=True)
 class PublicDataSourceUseScopeV1:
     schema_version: str
-    profile_id: Stage1VenueProfileIdV1
+    profile_id: Stage1VenueProfileIdV1 | PublicDocumentSourceProfileV1
     source_contract_version: str
     source_ids: tuple[str, ...]
     native_operation_ids: tuple[str, ...]
@@ -965,7 +973,14 @@ class PublicDataSourceUseScopeV1:
     receive_scope_classes: tuple[str, ...]
 
     def __post_init__(self):
-        _public_profile_v1(self.profile_id)
+        from .source_policy import (
+            TREASURY_CUSIP_V1, TREASURY_DOCUMENT_CONTRACT_V1,
+            TREASURY_DOCUMENT_SOURCE_REFS_V1, TREASURY_DOCUMENT_STORAGE_V1,
+        )
+
+        document_profile = self.profile_id is PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6
+        if not document_profile:
+            _public_profile_v1(self.profile_id)
         for name, expected in (
             ("schema_version", "QTT_PUBLIC_DATA_SOURCE_USE_SCOPE_V1"),
             ("internal_use_class", "PHASE_A_PUBLIC_DATA_INTERNAL"),
@@ -979,14 +994,26 @@ class PublicDataSourceUseScopeV1:
         for name in ("account_scope_ref_or_none", "credential_alias_ref_or_none"):
             if getattr(self, name) is not None:
                 _native_ident(getattr(self, name))
-        for name in ("source_ids", "native_operation_ids", "instrument_ids",
-                     "permitted_consumer_ids", "receive_scope_classes"):
+        for name in ("source_ids", "instrument_ids", "permitted_consumer_ids"):
             _public_refs_v1(getattr(self, name))
-        _native_require(set(self.native_operation_ids) <= _PUBLIC_OPERATIONS_V1[self.profile_id]
-                        and set(self.permitted_consumer_ids) <= _PUBLIC_CONSUMERS_V1
-                        and set(self.receive_scope_classes) <= {
-                            "SELECTED_INSTRUMENTS", "GLOBAL_PUBLIC_LIFECYCLE", "GLOBAL_PUBLIC_DISCOVERY"},
-                        "public scope contains an unsupported operation/consumer/data class")
+        for name in ("native_operation_ids", "receive_scope_classes"):
+            _public_refs_v1(getattr(self, name), allow_empty=document_profile)
+        if document_profile:
+            _native_require(self.source_contract_version == TREASURY_DOCUMENT_CONTRACT_V1
+                            and self.source_ids == TREASURY_DOCUMENT_SOURCE_REFS_V1
+                            and self.instrument_ids == (TREASURY_CUSIP_V1,)
+                            and self.storage_root_ref == TREASURY_DOCUMENT_STORAGE_V1
+                            and self.permitted_consumer_ids == (PUBLIC_LP07_REDACTED_RESEARCH_CONSUMER_V1,)
+                            and not self.native_operation_ids and not self.receive_scope_classes
+                            and self.account_scope_ref_or_none is self.credential_alias_ref_or_none is None,
+                            "Treasury source access is limited to the exact local LP07 document set")
+        else:
+            _native_require(not set(self.source_ids).intersection(TREASURY_DOCUMENT_SOURCE_REFS_V1)
+                            and set(self.native_operation_ids) <= _PUBLIC_OPERATIONS_V1[self.profile_id]
+                            and set(self.permitted_consumer_ids) <= _PUBLIC_CONSUMERS_V1
+                            and set(self.receive_scope_classes) <= {
+                                "SELECTED_INSTRUMENTS", "GLOBAL_PUBLIC_LIFECYCLE", "GLOBAL_PUBLIC_DISCOVERY"},
+                            "public scope contains an unsupported operation/consumer/data class")
         _native_require(type(self.budget) is PublicCaptureBudgetV1, "invalid public capture budget")
         PublicCaptureBudgetV1(**{f.name: getattr(self.budget, f.name) for f in dataclass_fields(self.budget)})
         _native_require(len(self.instrument_ids) <= self.budget.max_selected_instruments,
@@ -1019,6 +1046,7 @@ class PublicCaptureRequestV1:
         _native_ident(self.capture_session_id)
         _native_require(type(self.scope) is PublicDataSourceUseScopeV1, "wrong capture scope type")
         self.scope.__post_init__()
+        _public_profile_v1(self.scope.profile_id)
         _native_require(type(self.purpose) is str and self.purpose == "PHASE_A_PUBLIC_CAPTURE",
                         "wrong capture purpose")
         _public_refs_v1(self.source_binding_refs)
@@ -1579,9 +1607,13 @@ class PublicSourceUseOriginalV1:
                                (self.input_class, {"SYNTHETIC_TEST", "UNVERIFIED_SUBMISSION"})):
             _native_require(type(value) is str and value in allowed, "invalid public original discriminator")
         if self.content_or_none is not None:
+            from .source_policy import validate_treasury_original_v1
+
             SourceUseOriginalContentV1(**_source_use_fields_v1(self.content_or_none, SourceUseOriginalContentV1))
             _native_require(self.subject_kind != "SOURCE_REVIEW"
                             or self.content_or_none.reviewed_document_ref is not None, "source review has no document")
+            if self.scope.profile_id is PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6:
+                validate_treasury_original_v1(self.content_or_none, review=self.subject_kind == "SOURCE_REVIEW")
         _source_use_text_v1(self.reason_or_none, optional=True)
         if self.action == "RECORD":
             _native_require(self.sequence == 1 and self.predecessor_record_ref_or_none is None
@@ -1660,9 +1692,13 @@ class PublicDataSourceUseActionV1:
             _public_control_ref_v1(value, kind="PUBLIC_SOURCE_ORIGINAL_V1")
             _native_require(value in (self.declaration_ref, self.review_ref), "unbound public original")
         if self.review_facts is not None:
+            from .source_policy import validate_treasury_review_facts_v1
+
             SourceUseReviewFactsV1(**_source_use_fields_v1(self.review_facts, SourceUseReviewFactsV1))
             _native_require(self.review_facts.factual_checked_at_utc <= self.proof.verified_at_utc,
                             "review facts postdate authentication")
+            if self.scope.profile_id is PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6:
+                validate_treasury_review_facts_v1(self.review_facts)
         if self.capture is not None:
             _native_require(type(self.capture) is PublicCaptureRequestV1 and self.capture.scope == self.scope,
                             "capture scope differs from authenticated action")
@@ -1822,7 +1858,7 @@ def _public_spine_from_json_v1(text: str) -> EconomicReceiptEventSpineV1:
 
     def scope(row):
         value = closed(row, PublicDataSourceUseScopeV1)
-        value["profile_id"] = Stage1VenueProfileIdV1(value["profile_id"])
+        value["profile_id"] = _parse_public_source_profile_v1(value["profile_id"])
         value["budget"] = PublicCaptureBudgetV1(**closed(value["budget"], PublicCaptureBudgetV1))
         for key in ("source_ids", "native_operation_ids", "instrument_ids", "permitted_consumer_ids", "receive_scope_classes"):
             _native_require(type(value[key]) is list, "stored public tuple must be an array")

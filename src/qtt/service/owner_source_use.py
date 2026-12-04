@@ -198,7 +198,11 @@ def _source_use_proposal_v1(raw: bytes):
 
 def _public_source_use_proposal_v1(row):
     from ..stage1_prediction_markets.qku_computation_control_plane.receipts import (
-        PublicDataSourceUseScopeV1, PublicCaptureBudgetV1, PublicCaptureRequestV1, _public_control_ref_v1,
+        PublicDataSourceUseScopeV1, PublicCaptureBudgetV1, PublicCaptureRequestV1, _parse_public_source_profile_v1,
+        _public_control_ref_v1,
+    )
+    from ..stage1_prediction_markets.qku_computation_control_plane.source_policy import (
+        PublicDocumentSourceProfileV1,
     )
 
     _source_use_require_v1(type(row) is dict and type(row.get("action")) is str)
@@ -216,7 +220,7 @@ def _public_source_use_proposal_v1(row):
     def make_scope(value):
         scope = _source_use_mapping_v1(value, PublicDataSourceUseScopeV1)
         _source_use_require_v1(type(scope["profile_id"]) is str)
-        scope["profile_id"] = Stage1VenueProfileIdV1(scope["profile_id"])
+        scope["profile_id"] = _parse_public_source_profile_v1(scope["profile_id"])
         scope["budget"] = PublicCaptureBudgetV1(**_source_use_mapping_v1(scope["budget"], PublicCaptureBudgetV1))
         for key in ("source_ids", "native_operation_ids", "instrument_ids", "permitted_consumer_ids", "receive_scope_classes"):
             _source_use_require_v1(type(scope[key]) is list)
@@ -224,6 +228,8 @@ def _public_source_use_proposal_v1(row):
         return PublicDataSourceUseScopeV1(**scope)
 
     row["scope"] = make_scope(row["scope"])
+    _source_use_require_v1(row["action"] != "OBSERVE_ONCE"
+                           or row["scope"].profile_id is not PublicDocumentSourceProfileV1.TREASURY_FRN_91282CMX6)
     for name in ("expected_declaration_ref", "expected_review_ref"):
         if name in row and row[name] is not None:
             _public_control_ref_v1(row[name], kind="PUBLIC_SOURCE_ORIGINAL_V1")

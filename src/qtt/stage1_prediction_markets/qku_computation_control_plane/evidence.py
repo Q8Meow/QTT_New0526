@@ -700,7 +700,7 @@ from typing import Mapping, Protocol
 from .agent_policy import (
     AgentCapabilityDecisionV1,
 )
-from .context import ComputationContextKeyV1, exact_decimal, parse_utc
+from .context import ComputationContextKeyV1, _native_require, _native_utc_nanoseconds, exact_decimal, parse_utc
 from .dependency_graph import FROZEN_DEPENDENCY_RELATIONSHIPS
 from .errors import (
     AuthorityDeniedError,
@@ -735,7 +735,9 @@ from .models import (
     TypedValueRecordV1,
 )
 from .parameter_policy import initialize_st12f_parameter_registry_v1
-from .persistence import PersistenceAdapterV1, PersistenceAvailabilityV1
+from .persistence import (
+    LP08ResearchStoreV1, PersistenceAdapterV1, PersistenceAvailabilityV1, _lp08_ref_v1, _lp08_utc_v1,
+)
 from .protocols import IndependentReviewAuthorityResolverProtocolV1
 from .quantum_benchmark import (
     QuantumClassicalNoTradeComparisonV1,
@@ -2422,8 +2424,178 @@ class IndependentReviewAuthorityRequestV1:
         return ()
 
 
+_TREASURY_DOCUMENT_NUMBER_V1 = "TREASURY_DOCUMENT_NUMBER"
+_TREASURY_DOCUMENT_REVIEW_V1 = "TREASURY_DOCUMENT_REVIEW"
+
+
+class TreasuryDocumentDecisionV1(StrEnum):
+    FIXED_SPREAD_UNCHANGED = "FIXED_SPREAD_UNCHANGED"
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryDocumentReviewV1:
+    review_ref: str
+    result_ref: str
+    document_set_ref: str
+    source_review_ref: str
+    source_use_ref: str
+    input_lock_ref: str
+    source_epoch_refs: tuple[str, ...]
+    decision_cutoff: datetime
+    reviewed_at: datetime
+    valid_until: datetime
+    fixed_spread_percent: str
+    reopening_margin_percent: str
+    difference_basis_points: str
+    decision: TreasuryDocumentDecisionV1
+
+
+def _treasury_document_binding_v1(authority, snapshots, cutoff, evaluated_at):
+    from .source_policy import (
+        TREASURY_DOCUMENT_MATERIAL_V1, TREASURY_DOCUMENT_SET_REF_V1, read_admitted_treasury_document_set_v1,
+    )
+
+    source_review_ref, source_use_ref, valid_until = read_admitted_treasury_document_set_v1(
+        source_use_authority=authority, source_snapshots=snapshots,
+        decision_cutoff=cutoff, evaluated_at=evaluated_at,
+    )
+    return {
+        "document_set_ref": TREASURY_DOCUMENT_SET_REF_V1,
+        "document_inputs": [list(row) for row in TREASURY_DOCUMENT_MATERIAL_V1],
+        "source_review_ref": source_review_ref,
+        "source_use_ref": source_use_ref,
+        "evidence_refs": [row.evidence_ref for row in snapshots],
+        "input_lock_ref": snapshots[0].input_lock_ref,
+        "source_epoch_refs": list(snapshots[0].source_epoch_refs),
+        "decision_cutoff": cutoff.isoformat(),
+        "source_valid_until": valid_until.isoformat(),
+    }
+
+
+def _derive_treasury_document_number_v1(snapshots):
+    from decimal import Context, localcontext
+
+    def rate(document, label):
+        line = next(row for row in document.redacted_bytes.splitlines() if row.startswith(label))
+        return Decimal(line.removeprefix(label).removesuffix(b"%").decode("ascii"))
+
+    original, reopening, _ = snapshots
+    original_margin = rate(original, b"High discount margin ")
+    reopening_margin = rate(reopening, b"High discount margin ")
+    _native_require(original_margin == rate(reopening, b"Spread "), "TREASURY_FIXED_SPREAD_JOIN")
+    with localcontext(Context(prec=12)):
+        difference_basis_points = format((original_margin - reopening_margin) * 100, ".1f")
+    return {
+        "fixed_spread_percent": format(original_margin, ".3f"),
+        "reopening_margin_percent": format(reopening_margin, ".3f"),
+        "difference_basis_points": difference_basis_points,
+    }
+
+
+def _recheck_treasury_document_number_v1(snapshots):
+    import re
+
+    original, reopening, rule = (row.redacted_bytes for row in snapshots)
+    rate_rows = re.compile(rb"^(Spread|High discount margin) ([0-9]+)\.([0-9]{3})%$", re.MULTILINE)
+
+    def exact_rates(document):
+        return {name: int(whole) * 1000 + int(fraction) for name, whole, fraction in rate_rows.findall(document)}
+
+    april, june = exact_rates(original), exact_rates(reopening)
+    original_spread = april[b"Spread"]
+    june_margin = june[b"High discount margin"]
+    _native_require(
+        b"Original issue spread equals the highest accepted discount margin.\n" in rule
+        and b"Reopening retains the spread set at original issue.\n" in rule
+        and original_spread == april[b"High discount margin"] == june[b"Spread"]
+        and original_spread > june_margin,
+        "TREASURY_INDEPENDENT_FIXED_SPREAD_RECHECK",
+    )
+    spread_whole, spread_fraction = divmod(original_spread, 1000)
+    margin_whole, margin_fraction = divmod(june_margin, 1000)
+    difference_whole, difference_fraction = divmod(original_spread - june_margin, 10)
+    return {
+        "fixed_spread_percent": f"{spread_whole}.{spread_fraction:03d}",
+        "reopening_margin_percent": f"{margin_whole}.{margin_fraction:03d}",
+        "difference_basis_points": f"{difference_whole}.{difference_fraction}",
+    }
+
+
+def _require_treasury_research_role_v1(store, role, context):
+    _native_require(type(store) is LP08ResearchStoreV1 and context is getattr(store._contexts, role),
+                    "TREASURY_ORIGINAL_RESEARCH_ROLE_REQUIRED")
+
+
+def _treasury_research_expiry_v1(binding, store):
+    return min(_native_utc_nanoseconds(binding["source_valid_until"]), store._expires)
+
+
+def _read_treasury_document_number_v1(store, store_reader, result_ref, authority, snapshots, at):
+    record, body = store._read_v1(store_reader, _TREASURY_DOCUMENT_NUMBER_V1, result_ref)
+    cutoff = parse_utc(body["input"]["decision_cutoff"], field_name="decision_cutoff")
+    binding = _treasury_document_binding_v1(authority, snapshots, cutoff, at)
+    number = _recheck_treasury_document_number_v1(snapshots)
+    at_ns = _native_utc_nanoseconds(at.isoformat())
+    _native_require(
+        result_ref == _lp08_ref_v1(_TREASURY_DOCUMENT_NUMBER_V1, binding)
+        and body == {"input": binding, "number": number}
+        and _native_utc_nanoseconds(cutoff.isoformat()) <= record.observed_utc_ns <= at_ns < record.expires_utc_ns
+        and record.expires_utc_ns == _treasury_research_expiry_v1(binding, store),
+        "TREASURY_NUMBER_SAME_INPUT_RECHECK",
+    )
+    store._now_v1(record.expires_utc_ns)
+    return record, binding, number
+
+
+def _treasury_document_review_payload_v1(binding, number, result_ref):
+    return {"input": binding, "number": number, "result_ref": result_ref,
+            "decision": TreasuryDocumentDecisionV1.FIXED_SPREAD_UNCHANGED.value}
+
+
+def _treasury_document_review_view_v1(record, body):
+    binding = body["input"]
+    return TreasuryDocumentReviewV1(
+        review_ref=record.record_id, result_ref=body["result_ref"], document_set_ref=binding["document_set_ref"],
+        source_review_ref=binding["source_review_ref"], source_use_ref=binding["source_use_ref"],
+        input_lock_ref=binding["input_lock_ref"], source_epoch_refs=tuple(binding["source_epoch_refs"]),
+        decision_cutoff=parse_utc(binding["decision_cutoff"], field_name="decision_cutoff"),
+        reviewed_at=_lp08_utc_v1(record.observed_utc_ns), valid_until=_lp08_utc_v1(record.expires_utc_ns),
+        decision=TreasuryDocumentDecisionV1(body["decision"]), **body["number"],
+    )
+
+
 class IndependentEvidenceReviewV1:
     """Private segregated producer for pre-OP15 independent-review custody."""
+
+    @staticmethod
+    def review_treasury_documents_v1(*, research_store, reviewer_context, source_use_authority,
+                                     source_snapshots, result_ref):
+        """Reconstruct and sign a claim decision with the independently enrolled role."""
+        store = research_store
+        _require_treasury_research_role_v1(store, "reviewer", reviewer_context)
+        with store._lock:
+            with store._database_v1(read_only=True) as reader:
+                store._require_enrollment_v1(reader)
+                parent, binding, number = _read_treasury_document_number_v1(
+                    store, reader, result_ref, source_use_authority, source_snapshots, datetime.now(UTC),
+                )
+            cutoff = parse_utc(binding["decision_cutoff"], field_name="decision_cutoff")
+
+            def current():
+                _native_require(_treasury_document_binding_v1(source_use_authority, source_snapshots, cutoff, datetime.now(UTC)) == binding,
+                                "TREASURY_SOURCE_ADMISSION_CHANGED")
+
+            review_ref = _lp08_ref_v1(_TREASURY_DOCUMENT_REVIEW_V1, result_ref, binding)
+            body = _treasury_document_review_payload_v1(binding, number, result_ref)
+            record, persisted = store._write_v1(
+                _TREASURY_DOCUMENT_REVIEW_V1, review_ref, binding["document_set_ref"], body,
+                expires=parent.expires_utc_ns, current=current,
+            )
+            # The already committed parent was read before this write. A coarse
+            # clock can assign both causally ordered records the same instant.
+            _native_require(record.observed_utc_ns >= parent.observed_utc_ns and persisted == body,
+                            "TREASURY_INDEPENDENT_REVIEW_READBACK")
+            return _treasury_document_review_view_v1(record, persisted)
 
     @classmethod
     def bind_measured_review_v1(cls, *, parent_resolver, host_binding, persistence_adapter):
@@ -8103,6 +8275,58 @@ class _IssuedProbabilityEvidenceV2:
 
 class ComputationEvidenceServiceV1:
     """One evidence owner over injected compiler, review, and ST12-C owners."""
+
+    @staticmethod
+    def record_treasury_document_number_v1(*, research_store, owner_context, source_use_authority,
+                                           source_snapshots, decision_cutoff):
+        """Write the deterministic value from the three admitted source projections."""
+        store = research_store
+        _require_treasury_research_role_v1(store, "owner", owner_context)
+        cutoff = parse_utc(decision_cutoff, field_name="decision_cutoff")
+        binding = _treasury_document_binding_v1(source_use_authority, source_snapshots, cutoff, datetime.now(UTC))
+        body = {"input": binding, "number": _derive_treasury_document_number_v1(source_snapshots)}
+        ref = _lp08_ref_v1(_TREASURY_DOCUMENT_NUMBER_V1, binding)
+
+        def current():
+            _native_require(_treasury_document_binding_v1(source_use_authority, source_snapshots, cutoff, datetime.now(UTC)) == binding,
+                            "TREASURY_SOURCE_ADMISSION_CHANGED")
+
+        expires = _treasury_research_expiry_v1(binding, store)
+        with store._lock:
+            _native_require(_native_utc_nanoseconds(cutoff.isoformat()) <= store._now_v1(expires),
+                            "TREASURY_DECISION_CUTOFF_AFTER_STORE_CLOCK")
+            store._write_v1(_TREASURY_DOCUMENT_NUMBER_V1, ref, binding["document_set_ref"], body,
+                            expires=expires, current=current)
+        return ref
+
+    @staticmethod
+    def read_treasury_document_review_v1(*, research_store, reader_context, source_use_authority,
+                                         source_snapshots, review_ref, evaluated_at):
+        """Open a fresh read-only SQLite connection and verify both owner records."""
+        store = research_store
+        _require_treasury_research_role_v1(store, "reader", reader_context)
+        at = parse_utc(evaluated_at, field_name="evaluated_at")
+        with store._lock, store._database_v1(read_only=True) as reader:
+            store._require_enrollment_v1(reader)
+            record, body = store._read_v1(reader, _TREASURY_DOCUMENT_REVIEW_V1, review_ref)
+            result_ref = body["result_ref"]
+            parent, binding, number = _read_treasury_document_number_v1(store, reader, result_ref, source_use_authority, source_snapshots, at)
+            at_ns = _native_utc_nanoseconds(at.isoformat())
+            _native_require(
+                review_ref == _lp08_ref_v1(_TREASURY_DOCUMENT_REVIEW_V1, result_ref, binding)
+                and record.issuer_principal != parent.issuer_principal
+                and parent.observed_utc_ns <= record.observed_utc_ns <= at_ns < record.expires_utc_ns
+                and parent.expires_utc_ns == record.expires_utc_ns
+                and body == _treasury_document_review_payload_v1(binding, number, result_ref),
+                "TREASURY_INDEPENDENT_REVIEW_SAME_INPUT_READBACK",
+            )
+            cutoff = parse_utc(binding["decision_cutoff"], field_name="decision_cutoff")
+            now = datetime.now(UTC)
+            _native_require(_native_utc_nanoseconds(now.isoformat()) < record.expires_utc_ns
+                            and _treasury_document_binding_v1(source_use_authority, source_snapshots, cutoff, now) == binding,
+                            "TREASURY_SOURCE_ADMISSION_CHANGED")
+            store._now_v1(record.expires_utc_ns)
+            return _treasury_document_review_view_v1(record, body)
 
     supports_typed_reference_query = True
 
