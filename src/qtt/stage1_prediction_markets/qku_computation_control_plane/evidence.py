@@ -687,7 +687,7 @@ def _build_ready_conformance_v1(*, operation, observed):
         outcome="BOTH_ORIGINAL_LANES_MATCH_INDEPENDENT_EXPECTATION", conformance_ref=record_id)
 
 
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -2450,6 +2450,43 @@ class TreasuryDocumentReviewV1:
     decision: TreasuryDocumentDecisionV1
 
 
+@dataclass(frozen=True, slots=True)
+class TreasuryModelNumericEvidenceV1:
+    """Read-only custody for the one public Treasury fixed-spread claim."""
+
+    result_ref: str
+    review_ref: str
+    result_issuer_principal: str
+    review_issuer_principal: str
+    document_set_ref: str
+    document_inputs: tuple[tuple[str, str], ...]
+    source_review_ref: str
+    source_use_ref: str
+    evidence_ref: str
+    origin_source_ref: str
+    source_sha256: str
+    input_lock_ref: str
+    source_epoch_refs: tuple[str, ...]
+    source_cutoff: datetime
+    advisory_cutoff: datetime
+    result_observed_utc_ns: int
+    review_observed_utc_ns: int
+    expires_utc_ns: int
+    start_byte: int
+    end_byte: int
+    numeric_start_byte: int
+    numeric_end_byte: int
+    text: str
+    numeric_quote: str
+    value: Decimal
+    unit: str = field(default="PERCENT", init=False)
+    basis: str = field(default="ORIGINAL_FIXED_SPREAD", init=False)
+
+    @property
+    def valid_until(self) -> datetime:
+        return _lp08_utc_v1(self.expires_utc_ns // 1000 * 1000)
+
+
 def _treasury_document_binding_v1(authority, snapshots, cutoff, evaluated_at):
     from .source_policy import (
         TREASURY_DOCUMENT_MATERIAL_V1, TREASURY_DOCUMENT_SET_REF_V1, read_admitted_treasury_document_set_v1,
@@ -2562,6 +2599,34 @@ def _treasury_document_review_view_v1(record, body):
         reviewed_at=_lp08_utc_v1(record.observed_utc_ns), valid_until=_lp08_utc_v1(record.expires_utc_ns),
         decision=TreasuryDocumentDecisionV1(body["decision"]), **body["number"],
     )
+
+
+def _read_verified_treasury_document_review_v1(store, authority, snapshots, review_ref, at):
+    with store._lock, store._database_v1(read_only=True) as reader:
+        store._require_enrollment_v1(reader)
+        record, body = store._read_v1(reader, _TREASURY_DOCUMENT_REVIEW_V1, review_ref)
+        result_ref = body["result_ref"]
+        parent, binding, number = _read_treasury_document_number_v1(
+            store, reader, result_ref, authority, snapshots, at,
+        )
+        at_ns = _native_utc_nanoseconds(at.isoformat())
+        _native_require(
+            review_ref == _lp08_ref_v1(_TREASURY_DOCUMENT_REVIEW_V1, result_ref, binding)
+            and record.issuer_principal != parent.issuer_principal
+            and parent.observed_utc_ns <= record.observed_utc_ns <= at_ns < record.expires_utc_ns
+            and parent.expires_utc_ns == record.expires_utc_ns
+            and body == _treasury_document_review_payload_v1(binding, number, result_ref),
+            "TREASURY_INDEPENDENT_REVIEW_SAME_INPUT_READBACK",
+        )
+        cutoff = parse_utc(binding["decision_cutoff"], field_name="decision_cutoff")
+        now = datetime.now(UTC)
+        _native_require(
+            _native_utc_nanoseconds(now.isoformat()) < record.expires_utc_ns
+            and _treasury_document_binding_v1(authority, snapshots, cutoff, now) == binding,
+            "TREASURY_SOURCE_ADMISSION_CHANGED",
+        )
+        store._now_v1(record.expires_utc_ns)
+        return record, body, parent
 
 
 class IndependentEvidenceReviewV1:
@@ -8306,27 +8371,71 @@ class ComputationEvidenceServiceV1:
         store = research_store
         _require_treasury_research_role_v1(store, "reader", reader_context)
         at = parse_utc(evaluated_at, field_name="evaluated_at")
-        with store._lock, store._database_v1(read_only=True) as reader:
-            store._require_enrollment_v1(reader)
-            record, body = store._read_v1(reader, _TREASURY_DOCUMENT_REVIEW_V1, review_ref)
-            result_ref = body["result_ref"]
-            parent, binding, number = _read_treasury_document_number_v1(store, reader, result_ref, source_use_authority, source_snapshots, at)
-            at_ns = _native_utc_nanoseconds(at.isoformat())
-            _native_require(
-                review_ref == _lp08_ref_v1(_TREASURY_DOCUMENT_REVIEW_V1, result_ref, binding)
-                and record.issuer_principal != parent.issuer_principal
-                and parent.observed_utc_ns <= record.observed_utc_ns <= at_ns < record.expires_utc_ns
-                and parent.expires_utc_ns == record.expires_utc_ns
-                and body == _treasury_document_review_payload_v1(binding, number, result_ref),
-                "TREASURY_INDEPENDENT_REVIEW_SAME_INPUT_READBACK",
+        record, body, _ = _read_verified_treasury_document_review_v1(
+            store, source_use_authority, source_snapshots, review_ref, at,
+        )
+        return _treasury_document_review_view_v1(record, body)
+
+    @staticmethod
+    def read_treasury_model_numeric_v1(*, research_store, reader_context, source_use_authority,
+                                       source_snapshots, review_ref, advisory_cutoff, evaluated_at):
+        """Read the signed Treasury originals with exact visibility at both cutoffs."""
+        store = research_store
+        _require_treasury_research_role_v1(store, "reader", reader_context)
+        cutoff = parse_utc(advisory_cutoff, field_name="advisory_cutoff")
+        at = parse_utc(evaluated_at, field_name="evaluated_at")
+        if cutoff > at:
+            raise ContractValidationError(ReasonCode.FUTURE_CONTEXT, "Treasury advisory cutoff is in the future")
+        record, body, parent = _read_verified_treasury_document_review_v1(
+            store, source_use_authority, source_snapshots, review_ref, at,
+        )
+        if record.observed_utc_ns > _native_utc_nanoseconds(cutoff.isoformat()):
+            raise ContractValidationError(
+                ReasonCode.FUTURE_CONTEXT, "Treasury independent review was unavailable at the advisory cutoff",
             )
-            cutoff = parse_utc(binding["decision_cutoff"], field_name="decision_cutoff")
-            now = datetime.now(UTC)
-            _native_require(_native_utc_nanoseconds(now.isoformat()) < record.expires_utc_ns
-                            and _treasury_document_binding_v1(source_use_authority, source_snapshots, cutoff, now) == binding,
-                            "TREASURY_SOURCE_ADMISSION_CHANGED")
-            store._now_v1(record.expires_utc_ns)
-            return _treasury_document_review_view_v1(record, body)
+        _native_require(all(row.numeric_evidence is None for row in source_snapshots),
+                        "TREASURY_SOURCE_ONLY_SNAPSHOTS_REQUIRED")
+        binding = body["input"]
+        reopening = source_snapshots[1]
+        start, end = reopening.approved_spans[0]
+        excerpt = reopening.redacted_bytes[start:end]
+        numeric_start, numeric_end = start + len(b"Spread "), end - len(b"%")
+        quote = reopening.redacted_bytes[numeric_start:numeric_end].decode("ascii")
+        if (
+            (start, end, numeric_start, numeric_end) != (78, 91, 85, 90)
+            or excerpt != b"Spread 0.160%"
+            or quote != body["number"]["fixed_spread_percent"]
+        ):
+            raise ContractValidationError(
+                ReasonCode.EVIDENCE_NUMERIC_UNCERTIFIED, "Treasury spread differs from the signed exact percent claim",
+            )
+        return TreasuryModelNumericEvidenceV1(
+            result_ref=parent.record_id,
+            review_ref=record.record_id,
+            result_issuer_principal=parent.issuer_principal,
+            review_issuer_principal=record.issuer_principal,
+            document_set_ref=binding["document_set_ref"],
+            document_inputs=tuple((locator, digest) for locator, digest in binding["document_inputs"]),
+            source_review_ref=binding["source_review_ref"],
+            source_use_ref=binding["source_use_ref"],
+            evidence_ref=reopening.evidence_ref,
+            origin_source_ref=reopening.origin_source_ref,
+            source_sha256=reopening.redacted_sha256,
+            input_lock_ref=binding["input_lock_ref"],
+            source_epoch_refs=tuple(binding["source_epoch_refs"]),
+            source_cutoff=parse_utc(binding["decision_cutoff"], field_name="decision_cutoff"),
+            advisory_cutoff=cutoff,
+            result_observed_utc_ns=parent.observed_utc_ns,
+            review_observed_utc_ns=record.observed_utc_ns,
+            expires_utc_ns=record.expires_utc_ns,
+            start_byte=start,
+            end_byte=end,
+            numeric_start_byte=numeric_start,
+            numeric_end_byte=numeric_end,
+            text=excerpt.decode("ascii"),
+            numeric_quote=quote,
+            value=Decimal(quote),
+        )
 
     supports_typed_reference_query = True
 

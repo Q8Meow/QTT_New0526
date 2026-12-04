@@ -12,6 +12,8 @@ import re
 from time import monotonic_ns
 from types import MappingProxyType
 from typing import Mapping, Protocol
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from .context import exact_decimal, parse_utc
 from .errors import ComputationControlPlaneError, ContractValidationError, ReasonCode
@@ -1290,6 +1292,271 @@ def _lp07_execute(
         return finish(LP07AdvisoryDispositionV1.GROUNDED, citations=citations, annotation=annotation)
     except ComputationControlPlaneError as exc:
         return finish(LP07AdvisoryDispositionV1.ABSTAIN, exc.reason_code)
+
+
+_TREASURY_PROOF_INSTRUCTION_V1 = (
+    "Select and cite the June reopening's published fixed spread. "
+    "Quote only an approved source excerpt and its exact numeric literal. "
+    "Abstain if the eligible evidence cannot support the claim."
+)
+_TREASURY_PROOF_TASK_REF_V1 = "LP07::G1::TREASURY_OFFLINE_PROOF"
+_TREASURY_PROOF_EVIDENCE_READS_V1 = 4
+_TREASURY_PROOF_SOURCE_READS_PER_CHECK_V1 = 6
+_TREASURY_PROOF_NUMERIC_RECHECKS_PER_CHECK_V1 = 2
+_TREASURY_PROOF_RECEIVERS_V1 = WeakValueDictionary()
+
+
+class TreasuryOfflineProofReceiverV1:
+    """In-process recording sink for one supplied response, without any transport."""
+
+    __slots__ = ("_recipient_ref", "_supplied_response", "_deliveries", "__weakref__")
+
+    def __init__(self, supplied_response: bytes):
+        from .source_policy import TREASURY_OFFLINE_TEST_RECIPIENT_V1
+
+        _lp07_require(not hasattr(self, "_recipient_ref"), ReasonCode.IDEMPOTENCY_CONFLICT,
+                      "test receiver identity is already established")
+        _lp07_require(type(supplied_response) is bytes and len(supplied_response) <= 512,
+                      ReasonCode.BUDGET_EXCEEDED, "invalid supplied proof response")
+        self._recipient_ref = TREASURY_OFFLINE_TEST_RECIPIENT_V1 + "::" + uuid4().hex
+        self._supplied_response = supplied_response
+        self._deliveries = ()
+        _TREASURY_PROOF_RECEIVERS_V1[self._recipient_ref] = self
+
+    @property
+    def recipient_ref(self) -> str:
+        return self._recipient_ref
+
+    @property
+    def deliveries(self) -> tuple[tuple[str, bytes], ...]:
+        return self._deliveries
+
+    def _receive_v1(self, dispatch_ref: str, packet: bytes) -> bytes:
+        _lp07_require(not self._deliveries, ReasonCode.IDEMPOTENCY_CONFLICT, "test receiver already used")
+        _lp07_require(type(self._supplied_response) is bytes and len(self._supplied_response) <= 512,
+                      ReasonCode.BUDGET_EXCEEDED, "invalid supplied proof response at handoff")
+        self._deliveries = ((dispatch_ref, packet),)
+        return self._supplied_response
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryOfflineProofClaimV1:
+    source_ref: str
+    source_sha256: str
+    start_byte: int
+    end_byte: int
+    text: str
+    numeric_quote: str
+    unit: str
+    basis: str
+
+
+class TreasuryOfflineProofReleaseV1(StrEnum):
+    NO_DISPATCH = "NO_DISPATCH"
+    WITHHELD = "WITHHELD"
+    RETURNED_BY_OFFLINE_GATE = "RETURNED_BY_OFFLINE_GATE"
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryOfflineProofReceiptV1:
+    disposition: LP07AdvisoryDispositionV1
+    reason: ReasonCode | None
+    dispatch_ref: str | None = None
+    terminal_ref: str | None = None
+    claim: TreasuryOfflineProofClaimV1 | None = None
+    release_status: TreasuryOfflineProofReleaseV1 = TreasuryOfflineProofReleaseV1.NO_DISPATCH
+    no_hotpath_proof: LLMNoHotpathProofV1 = field(default_factory=LLMNoHotpathProofV1, init=False)
+    no_effect_flags: NoEffectFlagsV1 = field(default=NO_EFFECTS_V1, init=False)
+
+
+def treasury_offline_proof_packet_digest_v1(task, snapshots) -> str:
+    """Freeze the source-side packet identity before owner authentication."""
+    return sha256(_treasury_offline_proof_packet_v1(task, snapshots)).hexdigest()
+
+
+def _treasury_offline_proof_packet_v1(task, snapshots) -> bytes:
+    """Return only the pinned public projections and unmarked citation coordinates."""
+    from .source_policy import (
+        TREASURY_DOCUMENTS_V1, TREASURY_DOCUMENT_SOURCE_REFS_V1, validate_treasury_snapshot_v1,
+    )
+
+    _lp07_require(
+        type(task) is LLMGroundedTaskV1 and task.advisory_task is LLMAdvisoryTaskV1.SUMMARIZE_EVIDENCE
+        and task.task_ref == _TREASURY_PROOF_TASK_REF_V1
+        and not task.untrusted_prompt_fragments and type(snapshots) is tuple
+        and len(snapshots) == len(task.sources) == len(TREASURY_DOCUMENT_SOURCE_REFS_V1)
+        and all(type(row) is LLMRedactedSourceV1 for row in snapshots),
+        ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "Treasury proof requires the exact public task and sources",
+    )
+    _lp07_require(tuple(row.origin_source_ref for row in snapshots) == TREASURY_DOCUMENT_SOURCE_REFS_V1,
+                  ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury document set or order differs")
+    _lp07_require(len({(row.input_lock_ref, row.source_epoch_refs) for row in snapshots}) == 1,
+                  ReasonCode.ST12F_INPUT_LOCK_MISMATCH, "Treasury proof crosses locks or source epochs")
+    rows = []
+    for index, (snapshot, selection) in enumerate(zip(snapshots, task.sources, strict=True)):
+        validate_treasury_snapshot_v1(snapshot)
+        _lp07_require(
+            snapshot.numeric_evidence is None and selection.evidence_ref == snapshot.evidence_ref
+            and snapshot.evidence_ref == f"QTT::LP07::TREASURY::DOCUMENT::{index}"
+            and selection.redacted_sha256 == snapshot.redacted_sha256
+            and (selection.claim_span_or_none,) == snapshot.approved_spans,
+            ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury proof provenance does not match the protected selection",
+        )
+        coordinates = []
+        offset = 0
+        for line in snapshot.redacted_bytes.splitlines(keepends=True):
+            coordinates.append((offset, offset + len(line.rstrip(b"\n"))))
+            offset += len(line)
+        rows.append({
+            "source_ref": snapshot.evidence_ref, "source_sha256": snapshot.redacted_sha256,
+            "publisher": "U.S. Treasury", "source_locator": TREASURY_DOCUMENTS_V1[index].locator,
+            "text": snapshot.redacted_bytes.decode("utf-8"), "line_byte_ranges": coordinates,
+        })
+    packet = deterministic_json({
+        "task_ref": task.task_ref, "advisory_task": task.advisory_task.value,
+        "instruction": _TREASURY_PROOF_INSTRUCTION_V1, "documents": rows,
+        "policy_sha256": sha256(deterministic_json(task.policy).encode("utf-8")).hexdigest(),
+    }).encode("utf-8")
+    _lp07_require(len(packet) <= 2_048
+                  and len(packet) + min(512, task.policy.maximum_output_bytes) <= task.policy.maximum_token_estimate,
+                  ReasonCode.BUDGET_EXCEEDED, "Treasury proof packet exceeds the offline byte envelope")
+    required_reads = _TREASURY_PROOF_EVIDENCE_READS_V1 * (
+        _TREASURY_PROOF_SOURCE_READS_PER_CHECK_V1 + _TREASURY_PROOF_NUMERIC_RECHECKS_PER_CHECK_V1
+    )
+    _lp07_require({LP07LocalToolV1.READ_REDACTED_EVIDENCE, LP07LocalToolV1.RECHECK_NUMERIC_EVIDENCE}
+                  <= set(task.policy.tool_allowlist) and task.policy.maximum_local_tool_calls >= required_reads,
+                  ReasonCode.LLM_TOOL_NOT_ALLOWED, "Treasury proof requires bounded original evidence reads")
+    return packet
+
+
+def _treasury_validate_supplied_response_v1(bounded, raw, numeric):
+    _lp07_require(len(raw) <= 512, ReasonCode.BUDGET_EXCEEDED, "supplied proof response exceeds byte cap")
+    rows, abstention = _lp07_response_rows(bounded.read_output(raw))
+    if abstention is not None:
+        return None, abstention
+    _lp07_require(len(rows) == 1, ReasonCode.SCHEMA_MISMATCH, "Treasury proof accepts one grounded claim")
+    row = rows[0]
+    _lp07_require(
+        row["source_ref"] == numeric.evidence_ref and row["source_sha256"] == numeric.source_sha256
+        and type(row["start_byte"]) is int and row["start_byte"] == numeric.start_byte
+        and type(row["end_byte"]) is int and row["end_byte"] == numeric.end_byte,
+        ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury claim source or approved span differs",
+    )
+    _lp07_require(
+        row["text"] == numeric.text and PromptAndToolTaintPolicyV1.permits_text(row["text"]),
+        ReasonCode.EVIDENCE_PROJECTION_MISMATCH, "Treasury quoted bytes differ",
+    )
+    _lp07_require(
+        type(row["numeric_quote"]) is str and row["numeric_quote"] == numeric.numeric_quote
+        and _LP07_NUMERIC_LITERAL.findall(row["text"]) == [row["numeric_quote"]]
+        and Decimal(row["numeric_quote"]) == numeric.value
+        and numeric.unit == "PERCENT" and numeric.basis == "ORIGINAL_FIXED_SPREAD",
+        ReasonCode.EVIDENCE_NUMERIC_UNCERTIFIED, "Treasury literal or numeric basis differs",
+    )
+    return TreasuryOfflineProofClaimV1(
+        numeric.evidence_ref, numeric.source_sha256, numeric.start_byte, numeric.end_byte,
+        numeric.text, numeric.numeric_quote, numeric.unit, numeric.basis,
+    ), None
+
+
+def execute_treasury_offline_proof_v1(
+    *, task, snapshots, source_use_authority, binding, endorsement_ref, execution_grant_ref,
+    research_store, owner_context, reader_context, review_ref, receiver,
+) -> TreasuryOfflineProofReceiptV1:
+    """Validate one offline proof. An exact inert receiver is the only delivery route."""
+    from .evidence import ComputationEvidenceServiceV1
+    from .persistence import LP08ResearchStoreV1
+    from .source_policy import SourceUseAuthorityV1, TreasuryOfflineProofBindingV1
+
+    dispatch_ref = terminal_ref = None
+    started_ns = monotonic_ns()
+    try:
+        _lp07_require(
+            type(source_use_authority) is SourceUseAuthorityV1 and type(research_store) is LP08ResearchStoreV1
+            and type(receiver) is TreasuryOfflineProofReceiverV1 and type(binding) is TreasuryOfflineProofBindingV1
+            and receiver.recipient_ref == binding.recipient_ref
+            and _TREASURY_PROOF_RECEIVERS_V1.get(binding.recipient_ref) is receiver
+            and _lp07_identity(endorsement_ref) and _lp07_identity(execution_grant_ref) and _lp07_identity(review_ref),
+            ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "Treasury proof needs both original permits and inert receiver",
+        )
+        packet = _treasury_offline_proof_packet_v1(task, snapshots)
+        bounded = _LP07WorkV1(task.policy, started_ns + min(60_000_000_000, task.policy.maximum_wall_ns))
+        bounded.add_text(len(packet))
+        _lp07_require(
+            binding.packet_sha256 == sha256(packet).hexdigest() and binding.task_ref == task.task_ref
+            and binding.advisory_cutoff == task.decision_cutoff and binding.receipt_destination_ref == research_store._enrollment
+            and binding.input_lock_ref == snapshots[0].input_lock_ref
+            and binding.source_epoch_refs == snapshots[0].source_epoch_refs,
+            ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "Treasury proof packet, time or receipt destination differs",
+        )
+        attempt = dict(assignment_ref=binding.assignment_ref, case_ref=binding.case_ref,
+                       candidate_arm_ref=binding.candidate_arm_ref)
+
+        def current():
+            bounded.checkpoint()
+            return source_use_authority.require_treasury_offline_proof_v1(
+                binding=binding, endorsement_ref=endorsement_ref, execution_grant_ref=execution_grant_ref,
+            )
+
+        def read_originals():
+            review_use = current()
+            bounded.use(LP07LocalToolV1.READ_REDACTED_EVIDENCE, _TREASURY_PROOF_SOURCE_READS_PER_CHECK_V1)
+            bounded.use(LP07LocalToolV1.RECHECK_NUMERIC_EVIDENCE, _TREASURY_PROOF_NUMERIC_RECHECKS_PER_CHECK_V1)
+            numeric = ComputationEvidenceServiceV1.read_treasury_model_numeric_v1(
+                research_store=research_store, reader_context=reader_context,
+                source_use_authority=source_use_authority, source_snapshots=snapshots, review_ref=review_ref,
+                advisory_cutoff=task.decision_cutoff, evaluated_at=datetime.now(UTC),
+            )
+            _lp07_require(
+                (numeric.source_review_ref, numeric.source_use_ref) == review_use
+                and numeric.document_set_ref == binding.case_ref and numeric.input_lock_ref == binding.input_lock_ref
+                and numeric.source_epoch_refs == binding.source_epoch_refs,
+                ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury proof permissions and numeric originals differ",
+            )
+            bounded.checkpoint()
+            return numeric
+
+        # The evidence reader takes store then source. Use that same order here.
+        with research_store._lock, source_use_authority._lock:
+            numeric = read_originals()
+            dispatch, _, created = research_store._consume_treasury_model_dispatch_v1(
+                owner_context=owner_context, **attempt, expires_at=min(binding.expires_at, numeric.valid_until),
+                body=dict(endorsement_ref=endorsement_ref, packet_sha256=binding.packet_sha256,
+                          execution_grant_ref=execution_grant_ref, recipient_ref=binding.recipient_ref,
+                          task_ref=task.task_ref, advisory_cutoff=task.decision_cutoff.isoformat(),
+                          numeric_result_ref=numeric.result_ref, numeric_review_ref=numeric.review_ref),
+                current=current,
+            )
+            _lp07_require(created, ReasonCode.IDEMPOTENCY_CONFLICT, "Treasury candidate arm already consumed")
+            dispatch_ref = dispatch.record_id
+            read_originals()
+            raw = TreasuryOfflineProofReceiverV1._receive_v1(receiver, dispatch_ref, packet)
+
+        with research_store._lock, source_use_authority._lock:
+            numeric = read_originals()
+            try:
+                claim, reason = _treasury_validate_supplied_response_v1(bounded, raw, numeric)
+            except ComputationControlPlaneError as exc:
+                claim, reason = None, exc.reason_code
+            disposition = LP07AdvisoryDispositionV1.GROUNDED if claim is not None else LP07AdvisoryDispositionV1.ABSTAIN
+            terminal, _, created = research_store._finish_treasury_model_dispatch_v1(
+                owner_context=owner_context, **attempt, dispatch_ref=dispatch_ref,
+                body=dict(disposition=disposition.value, reason=None if reason is None else reason.value,
+                          response_sha256=sha256(raw).hexdigest(), release_evidence="VALIDATION_ONLY"), current=current,
+            )
+            _lp07_require(created, ReasonCode.IDEMPOTENCY_CONFLICT, "Treasury proof terminal already recorded")
+            terminal_ref = terminal.record_id
+            read_originals()
+            release_status = (TreasuryOfflineProofReleaseV1.RETURNED_BY_OFFLINE_GATE if claim is not None
+                              else TreasuryOfflineProofReleaseV1.WITHHELD)
+            return TreasuryOfflineProofReceiptV1(disposition, reason, dispatch_ref, terminal_ref, claim, release_status)
+    except ComputationControlPlaneError as exc:
+        release_status = (TreasuryOfflineProofReleaseV1.WITHHELD if dispatch_ref is not None
+                          else TreasuryOfflineProofReleaseV1.NO_DISPATCH)
+        return TreasuryOfflineProofReceiptV1(
+            LP07AdvisoryDispositionV1.ABSTAIN, exc.reason_code, dispatch_ref, terminal_ref,
+            release_status=release_status,
+        )
 
 
 class LLMBenchmarkFamilyV1(StrEnum):

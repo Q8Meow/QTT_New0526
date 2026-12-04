@@ -13,7 +13,7 @@ from typing import Mapping
 
 from .accounting import JournalPostingV1, JournalTransactionV1, ReconciliationBreakReceiptV1
 from .context import (
-    _native_ident, _native_require, _public_counter_v1, _public_nanoseconds_v1, _public_refs_v1,
+    _native_ident, _native_require, _native_utc_nanoseconds, _public_counter_v1, _public_nanoseconds_v1, _public_refs_v1,
     parse_utc, _f14_freeze_v1, _f14_plain_v1,
 )
 from .errors import ContractValidationError, PersistenceContractError, ReasonCode, SerializationSafetyError, TransactionContractError
@@ -71,6 +71,57 @@ def _lp08_utc_v1(nanoseconds):
     from datetime import timedelta
 
     return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=(nanoseconds + 999) // 1000)
+
+
+_TREASURY_MODEL_DISPATCH_V1 = "TREASURY_MODEL_DISPATCH"
+_TREASURY_MODEL_TERMINAL_V1 = "TREASURY_MODEL_TERMINAL"
+
+
+def _treasury_model_key_v1(assignment_ref, case_ref, candidate_arm_ref):
+    key = [assignment_ref, case_ref, candidate_arm_ref]
+    for ref in key:
+        _native_ident(ref)
+    return key
+
+
+def _treasury_model_digest_v1(value):
+    return type(value) is str and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def _treasury_model_dispatch_cutoff_v1(body):
+    _native_require(type(body) is dict and set(body) == {
+        "endorsement_ref", "packet_sha256", "execution_grant_ref", "recipient_ref", "task_ref",
+        "advisory_cutoff", "numeric_result_ref", "numeric_review_ref",
+    }, "TREASURY_MODEL_DISPATCH_BODY")
+    for name in ("endorsement_ref", "execution_grant_ref", "recipient_ref", "task_ref",
+                 "numeric_result_ref", "numeric_review_ref"):
+        _native_ident(body[name])
+    cutoff = parse_utc(body["advisory_cutoff"], field_name="advisory_cutoff")
+    _native_require(
+        body["advisory_cutoff"] == cutoff.isoformat()
+        and _treasury_model_digest_v1(body["packet_sha256"])
+        and body["numeric_result_ref"].startswith("LP08_RESEARCH::TREASURY_DOCUMENT_NUMBER::")
+        and body["numeric_review_ref"].startswith("LP08_RESEARCH::TREASURY_DOCUMENT_REVIEW::"),
+        "TREASURY_MODEL_DISPATCH_BINDING",
+    )
+    return _native_utc_nanoseconds(cutoff.isoformat())
+
+
+def _validate_treasury_model_terminal_v1(body):
+    _native_require(
+        type(body) is dict and set(body) == {"disposition", "reason", "response_sha256", "release_evidence"}
+        and body["release_evidence"] == "VALIDATION_ONLY",
+        "TREASURY_MODEL_TERMINAL_BODY",
+    )
+    response_digest = body["response_sha256"]
+    _native_require(
+        (body["disposition"] == "GROUNDED" and body["reason"] is None
+         and _treasury_model_digest_v1(response_digest))
+        or (body["disposition"] == "ABSTAIN" and type(body["reason"]) is str
+            and body["reason"] in ReasonCode._value2member_map_
+            and (response_digest is None or _treasury_model_digest_v1(response_digest))),
+        "TREASURY_MODEL_TERMINAL_DISPOSITION",
+    )
 
 
 _LP08_RECEIVER_READS_V1 = ContextVar("lp08_receiver_reads_v1", default=None)
@@ -162,6 +213,8 @@ class LP08ResearchStoreV1:
         "PRIOR_METHOD_VALIDATION": "LP08::SYN::OWNER",
         "TREASURY_DOCUMENT_NUMBER": "research_agent",
         "TREASURY_DOCUMENT_REVIEW": "risk_manager_agent",
+        _TREASURY_MODEL_DISPATCH_V1: "LP08::SYN::OWNER",
+        _TREASURY_MODEL_TERMINAL_V1: "LP08::SYN::OWNER",
     }
     _AUTHORITY = "LP08_SOFTWARE_CONFORMANCE_RESEARCH_ONLY"
 
@@ -461,7 +514,7 @@ class LP08ResearchStoreV1:
         return decision
 
     def _write_v1(self, kind, ref, aggregate, body, *, expires, current, material=None,
-                  key=None, secondary_key=None, companion=None, before_commit=None):
+                  key=None, secondary_key=None, companion=None, before_commit=None, return_created=False):
         primary_key = key or ref
         with self._lock:
             now = self._now_v1(expires)
@@ -533,7 +586,106 @@ class LP08ResearchStoreV1:
                 self._unresolved_commits.add(primary_key)
                 raise
             self._unresolved_commits.discard(primary_key)
+            if return_created:
+                return (*result, claim.outcome is IdempotencyOutcomeV1.ACQUIRED)
             return result
+
+    def _consume_treasury_model_dispatch_v1(
+        self, *, owner_context, assignment_ref, case_ref, candidate_arm_ref, body, expires_at, current,
+    ):
+        key = _treasury_model_key_v1(assignment_ref, case_ref, candidate_arm_ref)
+        ref = _lp08_ref_v1(_TREASURY_MODEL_DISPATCH_V1, key)
+        cutoff = _treasury_model_dispatch_cutoff_v1(body)
+        expires = _native_utc_nanoseconds(parse_utc(expires_at, field_name="expires_at").isoformat())
+        with self._lock:
+            _native_require(type(self) is LP08ResearchStoreV1 and owner_context is self._contexts.owner
+                            and bool(self._keys) and callable(current), "TREASURY_MODEL_RECEIPT_OWNER_REQUIRED")
+            _native_require(cutoff <= self._now_v1(expires) < expires <= self._expires,
+                            "TREASURY_MODEL_DISPATCH_CLOCK")
+            payload = {"key": key, "dispatch": body}
+            record, retained, created = self._write_v1(
+                _TREASURY_MODEL_DISPATCH_V1, ref, ref, payload, expires=expires,
+                current=current, return_created=True,
+            )
+            _native_require(
+                retained == payload and cutoff <= record.observed_utc_ns
+                and record.expires_utc_ns == expires,
+                "TREASURY_MODEL_DISPATCH_READBACK",
+            )
+            return record, retained["dispatch"], created
+
+    def _read_treasury_model_dispatch_record_v1(self, reader, key):
+        ref = _lp08_ref_v1(_TREASURY_MODEL_DISPATCH_V1, key)
+        record, payload = self._read_v1(reader, _TREASURY_MODEL_DISPATCH_V1, ref)
+        _native_require(set(payload) == {"key", "dispatch"} and payload["key"] == key,
+                        "TREASURY_MODEL_DISPATCH_KEY")
+        body = payload["dispatch"]
+        _native_require(_treasury_model_dispatch_cutoff_v1(body) <= record.observed_utc_ns,
+                        "TREASURY_MODEL_DISPATCH_VISIBILITY")
+        return record, body
+
+    def _finish_treasury_model_dispatch_v1(
+        self, *, owner_context, assignment_ref, case_ref, candidate_arm_ref, dispatch_ref, body, current,
+    ):
+        key = _treasury_model_key_v1(assignment_ref, case_ref, candidate_arm_ref)
+        ref = _lp08_ref_v1(_TREASURY_MODEL_TERMINAL_V1, key)
+        _validate_treasury_model_terminal_v1(body)
+        with self._lock:
+            _native_require(type(self) is LP08ResearchStoreV1 and owner_context is self._contexts.owner
+                            and bool(self._keys) and callable(current), "TREASURY_MODEL_RECEIPT_OWNER_REQUIRED")
+            current()
+            with self._database_v1(read_only=True) as reader:
+                self._require_enrollment_v1(reader)
+                dispatch, _ = self._read_treasury_model_dispatch_record_v1(reader, key)
+            expires = dispatch.expires_utc_ns
+            _native_require(dispatch_ref == dispatch.record_id
+                            and dispatch.observed_utc_ns <= self._now_v1(expires),
+                            "TREASURY_MODEL_TERMINAL_DISPATCH")
+            payload = {"key": key, "dispatch_ref": dispatch_ref, "terminal": body}
+            record, retained, created = self._write_v1(
+                _TREASURY_MODEL_TERMINAL_V1, ref, dispatch_ref, payload, expires=expires,
+                current=current, return_created=True,
+            )
+            _native_require(
+                retained == payload and dispatch.observed_utc_ns <= record.observed_utc_ns
+                and record.expires_utc_ns == expires,
+                "TREASURY_MODEL_TERMINAL_READBACK",
+            )
+            return record, retained["terminal"], created
+
+    def _read_treasury_model_dispatch_v1(
+        self, *, reader_context, assignment_ref, case_ref, candidate_arm_ref, evaluated_at, current,
+    ):
+        key = _treasury_model_key_v1(assignment_ref, case_ref, candidate_arm_ref)
+        cutoff = _native_utc_nanoseconds(parse_utc(evaluated_at, field_name="evaluated_at").isoformat())
+        _native_require(type(self) is LP08ResearchStoreV1 and reader_context is self._contexts.reader
+                        and callable(current), "TREASURY_MODEL_RECEIPT_READER_REQUIRED")
+        with self._lock:
+            current()
+            with self._database_v1(read_only=True) as reader:
+                self._require_enrollment_v1(reader)
+                dispatch, body = self._read_treasury_model_dispatch_record_v1(reader, key)
+                terminal = self._read_v1(
+                    reader, _TREASURY_MODEL_TERMINAL_V1, _lp08_ref_v1(_TREASURY_MODEL_TERMINAL_V1, key),
+                    allow_missing=True,
+                )
+            expires = dispatch.expires_utc_ns
+            _native_require(dispatch.observed_utc_ns <= cutoff <= self._now_v1(expires),
+                            "TREASURY_MODEL_DISPATCH_VISIBILITY")
+            current()
+            if terminal is None:
+                return dispatch, body, None, None
+            record, retained = terminal
+            _native_require(
+                set(retained) == {"key", "dispatch_ref", "terminal"}
+                and retained["key"] == key and retained["dispatch_ref"] == dispatch.record_id
+                and dispatch.observed_utc_ns <= record.observed_utc_ns <= cutoff
+                and record.expires_utc_ns == expires,
+                "TREASURY_MODEL_TERMINAL_VISIBILITY",
+            )
+            claim = retained["terminal"]
+            _validate_treasury_model_terminal_v1(claim)
+            return dispatch, body, record, claim
 
     def _bind_qku_v1(self, service):
         from .service import QKUComputationControlPlaneV1
