@@ -40,7 +40,7 @@ def _validate(
     inventory: dict[str, object],
     *,
     workflow_text: str = WORKFLOW_TEXT,
-    changed_paths: tuple[str, ...] = (),
+    changed_paths: tuple[str, ...] | None = (),
     tracked_paths: tuple[str, ...] = (),
     staged_paths: tuple[str, ...] = (),
     discovered_idempotence=None,
@@ -1020,7 +1020,7 @@ def test_current_inventory_passes_and_classifies_runtime_containment(
     tmp_path,
 ):
     inventory = _inventory()
-    failures = _validate(inventory)
+    failures = _validate(inventory, changed_paths=None)
 
     assert failures == ()
     assert {entry["phase"] for entry in inventory["pytest_shards"]} == {

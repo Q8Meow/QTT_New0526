@@ -447,6 +447,8 @@ def _source_use_security_failures_v1(root):
         expected_dlls = {
             "_native_system_v1": ["advapi32.dll", "kernel32.dll", "ole32.dll", "shell32.dll"],
             "_webauthn_table_v1": ["webauthn.dll"], "_user_table_v1": ["user32.dll"],
+            "_treasury_system_directories_v1": ["kernel32.dll"],
+            "_require_treasury_tokenizer_modules_v1": ["kernel32.dll"],
         }
         found = []
         for name, function in native_functions.items():
@@ -463,7 +465,7 @@ def _source_use_security_failures_v1(root):
                 if sorted(observed) != expected_dlls.get(name):
                     failures.append("native DLL owner/roster differs")
                 found.extend(observed)
-        if len(found) != 6:
+        if len(found) != 8:
             failures.append("native DLL census differs")
         allowed_entry = ast.parse('if __name__ == "__main__":\n    raise SystemExit(run_owner_source_use_local_v1())').body[0]
         top_effects = [n for n in native.body if not isinstance(n, (ast.Import, ast.ImportFrom, ast.Assign,

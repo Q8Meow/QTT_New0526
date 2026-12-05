@@ -7,6 +7,7 @@ external prerequisite; these checks cannot prove a compromised interpreter hones
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 import os
 from pathlib import Path
@@ -85,6 +86,103 @@ def _native_system_v1():
     return SimpleNamespace(kernel=k, security=a, shell=s, ole=o)
 
 
+def _treasury_system_directories_v1() -> tuple[Path, Path]:
+    """Observe only the two system directories used for the fixed OpenSSH path."""
+    from ctypes import wintypes
+
+    _require(sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8)
+    kernel = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x800)
+    windows_directory = kernel.GetSystemWindowsDirectoryW
+    system_directory = kernel.GetSystemDirectoryW
+
+    def observe(query):
+        query.argtypes = (wintypes.LPWSTR, wintypes.UINT)
+        query.restype = wintypes.UINT
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = query(buffer, len(buffer))
+        _require(0 < length < len(buffer))
+        directory = Path(buffer.value)
+        _require(directory.is_absolute() and not str(directory).startswith("\\\\")
+                 and directory.resolve(strict=True) == directory)
+        return directory
+
+    return observe(windows_directory), observe(system_directory)
+
+
+def _require_treasury_tokenizer_modules_v1(process, deadline: int) -> None:
+    """Attest the reviewed paths loaded by the caller's still-live tokenizer child."""
+    from ctypes import wintypes
+    import subprocess
+    import time
+
+    _require(sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8
+             and type(process) is subprocess.Popen and type(deadline) is int)
+    arguments = process.args
+    _require(type(arguments) is list and bool(arguments) and type(arguments[0]) is str)
+    executable = Path(arguments[0])
+    _require(executable.is_absolute() and not str(executable).startswith("\\\\")
+             and executable.name == "llama-tokenize.exe" and executable.resolve(strict=True) == executable)
+    expected = {
+        (name, executable.parent / name)
+        for name in ("ggml-base.dll", "ggml-cpu-x64.dll", "ggml.dll", "libomp.dll",
+                     "llama-common.dll", "llama-tokenize.exe", "llama.dll")
+    }
+
+    class ModuleEntry(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD), ("module_id", wintypes.DWORD), ("process_id", wintypes.DWORD),
+            ("global_usage", wintypes.DWORD), ("process_usage", wintypes.DWORD),
+            ("base", ctypes.POINTER(wintypes.BYTE)), ("base_size", wintypes.DWORD), ("module", wintypes.HMODULE),
+            ("name", wintypes.WCHAR * 256), ("path", wintypes.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x800)
+    process_id = kernel.GetProcessId
+    process_id.argtypes, process_id.restype = (wintypes.HANDLE,), wintypes.DWORD
+    child_pid = process_id(process._handle)
+    _require(child_pid != 0 and child_pid == process.pid)
+    snapshot = kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes, snapshot.restype = (wintypes.DWORD, wintypes.DWORD), wintypes.HANDLE
+    first, next_module = kernel.Module32FirstW, kernel.Module32NextW
+    first.argtypes = next_module.argtypes = (wintypes.HANDLE, ctypes.POINTER(ModuleEntry))
+    first.restype = next_module.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes, close.restype = (wintypes.HANDLE,), wintypes.BOOL
+    invalid_handle = ctypes.c_void_p(-1).value
+    startup_deadline = min(deadline, time.monotonic_ns() + 5_000_000_000)
+
+    while process.poll() is None and time.monotonic_ns() < startup_deadline:
+        ctypes.set_last_error(0)
+        handle = snapshot(0x8 | 0x10, child_pid)
+        if handle in (None, invalid_handle):
+            # The live x64 child can have an unreadable module table during startup.
+            _require(ctypes.get_last_error() in {24, 299})  # ERROR_BAD_LENGTH, ERROR_PARTIAL_COPY
+        else:
+            try:
+                entry = ModuleEntry()
+                entry.size = ctypes.sizeof(entry)
+                observed = set()
+                ctypes.set_last_error(0)
+                loaded = first(handle, ctypes.byref(entry))
+                while loaded:
+                    _require(time.monotonic_ns() < startup_deadline)
+                    name = entry.name.lower()
+                    if name.startswith(("llama", "ggml", "libomp")):
+                        module = (name, Path(entry.path))
+                        _require(module in expected and module not in observed)
+                        observed.add(module)
+                    ctypes.set_last_error(0)
+                    loaded = next_module(handle, ctypes.byref(entry))
+                _require(ctypes.get_last_error() == 18)  # ERROR_NO_MORE_FILES
+                if observed == expected:
+                    _require(process.poll() is None and time.monotonic_ns() < startup_deadline)
+                    return
+            finally:
+                _require(close(handle))
+        time.sleep(0.025)
+    _require(False)
+
+
 def _native_utf16_v1(pointer, units):
     _require(type(units) is int and units > 0 and pointer)
     values = []
@@ -132,20 +230,22 @@ def _observe_principal_v1(api):
         for name, information in (("sid", 1), ("type", 8), ("elevation_type", 18),
                                   ("elevated", 20), ("integrity", 25), ("app_container", 29)):
             length = ctypes.c_uint32()
+            if name not in {"sid", "integrity"}:
+                scalar = ctypes.c_uint32()
+                _require(api.security.GetTokenInformation(handle, information, ctypes.byref(scalar), 4,
+                                                          ctypes.byref(length)) and length.value == 4)
+                observed[name] = scalar.value
+                continue
             first = api.security.GetTokenInformation(handle, information, None, 0, ctypes.byref(length))
             _require(not first and ctypes.get_last_error() == 122 and 4 <= length.value <= 65536)
             data = ctypes.create_string_buffer(length.value)
             capacity = length.value
             _require(api.security.GetTokenInformation(handle, information, data, capacity, ctypes.byref(length))
                      and 4 <= length.value <= capacity)
-            if name in {"sid", "integrity"}:
-                _require(length.value >= ctypes.sizeof(_SidAttributes))
-                sid = _SidAttributes.from_buffer(data).sid
-                _bounded_sid_v1(sid, ctypes.addressof(data), ctypes.addressof(data) + length.value)
-                observed[name] = _sid_string_v1(api, sid)
-            else:
-                _require(length.value == 4)
-                observed[name] = ctypes.c_uint32.from_buffer(data).value
+            _require(length.value >= ctypes.sizeof(_SidAttributes))
+            sid = _SidAttributes.from_buffer(data).sid
+            _bounded_sid_v1(sid, ctypes.addressof(data), ctypes.addressof(data) + length.value)
+            observed[name] = _sid_string_v1(api, sid)
         return observed
     finally:
         _require(api.kernel.CloseHandle(handle))
@@ -421,16 +521,57 @@ def _check_public_data_acl_v1(acl, sid, directory):
         seen.add(principal)
 
 
-def _open_public_data_object_v1(root, path, directory):
+def _open_retained_public_data_object_v1(root, path, directory, retained, *, pin_rename: bool):
+    _require(type(pin_rename) is bool)
     api = root.api
-    handle = api.kernel.CreateFileW(str(path), 0x20000 | 0x80, 3, None, 3,
+    # FILE_READ_DATA (FILE_LIST_DIRECTORY for a directory) gives the Treasury
+    # handle an actual sharing reservation while leaving SQLite reads and writes available.
+    desired_access = 0x20000 | 0x80 | (1 if pin_rename else 0)
+    handle = api.kernel.CreateFileW(str(path), desired_access, 3, None, 3,
                                     0x200000 | (0x2000000 if directory else 0), None)
     _require(handle not in (None, ctypes.c_void_p(-1).value))
-    root.public_storage_handles.append(handle)
+    retained.append(handle)
     state = _object_state_v1(api, handle, path, directory)
     _check_public_data_acl_v1(_observe_acl_v1(api, handle), root.sid, directory)
     _require(_object_state_v1(api, handle, path, directory) == state)
     return handle, state
+
+
+def _open_public_data_object_v1(root, path, directory):
+    return _open_retained_public_data_object_v1(root, path, directory, root.public_storage_handles, pin_rename=False)
+
+
+@contextmanager
+def _treasury_ledger_custody_v1(root):
+    """Pin only the commissioned Treasury SQLite path for the caller's write lifetime."""
+    _require_native_root_v1(root)
+    api = root.api
+    sid = _check_principal_v1(_observe_principal_v1(api))
+    _require(sid == root.sid)
+    directory = root.control_path / "l09-receiver" / "custody"
+    ledger = directory / "commissioned.sqlite"
+    retained = []
+    try:
+        directory_handle, directory_state = _open_retained_public_data_object_v1(root, directory, True, retained, pin_rename=True)
+        ledger_handle, ledger_state = _open_retained_public_data_object_v1(root, ledger, False, retained, pin_rename=True)
+        yield ledger
+        _require_native_root_v1(root)
+        _require(_check_principal_v1(_observe_principal_v1(api)) == sid == root.sid)
+        for path, handle, state, is_directory in (
+            (directory, directory_handle, directory_state, True),
+            (ledger, ledger_handle, ledger_state, False),
+        ):
+            current = _object_state_v1(api, handle, path, is_directory)
+            # SQLite may change the size and archive bit. Path, object identity,
+            # link count, type, and the protected ACL are still required.
+            _require(current[:2] == state[:2] and current[4:] == state[4:]
+                     and (current[2] & ~0x20) == (state[2] & ~0x20))
+            _check_public_data_acl_v1(_observe_acl_v1(api, handle), sid, is_directory)
+    finally:
+        all_closed = True
+        for handle in reversed(retained):
+            all_closed = bool(api.kernel.CloseHandle(handle)) and all_closed
+        _require(all_closed)
 
 
 def _load_public_capture_configuration_v1(root):

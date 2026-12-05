@@ -1065,6 +1065,81 @@ def public_data_native_admission_v1(relpath: str, tree: ast.Module) -> tuple[fro
 # Reviewed, literal native entry/function boundaries. These are narrow AST
 # templates and call sites, never a module-wide permission for native effects.
 _SOURCE_USE_NATIVE_PATH = "src/qtt/service/owner_source_use_windows.py"
+_TREASURY_PUBLIC_INPUT_PATH_V1 = "src/qtt/service/treasury_public_input.py"
+_TREASURY_RECEIVER_AUTHORITY_PATH_V1 = "src/qtt/service/treasury_receiver_authority.py"
+_TREASURY_RECEIVER_PATH_V1 = "src/qtt/service/treasury_receiver.py"
+
+# Bind reviewed operations on both sides of the native owner boundary.
+_TREASURY_NATIVE_AST_V1 = {
+    _SOURCE_USE_NATIVE_PATH: {
+        "_observe_principal_v1": "907b6cadd53f3bd3110fea5423c676e0a3277c061f92481b20a8dea8a6d43e22",
+        "_treasury_system_directories_v1": "a073f487767399d981c6adf8a78d94c5cd0951cb36ddb1179b60f3370de72303",
+        "_require_treasury_tokenizer_modules_v1": "2896e80582049fe50fa99e9eb32d777b18b5240f0dab210786f8293499b8e9de",
+        "_open_retained_public_data_object_v1": "f349c21b40c9fb0a16489272b2861bbd5b8f351f3e17e3bb271c8dc229bd12bb",
+        "_open_public_data_object_v1": "fb6d743e518131a99af8fc7e01abf86472653b22f7294619d43dd7f97d4a9ca5",
+        "_treasury_ledger_custody_v1": "1942be983a8bbce337cf9f5deb6fa4dfcf824a8a6b95ae7c461e88965ed4882e",
+    },
+    _TREASURY_PUBLIC_INPUT_PATH_V1: {
+        "_tokenize_v1": "70dd97a900144afac4cda8c9e6d37c01cb4c7179dca94b92500f626955e24df5",
+    },
+    _TREASURY_RECEIVER_AUTHORITY_PATH_V1: {
+        "_ssh_argv": "9db4f3fecb15d0b4889753ed1f6ccfd5b46e4fa0e65f8800fd3b82ef68f9b37e",
+        "run_public_preflight": "84190cf25dbe5cf96e6a2c022b39bea393dba6e4d4ee9fa41570b35eba3fe402",
+    },
+    _TREASURY_RECEIVER_PATH_V1: {
+        "_serve_commissioned_receiver": "4432100419d60746d24a99cd454113c5d639724a0df77a8409d89dcd03e832ee",
+    },
+}
+
+_TREASURY_NATIVE_CALLERS_V1 = {
+    "_treasury_system_directories_v1": {
+        (_TREASURY_RECEIVER_AUTHORITY_PATH_V1, "_ssh_argv", "_treasury_system_directories_v1()"),
+    },
+    "_require_treasury_tokenizer_modules_v1": {
+        (_TREASURY_PUBLIC_INPUT_PATH_V1, "_tokenize_v1", "_require_treasury_tokenizer_modules_v1(process, deadline)"),
+    },
+    "_treasury_ledger_custody_v1": {
+        (_TREASURY_RECEIVER_AUTHORITY_PATH_V1, "run_public_preflight", "_treasury_ledger_custody_v1(root)"),
+    },
+    "_open_retained_public_data_object_v1": {
+        (_SOURCE_USE_NATIVE_PATH, "_open_public_data_object_v1",
+         "_open_retained_public_data_object_v1(root, path, directory, root.public_storage_handles, pin_rename=False)"),
+        (_SOURCE_USE_NATIVE_PATH, "_treasury_ledger_custody_v1",
+         "_open_retained_public_data_object_v1(root, directory, True, retained, pin_rename=True)"),
+        (_SOURCE_USE_NATIVE_PATH, "_treasury_ledger_custody_v1",
+         "_open_retained_public_data_object_v1(root, ledger, False, retained, pin_rename=True)"),
+    },
+}
+
+
+def treasury_native_surface_failures_v1(root: pathlib.Path) -> tuple[str, ...]:
+    """Require the complete receiver module set wherever any receiver module exists."""
+    receiver = tuple(root / relative for relative in (
+        _TREASURY_PUBLIC_INPUT_PATH_V1, _TREASURY_RECEIVER_AUTHORITY_PATH_V1, _TREASURY_RECEIVER_PATH_V1,
+    ))
+    gateway = root / "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py"
+    attached_gateway = False
+    if gateway.is_symlink() or gateway.exists():
+        try:
+            if gateway.is_symlink() or not gateway.is_file() or gateway.resolve(strict=True) != gateway:
+                return ("TREASURY_NATIVE_GATEWAY_NOT_REGULAR",)
+            tree = ast.parse(gateway.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, SyntaxError):
+            return ("TREASURY_NATIVE_GATEWAY_UNREADABLE",)
+        attached_gateway = any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "preflight_treasury_local_receiver_v1"
+            or isinstance(node, ast.ImportFrom) and node.module is not None
+            and node.module.rsplit(".", 1)[-1] == "treasury_receiver_authority"
+            for node in ast.walk(tree)
+        )
+    if attached_gateway or any(path.exists() or path.is_symlink() for path in receiver):
+        enrolled = (*receiver, root / _SOURCE_USE_NATIVE_PATH)
+        if any(path.is_symlink() or not path.is_file() or path.resolve() != path for path in enrolled):
+            return ("TREASURY_NATIVE_SURFACE_INCOMPLETE",)
+    return ()
+
+
 _SOURCE_USE_NATIVE_TEMPLATES = {
     "run_owner_source_use_local_v1": "def run_owner_source_use_local_v1() -> int:\n    root = None\n    controller = None\n    outcome = 1\n    try:\n        root = _bootstrap_owner_source_use_v1()\n        from .owner_source_use import _create_owner_source_use_controller_v1\n        controller = _create_owner_source_use_controller_v1(root)\n        outcome = _run_local_window_v1(root, controller)\n    except BaseException:\n        outcome = 1\n    finally:\n        if controller is not None:\n            try:\n                controller.stop_v1()\n            except BaseException:\n                outcome = 1\n        if root is not None:\n            try:\n                _close_native_root_v1(root)\n            except BaseException:\n                outcome = 1\n    return outcome",
     "_native_system_v1": "def _native_system_v1():\n    \"\"\"Fixed System32 libraries and explicit prototypes; no generic native caller.\"\"\"\n    _require(sys.platform == 'win32' and ctypes.sizeof(ctypes.c_void_p) == 8)\n    k = ctypes.WinDLL('kernel32.dll', use_last_error=True, winmode=2048)\n    a = ctypes.WinDLL('advapi32.dll', use_last_error=True, winmode=2048)\n    s = ctypes.WinDLL('shell32.dll', use_last_error=True, winmode=2048)\n    o = ctypes.WinDLL('ole32.dll', use_last_error=True, winmode=2048)\n    h, p, d, b = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32)\n    k.GetCurrentProcess.argtypes, k.GetCurrentProcess.restype = ([], h)\n    k.GetCurrentThread.argtypes, k.GetCurrentThread.restype = ([], h)\n    k.GetCurrentProcessId.argtypes, k.GetCurrentProcessId.restype = ([], d)\n    k.CloseHandle.argtypes, k.CloseHandle.restype = ([h], b)\n    k.LocalFree.argtypes, k.LocalFree.restype = ([h], h)\n    k.CreateFileW.argtypes = [ctypes.c_wchar_p, d, d, p, d, d, h]\n    k.CreateFileW.restype = h\n    k.GetFileType.argtypes, k.GetFileType.restype = ([h], d)\n    k.GetFileInformationByHandleEx.argtypes, k.GetFileInformationByHandleEx.restype = ([h, ctypes.c_int32, p, d], b)\n    k.GetFinalPathNameByHandleW.argtypes, k.GetFinalPathNameByHandleW.restype = ([h, ctypes.c_wchar_p, d, d], d)\n    k.GetDriveTypeW.argtypes, k.GetDriveTypeW.restype = ([ctypes.c_wchar_p], d)\n    k.GetVolumeInformationW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, d, p, p, p, ctypes.c_wchar_p, d]\n    k.GetVolumeInformationW.restype = b\n    k.ReadFile.argtypes, k.ReadFile.restype = ([h, p, d, ctypes.POINTER(d), p], b)\n    a.OpenProcessToken.argtypes, a.OpenProcessToken.restype = ([h, d, ctypes.POINTER(h)], b)\n    a.OpenThreadToken.argtypes, a.OpenThreadToken.restype = ([h, d, b, ctypes.POINTER(h)], b)\n    a.GetTokenInformation.argtypes, a.GetTokenInformation.restype = ([h, ctypes.c_int32, p, d, ctypes.POINTER(d)], b)\n    a.IsValidSid.argtypes, a.IsValidSid.restype = ([p], b)\n    a.GetLengthSid.argtypes, a.GetLengthSid.restype = ([p], d)\n    a.ConvertSidToStringSidW.argtypes, a.ConvertSidToStringSidW.restype = ([p, ctypes.POINTER(p)], b)\n    a.GetSecurityInfo.argtypes = [h, ctypes.c_int32, d, ctypes.POINTER(p), p, ctypes.POINTER(p), p, ctypes.POINTER(p)]\n    a.GetSecurityInfo.restype = d\n    a.GetSecurityDescriptorControl.argtypes, a.GetSecurityDescriptorControl.restype = ([p, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(d)], b)\n    a.GetSecurityDescriptorLength.argtypes, a.GetSecurityDescriptorLength.restype = ([p], d)\n    a.GetSecurityDescriptorDacl.argtypes = [p, ctypes.POINTER(b), ctypes.POINTER(p), ctypes.POINTER(b)]\n    a.GetSecurityDescriptorDacl.restype = b\n    a.GetAce.argtypes, a.GetAce.restype = ([p, d, ctypes.POINTER(p)], b)\n    s.SHGetKnownFolderPath.argtypes, s.SHGetKnownFolderPath.restype = ([p, d, h, ctypes.POINTER(p)], ctypes.c_int32)\n    o.CoTaskMemFree.argtypes, o.CoTaskMemFree.restype = ([p], None)\n    return SimpleNamespace(kernel=k, security=a, shell=s, ole=o)",
@@ -1086,6 +1161,7 @@ _SOURCE_USE_NATIVE_CALLS = (
     ("_observe_principal_v1", "api.kernel.CloseHandle(thread)"),
     ("_observe_principal_v1", "api.security.OpenProcessToken(api.kernel.GetCurrentProcess(), 8, ctypes.byref(handle))"),
     ("_observe_principal_v1", "api.kernel.GetCurrentProcess()"),
+    ("_observe_principal_v1", "api.security.GetTokenInformation(handle, information, ctypes.byref(scalar), 4, ctypes.byref(length))"),
     ("_observe_principal_v1", "api.security.GetTokenInformation(handle, information, None, 0, ctypes.byref(length))"),
     ("_observe_principal_v1", "api.security.GetTokenInformation(handle, information, data, capacity, ctypes.byref(length))"),
     ("_observe_principal_v1", "api.kernel.CloseHandle(handle)"),
@@ -1107,7 +1183,8 @@ _SOURCE_USE_NATIVE_CALLS = (
     ("_open_control_object_v1", "api.kernel.CreateFileW(text, 131072 | 128 | 1, 1, None, 3, 2097152 | (33554432 if directory else 0), None)"),
     ("_read_control_bytes_v1", "api.kernel.ReadFile(handle, buffer, size + 1, ctypes.byref(count), None)"),
     ("_bootstrap_owner_source_use_v1", "api.kernel.CloseHandle(handle)"),
-    ("_open_public_data_object_v1", "api.kernel.CreateFileW(str(path), 131072 | 128, 3, None, 3, 2097152 | (33554432 if directory else 0), None)"),
+    ("_open_retained_public_data_object_v1", "api.kernel.CreateFileW(str(path), desired_access, 3, None, 3, 2097152 | (33554432 if directory else 0), None)"),
+    ("_treasury_ledger_custody_v1", "api.kernel.CloseHandle(handle)"),
     ("_read_public_credential_key_v1", "root.api.kernel.CloseHandle(owned)"),
     ("_close_native_root_v1", "root.api.kernel.CloseHandle(handle)"),
     ("_check_owned_window_v1", "window.user.IsWindow(window.hwnd)"),
@@ -1213,6 +1290,31 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
             parents[id(child)] = node
             visit(child, owner)
     visit(tree)
+    expected_treasury_owners = _TREASURY_NATIVE_AST_V1.get(relpath, {})
+    exact_treasury_owners = set()
+    if expected_treasury_owners:
+        scoped_definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        overrides = set()
+        for node, scope in located:
+            if scope:
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                overrides.add(node.id)
+            elif isinstance(node, ast.alias):
+                overrides.add(node.asname or node.name.split(".", 1)[0])
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                overrides.add(node.name)
+            elif isinstance(node, ast.MatchMapping):
+                overrides.add(node.rest)
+        for name, expected_hash in expected_treasury_owners.items():
+            owners = [node for node, scope in located
+                      if scope == name and isinstance(node, scoped_definitions) and node.name == name]
+            if (len(owners) == 1 and isinstance(owners[0], ast.FunctionDef) and owners[0] in tree.body
+                and name not in overrides and "*" not in overrides
+                and sha256(ast.dump(owners[0], include_attributes=False).encode("utf-8")).hexdigest() == expected_hash):
+                exact_treasury_owners.add(name)
+            else:
+                failures.append("TREASURY_NATIVE_OWNER:" + name)
     if native:
         functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
         for name, template in _SOURCE_USE_NATIVE_TEMPLATES.items():
@@ -1227,6 +1329,8 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
     allowed_loaders = {
         "_native_system_v1": {"kernel32.dll", "advapi32.dll", "shell32.dll", "ole32.dll"},
         "_webauthn_table_v1": {"webauthn.dll"}, "_user_table_v1": {"user32.dll"},
+        "_treasury_system_directories_v1": {"kernel32.dll"},
+        "_require_treasury_tokenizer_modules_v1": {"kernel32.dll"},
     }
     helper_callers = {
         "_native_system_v1": {(True, "_bootstrap_owner_source_use_v1")},
@@ -1315,7 +1419,7 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
     for node, owner in located:
         if relpath.startswith("src/"):
             protected_callable = (node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None)
-            if protected_callable in {*helper_callers, *public_callers, *storage_callers,
+            if protected_callable in {*helper_callers, *public_callers, *storage_callers, *_TREASURY_NATIVE_CALLERS_V1,
                                       "run_owner_source_use_local_v1", "_start_native_operation_v1"}:
                 parent = parents.get(id(node))
                 if not (isinstance(parent, ast.Call) and parent.func is node):
@@ -1333,7 +1437,8 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
                     failures.append("SOURCE_USE_NATIVE_LOADER_INDIRECTION")
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if relpath.startswith("src/") and isinstance(node, ast.ImportFrom) and any(
-                alias.name in public_callers and alias.asname is not None for alias in node.names
+                alias.name in {*public_callers, *_TREASURY_NATIVE_CALLERS_V1} and alias.asname is not None
+                for alias in node.names
             ):
                 failures.append("PUBLIC_DATA_NATIVE_HELPER_ALIAS")
             if relpath.startswith("src/") and isinstance(node, ast.ImportFrom) and any(
@@ -1369,6 +1474,8 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
             valid = valid and node.args[0].value in allowed_loaders.get(owner, set())
             valid = valid and ast.dump(node, include_attributes=False) == ast.dump(ast.parse(
                 "ctypes.WinDLL(" + repr(node.args[0].value) + ", use_last_error=True, winmode=0x800)").body[0].value, include_attributes=False)
+            if owner in {"_treasury_system_directories_v1", "_require_treasury_tokenizer_modules_v1"}:
+                valid = valid and owner in exact_treasury_owners
             if not valid and id(node) not in lp03_ctypes:
                 failures.append("SOURCE_USE_NATIVE_DLL_BOUNDARY")
             loader_count += 1
@@ -1386,6 +1493,10 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
                 failures.append("SQLITE_NATIVE_PIN_CALLER:" + leaf)
             if leaf in pin_lifetime_calls and relpath in {persistence, quarantine}:
                 pin_lifetime_calls[leaf] += 1
+            if leaf in _TREASURY_NATIVE_CALLERS_V1 and (
+                owner not in exact_treasury_owners or (relpath, owner, ast.unparse(node)) not in _TREASURY_NATIVE_CALLERS_V1[leaf]
+            ):
+                failures.append("TREASURY_NATIVE_CALLER:" + leaf)
             if leaf in public_callers and (relpath, owner) not in public_callers[leaf]:
                 failures.append("PUBLIC_DATA_NATIVE_CALLER:" + leaf)
             if leaf == "_start_native_operation_v1" and not (controller and owner in {
@@ -1397,7 +1508,7 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
         for leaf, count in pin_lifetime_calls.items():
             if count != 1:
                 failures.append("SQLITE_NATIVE_PIN_LIFETIME_COUNT:" + leaf)
-    if native and (loader_count != 6 or sorted(calls) != sorted(_SOURCE_USE_NATIVE_CALLS)):
+    if native and (loader_count != 8 or sorted(calls) != sorted(_SOURCE_USE_NATIVE_CALLS)):
         failures.append("SOURCE_USE_NATIVE_EXACT_CALL_SITES")
     if native and len(entry_calls) != 1:
         failures.append("SOURCE_USE_NATIVE_OPERATIONAL_ENTRY_COUNT")
@@ -1816,6 +1927,7 @@ def scan_repository(
         _validate_top_level_local_custody_boundary(root)
     )
     violations.extend(custody_violations)
+    violations.extend(treasury_native_surface_failures_v1(root))
     paths = _iter_paths(
         root,
         excluded_top_level_local_custody_dir_names=(
