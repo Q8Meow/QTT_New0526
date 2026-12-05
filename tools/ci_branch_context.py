@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from hashlib import sha256
+from hashlib import blake2b, sha256
 import json
 import os
 import pathlib
@@ -246,6 +246,21 @@ _G1_GOVERNANCE_POSTIMAGES = {
 G1_TREASURY_VALIDATION_GOVERNANCE_PATHS = frozenset(
     {_G1_GOVERNANCE_CONTEXT_PATH, *_G1_GOVERNANCE_POSTIMAGES}
 )
+L09_TREASURY_RECEIVER_BRANCH = "codex/l09-treasury-receiver"
+L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH = "codex/l09-treasury-receiver-governance"
+L09_TREASURY_RECEIVER_GOVERNANCE_BASE = "9c1ffa86f6637ca4e2fc57eaa7feedbc50693e72"
+L09_TREASURY_RECEIVER_SCOPE_BRANCHES = frozenset(
+    {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH}
+)
+_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "2698d72a1cc3d9ba80cb0f0b778145123856c60feaea7ab56db184cdf5f6d3c4"
+_L09_RECEIVER_GOVERNANCE_POSTIMAGES = {
+    "tools/changed_area_validation_router.py": "0a26032e78475a1d4894c718c1dc5bfde9e98479",
+    "tools/validate_idempotence_runtime_containment.py": "9fc44048ed5ad797aa0cd9ec28be14ed839b9e8f",
+    "tools/validation_scope_registry.py": "94c37d2fdbc8d93aa1fff89d432ec2d366f5e5ea",
+}
+L09_TREASURY_RECEIVER_GOVERNANCE_PATHS = frozenset(
+    {_G1_GOVERNANCE_CONTEXT_PATH, *_L09_RECEIVER_GOVERNANCE_POSTIMAGES}
+)
 EXACT_SCOPE_LAUNCH_BRANCHES = frozenset(
     {
         S1_LP03_EVIDENCE_PLATFORM_RESTART_BRANCH,
@@ -256,6 +271,7 @@ EXACT_SCOPE_LAUNCH_BRANCHES = frozenset(
         S1_LP08_BOUNDED_RESEARCH_BRANCH,
         G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
         G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
+        *L09_TREASURY_RECEIVER_SCOPE_BRANCHES,
     }
 )
 S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH = (
@@ -3034,10 +3050,120 @@ def g1_governance_checkout_admitted(repo_root: pathlib.Path) -> bool:
         return False
 
 
+def _l09_receiver_commit(repo_root: pathlib.Path, ref: str) -> list[str]:
+    rc, output, _ = _git_stdout(repo_root, ["--no-replace-objects", "show", "-s", "--format=%H %T %P", ref])
+    fields = output.split()
+    if rc or not all(re.fullmatch(r"[0-9a-f]{40}", field) for field in fields):
+        return []
+    return fields
+
+
+def _l09_receiver_checkout(repo_root: pathlib.Path, branch: str) -> tuple[str, str, str] | None:
+    branch_rc, symbolic, _ = _git_stdout(repo_root, ["symbolic-ref", "--quiet", "HEAD"])
+    fields = _l09_receiver_commit(repo_root, "HEAD")
+    if not github_actions_active():
+        if (branch_rc, symbolic) == (0, f"refs/heads/{branch}") and len(fields) == 3:
+            head, _, base = fields
+            return base, head, head
+        return None
+
+    pull_ref = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", os.getenv("GITHUB_REF", ""))
+    if (branch_rc != 1 or len(fields) != 4 or not pull_ref
+        or os.getenv("GITHUB_REF_NAME") != f"{pull_ref[1]}/merge"
+        or os.getenv("GITHUB_EVENT_NAME") != "pull_request" or os.getenv("GITHUB_HEAD_REF") != branch
+        or os.getenv("GITHUB_BASE_REF") != "main" or os.getenv("GITHUB_REPOSITORY") != _G1_GOVERNANCE_REPOSITORY):
+        return None
+    merge_sha, _, base, head = fields
+    if os.getenv("GITHUB_SHA") != merge_sha:
+        return None
+    event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    if type(event["number"]) is not int or str(event["number"]) != pull_ref[1]:
+        return None
+    for role, ref, sha in (("base", "main", base), ("head", branch, head)):
+        endpoint = event["pull_request"][role]
+        if endpoint["ref"] != ref or endpoint["sha"] != sha or endpoint["repo"]["full_name"] != _G1_GOVERNANCE_REPOSITORY:
+            return None
+    return base, head, merge_sha
+
+
+def _l09_receiver_delta(repo_root: pathlib.Path, base: str, head: str) -> dict[str, tuple[str, str]]:
+    raw = subprocess.check_output(
+        ["git", "--no-replace-objects", "diff-tree", "--raw", "--no-abbrev", "--no-commit-id",
+         "--no-renames", "--ignore-submodules=none", "-r", "-z", base, head, "--"], cwd=repo_root,
+    ).split(b"\0")[:-1]
+    entries = {}
+    for metadata, path in zip(raw[::2], raw[1::2], strict=True):
+        change = re.fullmatch(rb":(100644|000000) 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) ([AM])", metadata)
+        if not change or (change[1] == b"000000") != (change[4] == b"A"):
+            raise ValueError("L09 receiver candidate contains an unapproved Git path shape")
+        entries[path.decode("utf-8")] = change[4].decode("ascii"), change[3].decode("ascii")
+    return entries
+
+
+def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool:
+    fields = _l09_receiver_commit(repo_root, head)
+    if len(fields) != 3 or fields[2] != L09_TREASURY_RECEIVER_GOVERNANCE_BASE:
+        return False
+    delta = _l09_receiver_delta(repo_root, fields[2], head)
+    if (set(delta) != L09_TREASURY_RECEIVER_GOVERNANCE_PATHS
+        or any(delta[path] != ("M", blob) for path, blob in _L09_RECEIVER_GOVERNANCE_POSTIMAGES.items())
+        or delta[_G1_GOVERNANCE_CONTEXT_PATH][0] != "M"):
+        return False
+    context = subprocess.check_output(
+        ["git", "--no-replace-objects", "cat-file", "blob", delta[_G1_GOVERNANCE_CONTEXT_PATH][1]], cwd=repo_root,
+    )
+    digest = _L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B
+    assignment = f'\n_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "{digest}"\n'.encode("ascii")
+    if context.count(assignment) != 1:
+        return False
+    neutral = assignment.replace(digest.encode("ascii"), b"0" * 64)
+    return blake2b(context.replace(assignment, neutral), digest_size=32).hexdigest() == digest
+
+
+def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool:
+    """Admit the exact reviewed governance child or the eight reviewed receiver postimages."""
+    from tools.validation_scope_registry import L09_TREASURY_RECEIVER_POSTIMAGES
+
+    if branch not in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
+        return False
+    try:
+        checkout = _l09_receiver_checkout(repo_root, branch)
+        if checkout is None:
+            return False
+        base, head, tested = checkout
+        head_fields = _l09_receiver_commit(repo_root, head)
+        tested_fields = _l09_receiver_commit(repo_root, tested)
+        if len(head_fields) != 3 or head_fields[2] != base or head_fields[1] != tested_fields[1]:
+            return False
+        if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH:
+            if base != L09_TREASURY_RECEIVER_GOVERNANCE_BASE or not _l09_receiver_governance_matches(repo_root, head):
+                return False
+        else:
+            approved_base = _l09_receiver_commit(repo_root, base)
+            if (len(approved_base) != 4 or approved_base[2] != L09_TREASURY_RECEIVER_GOVERNANCE_BASE
+                or not _l09_receiver_governance_matches(repo_root, approved_base[3])
+                or approved_base[1] != _l09_receiver_commit(repo_root, approved_base[3])[1]
+                or _l09_receiver_delta(repo_root, base, tested) != L09_TREASURY_RECEIVER_POSTIMAGES):
+                return False
+        delta = _l09_receiver_delta(repo_root, base, tested)
+        paths = sorted(delta)
+        if any((repo_root / path).is_symlink() for path in paths):
+            return False
+        rc, worktree, _ = _git_stdout(repo_root, ["hash-object", "--no-filters", "--", *paths])
+        if rc or worktree.splitlines() != [delta[path][1] for path in paths]:
+            return False
+        rc, changes, _ = _git_stdout(repo_root, ["status", "--porcelain=v1", "--untracked-files=all"])
+        return rc == 0 and not changes
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+        return False
+
+
 def is_owner_authorized_validation_branch(branch: str) -> bool:
     """Recognize an exact validation-only branch without roadmap authority."""
 
     normalized = normalize_branch_context(branch)
+    if normalized in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
+        return l09_receiver_checkout_admitted(pathlib.Path(__file__).resolve().parents[1], normalized)
     if normalized == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH:
         return g1_governance_checkout_admitted(pathlib.Path(__file__).resolve().parents[1])
     if (
@@ -3663,10 +3789,12 @@ def is_downstream_or_main_validation_branch(
         not branch
         and after_pr == 93
         and github_actions_active()
-        and os.getenv("GITHUB_HEAD_REF") == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
+        and os.getenv("GITHUB_HEAD_REF") in {
+            G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH, *L09_TREASURY_RECEIVER_SCOPE_BRANCHES,
+        }
     ):
         # PR93 supplies the empty symbolic branch from a detached native checkout.
-        branch = G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
+        branch = os.environ["GITHUB_HEAD_REF"]
     return (
         is_idempotence_runtime_containment_hardening_branch(branch)
         or is_validation_execution_branch(branch)

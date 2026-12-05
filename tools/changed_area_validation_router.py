@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools.ci_branch_context import (
     G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
     G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
+    L09_TREASURY_RECEIVER_SCOPE_BRANCHES,
 )
 from tools.repo_path_refs import normalize_repo_ref
 from tools.validation_scope_registry import (
@@ -535,6 +536,7 @@ def build_router_result(router_input: RouterInput) -> RouterResult:
         g1_scope_branches = {
             G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
             G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
+            *L09_TREASURY_RECEIVER_SCOPE_BRANCHES,
         }
         if router_input.current_branch in g1_scope_branches or (
             router_input.is_pull_request and router_input.github_head_ref in g1_scope_branches
