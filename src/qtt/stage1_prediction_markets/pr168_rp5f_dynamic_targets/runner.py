@@ -46,6 +46,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.pr168_rp5c_library_reader import load_library, resolve_stage_agent_universe  # noqa: E402
+from tools.validation_reliability import GeneratedArtifacts
 
 
 FUTURE_CONSUMERS = ["RP5G", "RANK4", "QOPT1", "VS2", "MEM1", "AGENT-ORCH1", "PAPER-LOOP", "PR170-LIVE-DRYRUN", "PR171-LIVE-PILOT", "TRIGGERED-SHADOW-COMPARISON"]
@@ -90,10 +91,6 @@ RESEARCH_SOURCES = (
 )
 
 
-def _repo_path(ref: str) -> Path:
-    return REPO_ROOT / ref
-
-
 def _row_count(path: Path) -> int:
     if not path.is_file():
         return 0
@@ -121,13 +118,17 @@ def _surface_family(ref: str) -> str:
     return "TOOLING"
 
 
-def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+def build_reading_rows(
+    artifacts: GeneratedArtifacts | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    if artifacts is None:
+        artifacts = validation_artifacts(None)
     read_rows: list[dict[str, Any]] = []
     in_cons: list[dict[str, Any]] = []
     miss_opt: list[dict[str, Any]] = []
     missing_required: list[str] = []
     for index, ref in enumerate(stable_unique(REQUIRED_INPUT_REFS), start=1):
-        path = _repo_path(ref)
+        path = artifacts.input(ref)
         exists = path.is_file()
         if exists:
             path.read_text(encoding="utf-8", errors="replace")
@@ -176,7 +177,7 @@ def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], li
         "rp5d_r1": "docs/master_plan/generated/pr168_rp5d_r1/run_receipt.report.json",
     }
     for name, ref in fact_sources.items():
-        path = _repo_path(ref)
+        path = artifacts.input(ref)
         if path.is_file():
             report = read_json(path)
             for field in ("replay_paper_executable_now_count", "schedulable_after_adapter_count", "adapter_queue_row_count", "new_replay_paper_executable_now_count", "rows_promoted"):
@@ -202,7 +203,7 @@ def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], li
                         )
                     )
     for index, ref in enumerate(OPTIONAL_INPUT_REFS, start=1):
-        path = _repo_path(ref)
+        path = artifacts.input(ref)
         exists = path.is_file()
         if exists:
             path.read_text(encoding="utf-8", errors="replace")
@@ -227,19 +228,19 @@ def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], li
     return read_rows, in_cons, miss_opt, missing_required
 
 
-def _load_upstream() -> dict[str, Any]:
-    rp5d = REPO_ROOT / "docs" / "master_plan" / "generated" / "pr168_rp5d"
-    rp5e = REPO_ROOT / "docs" / "master_plan" / "generated" / "pr168_rp5e"
+def _load_upstream(artifacts: GeneratedArtifacts) -> dict[str, Any]:
+    rp5d = Path("docs/master_plan/generated/pr168_rp5d")
+    rp5e = Path("docs/master_plan/generated/pr168_rp5e")
     r1 = REPO_ROOT / "docs" / "master_plan" / "generated" / "pr168_rp5d_r1"
     return {
-        "rp5d_run": read_json(rp5d / "rp5d_run_receipt.report.json"),
-        "rp5d_tiers": read_jsonl(rp5d / "rp5d_exec_tiers.jsonl"),
-        "rp5e_run": read_json(rp5e / "run_receipt.report.json"),
-        "rp5e_topk": read_jsonl(rp5e / "topk.jsonl"),
-        "rp5e_ctx": read_jsonl(rp5e / "ctx_univ.jsonl"),
-        "rp5e_fdr": read_jsonl(rp5e / "fdr_ctrl.jsonl"),
-        "rp5e_capacity": read_jsonl(rp5e / "capacity.jsonl"),
-        "rp5e_q_obj": read_jsonl(rp5e / "q_obj.jsonl"),
+        "rp5d_run": read_json(artifacts.input(rp5d / "rp5d_run_receipt.report.json")),
+        "rp5d_tiers": read_jsonl(artifacts.input(rp5d / "rp5d_exec_tiers.jsonl")),
+        "rp5e_run": read_json(artifacts.input(rp5e / "run_receipt.report.json")),
+        "rp5e_topk": read_jsonl(artifacts.input(rp5e / "topk.jsonl")),
+        "rp5e_ctx": read_jsonl(artifacts.input(rp5e / "ctx_univ.jsonl")),
+        "rp5e_fdr": read_jsonl(artifacts.input(rp5e / "fdr_ctrl.jsonl")),
+        "rp5e_capacity": read_jsonl(artifacts.input(rp5e / "capacity.jsonl")),
+        "rp5e_q_obj": read_jsonl(artifacts.input(rp5e / "q_obj.jsonl")),
         "r1_run": read_json(r1 / "run_receipt.report.json"),
         "r1_promote": read_jsonl(r1 / "promote.jsonl"),
         "r1_proof": read_jsonl(r1 / "exec_now_proof.jsonl"),
@@ -1939,10 +1940,18 @@ def build_run_report(all_rows: dict[str, list[dict[str, Any]]], upstream: dict[s
     )
 
 
-def run_layer(offline: bool = True, fixture: str = "sample", max_targets: int = 25, max_seeds: int = 500, dump_temp: bool = False) -> dict[str, Any]:
+def validation_artifacts(validation_generated_root: Path | None) -> GeneratedArtifacts:
+    return GeneratedArtifacts(REPO_ROOT, validation_generated_root, fresh_families=("rp5d", "rp5e"))
+
+
+def run_layer(
+    offline: bool = True, fixture: str = "sample", max_targets: int = 25, max_seeds: int = 500,
+    dump_temp: bool = False, *, validation_generated_root: Path | None = None,
+) -> dict[str, Any]:
+    artifacts = validation_artifacts(validation_generated_root)
+    read_rows, in_cons_rows, miss_opt_rows, missing_required = build_reading_rows(artifacts)
+    upstream = _load_upstream(artifacts)
     _clean_generated_dir()
-    read_rows, in_cons_rows, miss_opt_rows, missing_required = build_reading_rows()
-    upstream = _load_upstream()
     library_rows, receipt_by_alias_platform, _qkus_by_alias = _library_query_rows()
     target_rows_by_file = build_snapshot_target_rows(upstream, max_targets=max_targets)
     grid_seed_rows = build_grid_seed_rows(target_rows_by_file["targets.jsonl"][:max_seeds])
@@ -2018,8 +2027,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-targets", type=int, default=25)
     parser.add_argument("--max-seeds", type=int, default=500)
     parser.add_argument("--dump-temp", action="store_true")
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    report = run_layer(offline=bool(args.offline), fixture=args.fixture, max_targets=args.max_targets, max_seeds=args.max_seeds, dump_temp=bool(args.dump_temp))
+    report = run_layer(offline=bool(args.offline), fixture=args.fixture, max_targets=args.max_targets,
+                       max_seeds=args.max_seeds, dump_temp=bool(args.dump_temp),
+                       validation_generated_root=args.validation_generated_root)
     print(f"PR168_RP5F_RUN_OK {report['dynamic_target_count']} targets {report['order_variable_grid_count']} grids {report['trade_seed_count']} seeds")
     return 0
 

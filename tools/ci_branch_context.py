@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from hashlib import sha256
+from hashlib import blake2b, sha256
 import json
 import os
 import pathlib
@@ -246,6 +246,94 @@ _G1_GOVERNANCE_POSTIMAGES = {
 G1_TREASURY_VALIDATION_GOVERNANCE_PATHS = frozenset(
     {_G1_GOVERNANCE_CONTEXT_PATH, *_G1_GOVERNANCE_POSTIMAGES}
 )
+L09_TREASURY_RECEIVER_BRANCH = "codex/l09-treasury-receiver"
+L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH = "codex/l09-treasury-receiver-governance"
+L09_TREASURY_RECEIVER_GOVERNANCE_BASE = "9c1ffa86f6637ca4e2fc57eaa7feedbc50693e72"
+_L09_RECEIVER_PUBLISHED_GOVERNANCE_HEAD = "3f43a859a18e86225667d91547f34ddc2c0eb640"
+_L09_RECEIVER_PUBLISHED_GOVERNANCE_TREE = "5ca51c34033acb2da7a856c7175b49db5420d07c"
+L09_TREASURY_RECEIVER_SCOPE_BRANCHES = frozenset(
+    {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH}
+)
+_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "712ff53eb5b5df18dbad401d527822323b1e99a9102caa46a4ee2899ac4c8338"
+_L09_RECEIVER_GOVERNANCE_POSTIMAGES = {
+    "src/qtt/memory/pr168_mem1/builder.py": ("M", "11254c7ce1678cd9e7b4a695306e494d71706ce2"),
+    "src/qtt/optimization/pr168_qopt1/builder.py": ("M", "29beb252c5876468863e4b18cef040e6596497b6"),
+    "src/qtt/optimization/pr168_qopt1/models.py": ("M", "159ee172de4680b40301da48a7365e9ec8ac1cb6"),
+    "src/qtt/optimization/pr168_qopt1/validator.py": ("M", "44a1cf01db7d448260b0d433781248c4f80ae9e0"),
+    "src/qtt/paper/pr168_vs2/builder.py": ("M", "b6cabfc78e947592c90c5753135f1d8d7229778a"),
+    "src/qtt/ranking/pr168_rank4/builder.py": ("M", "9cb85aa613c1fe72173b1534941418f4740fd11f"),
+    "src/qtt/ranking/pr168_rank4/models.py": ("M", "efd193388cc871bd3cdde6ab7d52a11e98ed8f63"),
+    "src/qtt/ranking/pr168_rank4/validator.py": ("M", "0389a45fde087b878ed13dcf3b3604e960fb8187"),
+    "src/qtt/source_evidence/connector_semantic_consumer/ledger.py": ("M", "4b960f1d4a84045be5f197f689c1bf587609800d"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5d_executability/models.py": ("M", "f20908517f8959288f303568d733cd1175ee6911"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5d_executability/runner.py": ("M", "60197909b331af57bece82a351cc6949484411bf"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5d_executability/validator.py": ("M", "a1fc7df70550d93e1ae30d3ed58b80d404d1e920"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5d_r1_unlock/models.py": ("M", "e4ce40bdc18e8228fea333bb7721fcaa735ee77f"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5d_r1_unlock/runner.py": ("M", "65f6116546e66df2ac8ef44d091e81f9ab617d43"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5d_r1_unlock/validator.py": ("M", "ccaeaa034fd96745daffc410d7bba038cc04dc2d"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5e_stack_generator/models.py": ("M", "506953b5abf628b0d49502fe67f6adddb167ceb4"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5e_stack_generator/runner.py": ("M", "d7d03e37e2feacec5cdee38ee9385b4f1288a67c"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5e_stack_generator/validator.py": ("M", "82c60b2a5e0c07127f2fcc730e326c2f4fe4716c"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5f_dynamic_targets/models.py": ("M", "c4e897d7fe4330ec16a4f3e4f771923537053f2a"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5f_dynamic_targets/runner.py": ("M", "5ba3a03b891eaf9f2e799ad2304a9fcd9515d1ce"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5f_dynamic_targets/validator.py": ("M", "f41e68542db20620ab441daa4b980cf738a03f50"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5g_trade_plan_sim/models.py": ("M", "59fcaefa16946da0b60a7d241e80e5651f6b7bb3"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5g_trade_plan_sim/runner.py": ("M", "c8b2dd113265b3c7bfb4daa9e29f95819df3854f"),
+    "src/qtt/stage1_prediction_markets/pr168_rp5g_trade_plan_sim/validator.py": ("M", "858bdcf190740af0e78bdf82b567239bac1915bb"),
+    "src/qtt/stage1_prediction_markets/pr168_vs1_trading_intelligence/models.py": ("M", "a9a07a1825caa5ae82db218b2c16e583035a9b32"),
+    "tests/fail_closed/test_run_validation_gates.py": ("M", "efe780f95218da09fce148589b66939c5ff8a963"),
+    "tests/pr168_rank/test_input_consumption.py": ("M", "3c1cace04b6cd03c40e697dff1a207fa8f18d498"),
+    "tests/pr168_rp5a/test_no_validation_scope_removal.py": ("M", "8099733a340b3b0428d3053388688a9eba7074fc"),
+    "tests/pr168_rp5e/conftest.py": ("M", "a38c0e558050bf7ee948ac7f715ecd5ca2b316d1"),
+    "tests/pr168_rp5e/test_ephemeral_use_dump.py": ("M", "334e8a7a39b9d7dc5db2498f136ec2441e291f62"),
+    "tests/pr168_rp5e/test_no_mutation_no_sha_no_live.py": ("M", "f8cff404095935a6af37fda90067864df15e584c"),
+    "tests/pr168_rp5e/test_validation.py": ("M", "6f397d4f148561c2b8782e6744bc928350b02d51"),
+    "tools/build_pr168_rank3.py": ("M", "ad72f6d95fa8fff9a78aff147a20c7abd9d2ebae"),
+    "tools/build_pr168_rank_evidence_backed_ranking.py": ("M", "4ae0303258aebb08fac43dac1f67689e135d4de6"),
+    "tools/build_pr168_rp3.py": ("M", "3da26f21f24eed18c7cab79f4d9c7df242fbf39a"),
+    "tools/build_pr168_rp5a_legacy_semantic_audit.py": ("M", "713fe79a4b96830d188b818b02a727ab150b7e47"),
+    "tools/build_pr168_rp5b_active_registry_safe_cleanup.py": ("M", "683328a5f4e92181499b9fd2e318b49df17326df"),
+    "tools/changed_area_validation_router.py": ("M", "0a26032e78475a1d4894c718c1dc5bfde9e98479"),
+    "tools/pr168_map3_report_writer.py": ("M", "a22a86105c421289be963ab52e020703109f9a4d"),
+    "tools/pr168_rank3_report_writer.py": ("M", "cd04aaa62e9cd1fb541eccf1e3b7ee9e996281d4"),
+    "tools/pr168_rank3_rp3_loader.py": ("M", "884dc49bcf5d539be7db46219c4dfc5fe98aabe9"),
+    "tools/pr168_rank_compute_kernel.py": ("M", "3f66e3a041e7cc89f31f4a8f5e817a159661c26f"),
+    "tools/pr168_rank_input_loader.py": ("M", "e22fac0032032573e71017f4c95594927bd73eb7"),
+    "tools/pr168_rank_report_writer.py": ("M", "44061b1ad47c62e87de2acb30ac401c0a8a9f2a5"),
+    "tools/pr168_rank_validator.py": ("M", "4307cd2bc9d1014ea838a6f6ab0ae272dfda6df3"),
+    "tools/pr168_rp2_reports.py": ("M", "368058d06b3905d6c38b8701d36fe0bff0f12e5d"),
+    "tools/pr168_rp3_report_writer.py": ("M", "fdb702ee1f4b175f376518ec04ed8f58c0772224"),
+    "tools/pr168_rp3_validator.py": ("M", "a30eda65994b1a8aff369991d15a90ff5bb1ae61"),
+    "tools/pr168_rp5a_report_writer.py": ("M", "f78a8cd9c84c0952f348df2f7309d09304fa2771"),
+    "tools/pr168_rp5a_validator.py": ("M", "b4c2bb4eebc661a37c04bdf0dae638d7d43c4166"),
+    "tools/pr168_rp5b_report_writer.py": ("M", "e8309f225079792bb59a17bde3cbde3d926c5625"),
+    "tools/pr168_rp5b_rp5a_loader.py": ("M", "905744b652a76b80e645ad2bdd875fb0e6a3dda3"),
+    "tools/pr168_rp5b_validator.py": ("M", "78d4b2c8e89dbb6ef1d5ea1df249a95c6de7841c"),
+    "tools/run_validation_gates.py": ("M", "830664af6843fe2e364cfafee7121dad449041a0"),
+    "tools/validate_atomicrows_exact_row_authority_classifier_bridge.py": ("M", "911ccc1900b8c808e25d2786d956273094ac675a"),
+    "tools/validate_atomicrows_exact_row_expansion_manifest.py": ("M", "0aec95b441400543c227f1348107ccefb5cc3e70"),
+    "tools/validate_atomicrows_exact_row_generator_dry_run_manifest.py": ("M", "2f00e8c2751e4af8a6196299957fcbdd0e67440c"),
+    "tools/validate_atomicrows_parameter_stack_completeness_gate.py": ("M", "008c082dd54cda92a3d05809479fd9e250882dc9"),
+    "tools/validate_atomicrows_repair_chain_grand_debug_logic_audit_manifest.py": ("M", "99de39d8d684946de828d8818fe5093fdc9c72e2"),
+    "tools/validate_edge_parameter_stack_selection_packet.py": ("M", "aa7ea742fb4e75e189e4d4f989bbfa72c2037a77"),
+    "tools/validate_idempotence_runtime_containment.py": ("M", "9fc44048ed5ad797aa0cd9ec28be14ed839b9e8f"),
+    "tools/validate_owner_quantum_priority_policy_registry.py": ("M", "886b61a12833f54110c2f150d8fe8d06fc32f849"),
+    "tools/validate_parameter_algorithm_scoring_policy_registry.py": ("M", "2f82522353948635b0b5fc43f2b38c567bfcfdec"),
+    "tools/validate_parameter_stack_scoring_and_ranking_gate.py": ("M", "4ec863d49fd728dd55887e7a02f018cabc242557"),
+    "tools/validate_pr168_rank_input_consumption.py": ("M", "976c9639f39b47c249728ebc03aec98035b28ad9"),
+    "tools/validate_pr168_rp3.py": ("M", "81919fef28396d7a48b0f4fad8984f94c95805b3"),
+    "tools/validate_pr168_rp5a_legacy_semantic_audit.py": ("M", "483e2c935db46601a290f3ac73097929f472a15d"),
+    "tools/validate_pr168_rp5b_active_registry_safe_cleanup.py": ("M", "a2106fc0df9eee85b34ae1e3307102b3ed9ac54d"),
+    "tools/validate_pr169_val1.py": ("M", "3c2192543a7b8ea993789ea76290cbeab055ea0e"),
+    "tools/validate_qtt_trade_context_packet.py": ("M", "ec3cb2386993ba4f40954278c73882913b315cee"),
+    "tools/validate_quantum_applicability_classification_registry.py": ("M", "7ed1ad16ce63cccdcf2a231a43b651b7edacdf01"),
+    "tools/validate_quantum_classical_optimizer_arbitration_gate.py": ("M", "eef5ba1264cde04b871e46561f4b20dc0213d5e3"),
+    "tools/validation_reliability.py": ("M", "e884628bc35af3b114ec73b7c751a3a14b02431a"),
+    "tools/validation_scope_registry.py": ("M", "94c37d2fdbc8d93aa1fff89d432ec2d366f5e5ea"),
+}
+L09_TREASURY_RECEIVER_GOVERNANCE_PATHS = frozenset(
+    {_G1_GOVERNANCE_CONTEXT_PATH, *_L09_RECEIVER_GOVERNANCE_POSTIMAGES}
+)
 EXACT_SCOPE_LAUNCH_BRANCHES = frozenset(
     {
         S1_LP03_EVIDENCE_PLATFORM_RESTART_BRANCH,
@@ -256,6 +344,7 @@ EXACT_SCOPE_LAUNCH_BRANCHES = frozenset(
         S1_LP08_BOUNDED_RESEARCH_BRANCH,
         G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
         G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
+        *L09_TREASURY_RECEIVER_SCOPE_BRANCHES,
     }
 )
 S1_PLUGIN_PACKAGE_CURRENTIZATION_BRANCH = (
@@ -3034,10 +3123,130 @@ def g1_governance_checkout_admitted(repo_root: pathlib.Path) -> bool:
         return False
 
 
+def _l09_receiver_commit(repo_root: pathlib.Path, ref: str) -> list[str]:
+    rc, output, _ = _git_stdout(repo_root, ["--no-replace-objects", "show", "-s", "--format=%H %T %P", ref])
+    fields = output.split()
+    if rc or not all(re.fullmatch(r"[0-9a-f]{40}", field) for field in fields):
+        return []
+    return fields
+
+
+def _l09_receiver_checkout(repo_root: pathlib.Path, branch: str) -> tuple[str, str, str] | None:
+    branch_rc, symbolic, _ = _git_stdout(repo_root, ["symbolic-ref", "--quiet", "HEAD"])
+    fields = _l09_receiver_commit(repo_root, "HEAD")
+    if not github_actions_active():
+        if (branch_rc, symbolic) == (0, f"refs/heads/{branch}") and len(fields) == 3:
+            head, _, parent = fields
+            base = (
+                L09_TREASURY_RECEIVER_GOVERNANCE_BASE
+                if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH else parent
+            )
+            return base, head, head
+        return None
+
+    pull_ref = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", os.getenv("GITHUB_REF", ""))
+    if (branch_rc != 1 or len(fields) != 4 or not pull_ref
+        or os.getenv("GITHUB_REF_NAME") != f"{pull_ref[1]}/merge"
+        or os.getenv("GITHUB_EVENT_NAME") != "pull_request" or os.getenv("GITHUB_HEAD_REF") != branch
+        or os.getenv("GITHUB_BASE_REF") != "main" or os.getenv("GITHUB_REPOSITORY") != _G1_GOVERNANCE_REPOSITORY):
+        return None
+    merge_sha, _, base, head = fields
+    if os.getenv("GITHUB_SHA") != merge_sha:
+        return None
+    event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    if type(event["number"]) is not int or str(event["number"]) != pull_ref[1]:
+        return None
+    for role, ref, sha in (("base", "main", base), ("head", branch, head)):
+        endpoint = event["pull_request"][role]
+        if endpoint["ref"] != ref or endpoint["sha"] != sha or endpoint["repo"]["full_name"] != _G1_GOVERNANCE_REPOSITORY:
+            return None
+    return base, head, merge_sha
+
+
+def _l09_receiver_delta(repo_root: pathlib.Path, base: str, head: str) -> dict[str, tuple[str, str]]:
+    raw = subprocess.check_output(
+        ["git", "--no-replace-objects", "diff-tree", "--raw", "--no-abbrev", "--no-commit-id",
+         "--no-renames", "--ignore-submodules=none", "-r", "-z", base, head, "--"], cwd=repo_root,
+    ).split(b"\0")[:-1]
+    entries = {}
+    for metadata, path in zip(raw[::2], raw[1::2], strict=True):
+        change = re.fullmatch(rb":(100644|000000) 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) ([AM])", metadata)
+        if not change or (change[1] == b"000000") != (change[4] == b"A"):
+            raise ValueError("L09 receiver candidate contains an unapproved Git path shape")
+        entries[path.decode("utf-8")] = change[4].decode("ascii"), change[3].decode("ascii")
+    return entries
+
+
+def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool:
+    fields = _l09_receiver_commit(repo_root, head)
+    published = _L09_RECEIVER_PUBLISHED_GOVERNANCE_HEAD
+    if len(fields) != 3 or fields[2] != published:
+        return False
+    protected_base = L09_TREASURY_RECEIVER_GOVERNANCE_BASE
+    published_identity = [published, _L09_RECEIVER_PUBLISHED_GOVERNANCE_TREE, protected_base]
+    if _l09_receiver_commit(repo_root, published) != published_identity:
+        return False
+    delta = _l09_receiver_delta(repo_root, protected_base, head)
+    if (set(delta) != L09_TREASURY_RECEIVER_GOVERNANCE_PATHS
+        or any(delta[path] != postimage for path, postimage in _L09_RECEIVER_GOVERNANCE_POSTIMAGES.items())
+        or delta[_G1_GOVERNANCE_CONTEXT_PATH][0] != "M"):
+        return False
+    context = subprocess.check_output(
+        ["git", "--no-replace-objects", "cat-file", "blob", delta[_G1_GOVERNANCE_CONTEXT_PATH][1]], cwd=repo_root,
+    )
+    digest = _L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B
+    assignment = f'\n_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "{digest}"\n'.encode("ascii")
+    if context.count(assignment) != 1:
+        return False
+    neutral = assignment.replace(digest.encode("ascii"), b"0" * 64)
+    return blake2b(context.replace(assignment, neutral), digest_size=32).hexdigest() == digest
+
+
+def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool:
+    """Admit the exact governance repair or the eight reviewed receiver postimages."""
+    from tools.validation_scope_registry import L09_TREASURY_RECEIVER_POSTIMAGES
+
+    if branch not in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
+        return False
+    try:
+        checkout = _l09_receiver_checkout(repo_root, branch)
+        if checkout is None:
+            return False
+        base, head, tested = checkout
+        head_fields = _l09_receiver_commit(repo_root, head)
+        tested_fields = _l09_receiver_commit(repo_root, tested)
+        if len(head_fields) != 3 or head_fields[1] != tested_fields[1]:
+            return False
+        if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH:
+            if base != L09_TREASURY_RECEIVER_GOVERNANCE_BASE or not _l09_receiver_governance_matches(repo_root, head):
+                return False
+        else:
+            approved_base = _l09_receiver_commit(repo_root, base)
+            if (head_fields[2] != base or len(approved_base) != 4
+                or approved_base[2] != L09_TREASURY_RECEIVER_GOVERNANCE_BASE
+                or not _l09_receiver_governance_matches(repo_root, approved_base[3])
+                or approved_base[1] != _l09_receiver_commit(repo_root, approved_base[3])[1]
+                or _l09_receiver_delta(repo_root, base, tested) != L09_TREASURY_RECEIVER_POSTIMAGES):
+                return False
+        delta = _l09_receiver_delta(repo_root, base, tested)
+        paths = sorted(delta)
+        if any((repo_root / path).is_symlink() for path in paths):
+            return False
+        rc, worktree, _ = _git_stdout(repo_root, ["hash-object", "--no-filters", "--", *paths])
+        if rc or worktree.splitlines() != [delta[path][1] for path in paths]:
+            return False
+        rc, changes, _ = _git_stdout(repo_root, ["status", "--porcelain=v1", "--untracked-files=all"])
+        return rc == 0 and not changes
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+        return False
+
+
 def is_owner_authorized_validation_branch(branch: str) -> bool:
     """Recognize an exact validation-only branch without roadmap authority."""
 
     normalized = normalize_branch_context(branch)
+    if normalized in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
+        return l09_receiver_checkout_admitted(pathlib.Path(__file__).resolve().parents[1], normalized)
     if normalized == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH:
         return g1_governance_checkout_admitted(pathlib.Path(__file__).resolve().parents[1])
     if (
@@ -3663,10 +3872,12 @@ def is_downstream_or_main_validation_branch(
         not branch
         and after_pr == 93
         and github_actions_active()
-        and os.getenv("GITHUB_HEAD_REF") == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
+        and os.getenv("GITHUB_HEAD_REF") in {
+            G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH, *L09_TREASURY_RECEIVER_SCOPE_BRANCHES,
+        }
     ):
         # PR93 supplies the empty symbolic branch from a detached native checkout.
-        branch = G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
+        branch = os.environ["GITHUB_HEAD_REF"]
     return (
         is_idempotence_runtime_containment_hardening_branch(branch)
         or is_validation_execution_branch(branch)

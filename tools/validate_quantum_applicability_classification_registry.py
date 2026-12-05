@@ -314,7 +314,7 @@ def serialize_report(report: dict[str, Any]) -> str:
 
 def write_json_report(report: dict[str, Any], output: pathlib.Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(serialize_report(report), encoding="utf-8")
+    output.write_text(serialize_report(report), encoding="utf-8", newline="\n")
 
 
 def _load_json_checked(path: pathlib.Path, label: str) -> tuple[dict[str, Any] | None, list[str]]:

@@ -282,12 +282,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Build reports without applying deletions.")
     parser.add_argument("--apply-safe-cleanup", action="store_true", help="Apply verified safe deletions after report generation.")
     parser.add_argument("--offline", action="store_true", help="Reuse committed preflight when GitHub metadata is unavailable.")
+    parser.add_argument("--validation-generated-root", type=Path)
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from tools.validation_reliability import GeneratedArtifacts
+
     args = parse_args(argv)
-    build_all(dry_run=bool(args.dry_run), apply_safe_cleanup=bool(args.apply_safe_cleanup), offline=bool(args.offline))
+    if args.validation_generated_root is not None and (not args.dry_run or not args.offline or args.apply_safe_cleanup):
+        raise ValueError("Run-owned RP5B output requires an offline dry run")
+    artifacts = GeneratedArtifacts(REPO_ROOT, args.validation_generated_root, fresh_families=("rp5a", "rp5b"))
+    with artifacts.activate():
+        build_all(dry_run=bool(args.dry_run), apply_safe_cleanup=bool(args.apply_safe_cleanup), offline=bool(args.offline))
     return 0
 
 

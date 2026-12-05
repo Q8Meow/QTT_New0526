@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from tools.validation_reliability import GeneratedArtifacts
+
 from .models import (
     AUTHORITY_BOUNDARY_REF,
     BLOCKER_POLICY_REF,
@@ -311,11 +313,12 @@ def _validation_result(generated_dir_key: str) -> dict[str, Any]:
     }
 
 
-def run_validation(_section: str | None = None, generated_dir: Path | None = None) -> dict[str, Any]:
+def run_validation(_section: str | None = None, generated_dir: Path | None = None, *, cached: bool = True) -> dict[str, Any]:
     requested = generated_dir or GENERATED_DIR
     if not requested.is_absolute():
         requested = Path.cwd() / requested
-    return dict(_validation_result(str(requested.resolve())))
+    validate = _validation_result if cached else _validation_result.__wrapped__
+    return dict(validate(str(requested.resolve())))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -324,11 +327,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact-dir", "--generated", dest="artifact_dir", default=str(GENERATED_DIR))
     parser.add_argument("--timeout-ms", type=int, default=3600000)
     parser.add_argument("section", nargs="?", default=None)
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
     requested = Path(args.artifact_dir)
     if not requested.is_absolute():
         requested = Path(args.repo_root) / requested
-    result = run_validation(args.section, requested)
+    inputs = GeneratedArtifacts(Path(args.repo_root), args.validation_generated_root, fresh_families=("rp5d", "rp5e"))
+    with inputs.activate():
+        result = run_validation(args.section, requested, cached=args.validation_generated_root is None)
     print(result)
     return 0
 

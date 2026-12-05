@@ -15,13 +15,13 @@ from tools.pr168_rank_future_expansion_registry_layer import (
     build_future_expansion_registries,
     build_registry_layer_rows,
 )
-from tools.pr168_rank_input_loader import load_rank_inputs
+from tools.pr168_rank_input_loader import READ_RECEIPT_REPORT, current_read_receipt_root, load_rank_inputs
 from tools.pr168_rank_pretrade_order_simulator import build_simulated_orders
 from tools.pr168_rank_report_writer import authority_flags, no_orphan_defaults, write_report
 
 
 REQUIRED_RANK_REPORTS = [
-    "PR168_RANK_ReadReceipt.report.json",
+    READ_RECEIPT_REPORT,
     "PR168_RANK_PR168RPInputResultSummary.report.json",
     "PR168_RANK_InputConsumption.report.json",
     "PR168_RANK_RankingUniverse.report.json",
@@ -179,16 +179,19 @@ EMPTY_ALLOWED_REPORTS = {
 }
 
 
-def build_all_reports(repo_root: Path) -> dict[str, Any]:
+def build_all_reports(repo_root: Path, *, read_receipt_root: Path | None = None) -> dict[str, Any]:
+    receipt_root = repo_root
+    if read_receipt_root is not None:
+        receipt_root = current_read_receipt_root(repo_root, read_receipt_root)
     inputs = load_rank_inputs(repo_root)
     input_summary = inputs.input_summary
     initial_reports = {
-        "PR168_RANK_ReadReceipt.report.json": inputs.read_receipt_rows,
+        READ_RECEIPT_REPORT: inputs.read_receipt_rows,
         "PR168_RANK_PR168RPInputResultSummary.report.json": [input_summary],
         "PR168_RANK_InputConsumption.report.json": _input_consumption_rows(input_summary),
     }
     for filename, rows in initial_reports.items():
-        _write(repo_root, filename, rows, input_summary=input_summary)
+        _write(receipt_root if filename == READ_RECEIPT_REPORT else repo_root, filename, rows, input_summary=input_summary)
     if input_summary["decision"] == "STOP_AND_ROUTE_PR168_RP_POSTMERGE_REPAIR":
         return _write_stop_path(repo_root, input_summary)
 
@@ -341,6 +344,8 @@ def build_all_reports(repo_root: Path) -> dict[str, Any]:
     reports["PR168_RANK_FinalSummary.report.json"] = [_final_summary(input_summary, ranking_rows, tournament, registry_rows, reports)]
 
     for filename in REQUIRED_RANK_REPORTS:
+        if filename == READ_RECEIPT_REPORT:
+            continue  # The receipt belongs to the inputs as read before computing the reports.
         rows = reports.get(filename)
         if rows is None:
             rows = [_generic_materialized_row(filename, input_summary)]

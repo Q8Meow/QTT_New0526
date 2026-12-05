@@ -9,6 +9,8 @@ from pathlib import Path
 import sys
 from typing import Any, Iterable
 
+from tools.validation_reliability import GeneratedArtifacts, current_generated_path
+
 from .artifact_names import build_artifact_name_entries
 from .calibration import calibration_summary
 from .capacity_crowding import capacity_crowding_summary
@@ -113,7 +115,7 @@ RESEARCH_SOURCES = (
 
 
 def _repo_path(ref: str) -> Path:
-    return REPO_ROOT / ref
+    return current_generated_path(REPO_ROOT / ref)
 
 
 def _row_count(path: Path) -> int:
@@ -243,11 +245,11 @@ def _load_upstream() -> dict[str, Any]:
         "no_stale": read_jsonl(rp5f / "no_stale_candidate.jsonl"),
         "qku_compute_route": read_jsonl(rp5f / "qku_compute_route.jsonl"),
         "qku_target_use": read_jsonl(rp5f / "qku_target_use.jsonl"),
-        "topk": read_jsonl(rp5e / "topk.jsonl"),
-        "ctx_univ": read_jsonl(rp5e / "ctx_univ.jsonl"),
+        "topk": read_jsonl(current_generated_path(rp5e / "topk.jsonl")),
+        "ctx_univ": read_jsonl(current_generated_path(rp5e / "ctx_univ.jsonl")),
         "promote": read_jsonl(r1 / "promote.jsonl"),
         "exec_now_proof": read_jsonl(r1 / "exec_now_proof.jsonl"),
-        "rp5d_run": read_json(rp5d / "rp5d_run_receipt.report.json"),
+        "rp5d_run": read_json(current_generated_path(rp5d / "rp5d_run_receipt.report.json")),
         "r1_run": read_json(r1 / "run_receipt.report.json"),
     }
 
@@ -1111,8 +1113,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-candidates", type=int, default=10)
     parser.add_argument("--timeout-ms", type=int, default=3600000)
     parser.add_argument("--out", default=str(GENERATED_DIR.relative_to(REPO_ROOT)).replace("\\", "/"))
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    report = run_layer(offline=bool(args.offline), fixture=args.fixture, max_candidates=args.max_candidates, timeout_ms=args.timeout_ms, out=args.out)
+    inputs = GeneratedArtifacts(REPO_ROOT, args.validation_generated_root, fresh_families=("rp5d", "rp5e"))
+    with inputs.activate():
+        report = run_layer(offline=bool(args.offline), fixture=args.fixture, max_candidates=args.max_candidates, timeout_ms=args.timeout_ms, out=args.out)
     print(f"PR168_RP5G_RUN_OK {report['trade_plan_candidate_count']} candidates {report['simulation_result_count']} sim_results")
     return 0
 

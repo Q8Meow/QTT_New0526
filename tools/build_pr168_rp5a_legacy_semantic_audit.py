@@ -164,14 +164,17 @@ class PhaseTimer:
 
 
 def _write_checkpoint(phase: str, **payload: object) -> None:
-    CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    from tools.validation_reliability import current_generated_path
+
+    destination = current_generated_path(CHECKPOINT_PATH, require_current=False)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = {
         "phase": phase,
         "updated_at_utc": CREATED_AT_UTC,
         "checkpoint_path": ".tmp/rp5a_scan_checkpoint.json",
         **payload,
     }
-    CHECKPOINT_PATH.write_text(
+    destination.write_text(
         json.dumps(checkpoint, indent=2, sort_keys=True, ensure_ascii=True) + "\n",
         encoding="utf-8",
     )
@@ -194,8 +197,11 @@ def _log_phase(phase: str, *, files_processed: int = 0, matched_files: int = 0, 
 
 
 def _load_committed_preflight_owner(existing_path: Path) -> dict[str, Any]:
+    from tools.validation_reliability import committed_generated_inputs
+
     try:
-        payload = read_json(existing_path)
+        with committed_generated_inputs():
+            payload = read_json(existing_path)
     except Exception as exc:
         raise RuntimeError("RP5A_PREFLIGHT_COMMITTED_LOAD_FAILED") from exc
     if not isinstance(payload, Mapping):
@@ -1059,22 +1065,25 @@ def _load_committed_pr_metadata_owner(
     existing_rows_path: Path,
     existing_report_path: Path,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
+    from tools.validation_reliability import committed_generated_inputs
+
     try:
-        rows = read_jsonl(existing_rows_path)
+        with committed_generated_inputs():
+            rows = read_jsonl(existing_rows_path)
     except Exception as exc:
         raise RuntimeError(
             "RP5A_PR_METADATA_COMMITTED_ROWS_LOAD_FAILED"
         ) from exc
     try:
-        manifest = read_json(
-            manifest_path_for_shard(existing_rows_path)
-        )
+        with committed_generated_inputs():
+            manifest = read_json(manifest_path_for_shard(existing_rows_path))
     except Exception as exc:
         raise RuntimeError(
             "RP5A_PR_METADATA_COMMITTED_MANIFEST_LOAD_FAILED"
         ) from exc
     try:
-        report = read_json(existing_report_path)
+        with committed_generated_inputs():
+            report = read_json(existing_report_path)
     except Exception as exc:
         raise RuntimeError(
             "RP5A_PR_METADATA_COMMITTED_REPORT_LOAD_FAILED"
@@ -1545,6 +1554,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="Use committed RP5A preflight and PR-metadata owners; do not invoke GitHub CLI metadata paths.")
     parser.add_argument("--quick-selftest", action="store_true", help="Run a small bounded scan to prove report generation without exhaustive coverage.")
+    parser.add_argument("--validation-generated-root", type=Path)
     parser.add_argument(
         "--validation-scope-evidence-only",
         action="store_true",
@@ -1557,11 +1567,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from tools.validation_reliability import GeneratedArtifacts
+
     args = parse_args(argv)
+    if args.validation_generated_root is not None and (not args.offline or args.validation_scope_evidence_only):
+        raise ValueError("Run-owned RP5A output requires the offline builder")
     if args.validation_scope_evidence_only:
         currentize_validation_scope_evidence_only()
         return 0
-    build_all(offline=bool(args.offline), quick_selftest=bool(args.quick_selftest))
+    artifacts = GeneratedArtifacts(REPO_ROOT, args.validation_generated_root, fresh_families=("rp5a",))
+    with artifacts.activate():
+        build_all(offline=bool(args.offline), quick_selftest=bool(args.quick_selftest))
     return 0
 
 

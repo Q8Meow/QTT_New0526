@@ -9,6 +9,9 @@ from tools.ci_branch_context import (
     F13_PRIVATE_CLOCK_STORAGE_REPLAY_BRANCH,
     F14_PRIVATE_EVIDENCE_JOIN_BRANCH,
     G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+    L09_TREASURY_RECEIVER_BRANCH,
+    L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH,
+    L09_TREASURY_RECEIVER_GOVERNANCE_PATHS,
     normalize_branch_context,
     S1_KALSHI_FEE_ROUNDING_CASHFLOW_BRANCH,
     S1_KALSHI_QUADRATIC_TAKER_INPUTS_BRANCH,
@@ -46,6 +49,25 @@ G1_TREASURY_NO_LLM_QUALIFICATION_ALLOWED_EXACT_PATHS = frozenset(
         "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_model_risk_llm_matrix.py",
     }
 )
+
+L09_TREASURY_RECEIVER_POSTIMAGES = {
+    "src/qtt/service/owner_source_use.py": ("M", "f0168b5d6cde951e529c440ff5ce29b334a131c4"),
+    "src/qtt/service/treasury_public_input.py": ("A", "6d108588701184b9036d4c78e2bcfdfd1bd76b8a"),
+    "src/qtt/service/treasury_receiver.py": ("A", "b28daf1e1d654f33562df4331c3f52816fed5477"),
+    "src/qtt/service/treasury_receiver_authority.py": ("A", "346405c0ddd8d7312f0d2b7499e79439afcd6e46"),
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py": (
+        "M", "1f826b40bc31cb0d586243e30d3eda7ddb08939c",
+    ),
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/source_policy.py": (
+        "M", "6d93c0e766f0d1d17a696c9f9b59aab04363151b",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_public_input.py": (
+        "A", "2f285b2a498b52e9779deb22d1b02a0904e4d747",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
+        "A", "0d1be3428cff922ed7abba9fa810512ee68c6f73",
+    ),
+}
 
 S1_LP08_MARKET_ALPHA_PATH = (
     "src/qtt/stage1_prediction_markets/qku_computation_control_plane/market_alpha_intelligence.py"
@@ -3504,6 +3526,20 @@ def explain_pr_scope_decision(branch: str, path: str) -> dict[str, object]:
             "normalized_path": normalized,
             "pr_id": "PR321",
             "matched_rule": f"exact:{path}" if allowed else "no_g1_treasury_exact_scope_rule",
+            "reason": "registered_exact_path" if allowed else "path_not_registered_for_pr_scope",
+        }
+    receiver_branch = normalize_branch_context(branch_name)
+    if receiver_branch in {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH}:
+        paths = (L09_TREASURY_RECEIVER_POSTIMAGES if receiver_branch == L09_TREASURY_RECEIVER_BRANCH
+                 else L09_TREASURY_RECEIVER_GOVERNANCE_PATHS)
+        allowed = path in paths
+        return {
+            "allowed": allowed,
+            "branch": receiver_branch,
+            "normalized_path": normalized,
+            "pr_id": "L09-TREASURY-RECEIVER" if receiver_branch == L09_TREASURY_RECEIVER_BRANCH
+                     else "L09-TREASURY-RECEIVER-GOVERNANCE",
+            "matched_rule": f"exact:{path}" if allowed else "no_l09_receiver_exact_scope_rule",
             "reason": "registered_exact_path" if allowed else "path_not_registered_for_pr_scope",
         }
     if normalize_branch_context(branch_name) == S1_LP08_BOUNDED_RESEARCH_BRANCH:

@@ -300,24 +300,25 @@ def _failures() -> list[str]:
     return failures
 
 
-def _assert_deterministic() -> None:
+def _assert_deterministic(validation_generated_root: Path | None = None) -> None:
     from .runner import run_layer
 
     before = _generated_file_texts()
-    run_layer(offline=True, fixture="sample", target_min=5, target_max=15)
+    run_layer(offline=True, fixture="sample", target_min=5, target_max=15,
+              validation_generated_root=validation_generated_root)
     middle = _generated_file_texts()
-    run_layer(offline=True, fixture="sample", target_min=5, target_max=15)
+    run_layer(offline=True, fixture="sample", target_min=5, target_max=15,
+              validation_generated_root=validation_generated_root)
     after = _generated_file_texts()
     if before != middle or middle != after:
         raise RP5DR1ValidationError("RP5D-R1 generated outputs are not deterministic across repeated runs")
 
 
-@lru_cache(maxsize=1)
-def _validation_result() -> dict[str, Any]:
+def _validate(validation_generated_root: Path | None) -> dict[str, Any]:
     failures = _failures()
     if failures:
         raise RP5DR1ValidationError("; ".join(failures[:120]))
-    _assert_deterministic()
+    _assert_deterministic(validation_generated_root)
     failures_after = _failures()
     if failures_after:
         raise RP5DR1ValidationError("; ".join(failures_after[:120]))
@@ -331,15 +332,22 @@ def _validation_result() -> dict[str, Any]:
     }
 
 
-def run_validation(_section: str | None = None) -> dict[str, Any]:
-    return dict(_validation_result())
+@lru_cache(maxsize=1)
+def _validation_result() -> dict[str, Any]:
+    return _validate(None)
+
+
+def run_validation(_section: str | None = None, *, validation_generated_root: Path | None = None) -> dict[str, Any]:
+    result = _validation_result() if validation_generated_root is None else _validate(validation_generated_root)
+    return dict(result)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate PR168-RP5D-R1 executable-now unlock overlays.")
     parser.add_argument("section", nargs="?", default=None)
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    result = run_validation(args.section)
+    result = run_validation(args.section, validation_generated_root=args.validation_generated_root)
     print(result)
     return 0
 

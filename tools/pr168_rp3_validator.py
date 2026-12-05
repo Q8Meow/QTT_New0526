@@ -29,6 +29,7 @@ from tools.pr168_rp3_config import (
     shard_path,
 )
 from tools.pr168_rp3_report_writer import read_json, read_jsonl
+from tools.validation_reliability import current_generated_path
 
 
 class RP3ValidationError(AssertionError):
@@ -53,7 +54,7 @@ def _load_reports() -> dict[str, dict[str, Any]]:
     seen_physical: set[str] = set()
     for report_id, physical in REPORT_ALIASES.items():
         path = report_path(report_id)
-        _require(path.exists(), f"missing report {physical}")
+        _require(current_generated_path(path, require_current=False).is_file(), f"missing report {physical}")
         payload = read_json(path)
         _require(payload.get("logical_report_id") == report_id, f"{physical} has wrong logical_report_id")
         _require(payload.get("physical_filename") == physical, f"{physical} has wrong physical_filename")

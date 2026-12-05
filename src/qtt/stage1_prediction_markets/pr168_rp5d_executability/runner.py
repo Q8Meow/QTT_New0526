@@ -60,6 +60,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.pr168_rp5c_library_reader import load_library  # noqa: E402
+from tools.validation_reliability import GeneratedArtifacts
 
 
 CORE_CONTRACT_CODES = (
@@ -192,14 +193,10 @@ def _identity_sort_key(row: dict[str, Any]) -> tuple[str, str, str]:
     return (str(row.get("identity_row_id") or row.get("identity_ref") or ""), str(row.get("qku_id") or ""), str(row.get("formula_id") or ""))
 
 
-def _discover_master_plan_inputs() -> tuple[list[str], list[dict[str, Any]]]:
+def _discover_master_plan_inputs(artifacts: GeneratedArtifacts) -> tuple[list[str], list[dict[str, Any]]]:
     discovered: set[str] = set(MASTER_PLAN_EXACT_FILES)
     category_hits: dict[str, list[str]] = defaultdict(list)
-    all_files = [
-        rel_ref(path)
-        for path in (REPO_ROOT / "docs" / "master_plan").rglob("*")
-        if path.is_file()
-    ]
+    all_files = [rel_ref(path) for path in artifacts.logical_files("docs/master_plan", "**/*")]
     for pattern in MASTER_PLAN_DISCOVERY_PATTERNS:
         hits: list[str] = []
         for rel in all_files:
@@ -279,8 +276,8 @@ def _discover_pr165_inputs() -> tuple[list[str], list[dict[str, Any]]]:
     return found, rows
 
 
-def _required_input_refs() -> tuple[list[str], list[dict[str, Any]]]:
-    master_plan_refs, crosswalk_rows = _discover_master_plan_inputs()
+def _required_input_refs(artifacts: GeneratedArtifacts) -> tuple[list[str], list[dict[str, Any]]]:
+    master_plan_refs, crosswalk_rows = _discover_master_plan_inputs(artifacts)
     pr165_refs, pr165_rows = _discover_pr165_inputs()
     refs = [
         *master_plan_refs,
@@ -296,13 +293,17 @@ def _required_input_refs() -> tuple[list[str], list[dict[str, Any]]]:
     return sorted(dict.fromkeys(refs), key=lambda item: (item.casefold(), item)), [*crosswalk_rows, *pr165_rows]
 
 
-def build_reading_and_input_ledgers() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    refs, discovery_rows = _required_input_refs()
+def build_reading_and_input_ledgers(
+    artifacts: GeneratedArtifacts | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    if artifacts is None:
+        artifacts = validation_artifacts(None)
+    refs, discovery_rows = _required_input_refs(artifacts)
     reading_rows: list[dict[str, Any]] = []
     inventory_rows: list[dict[str, Any]] = []
     consumption_rows: list[dict[str, Any]] = []
     for index, ref in enumerate(refs, start=1):
-        path = _repo_path(ref)
+        path = artifacts.input(ref)
         exists = path.is_file()
         manifest = path.with_name(path.stem + ".manifest.json") if ref.endswith(".jsonl") else None
         row_count = _row_count(path)
@@ -1923,13 +1924,21 @@ def _clean_generated_dir(output_dir: Path) -> None:
             path.unlink()
 
 
-def run_layer(offline: bool = True) -> dict[str, Any]:
-    return _run_layer_at(GENERATED_DIR, logical_output_dir=GENERATED_DIR)
+def validation_artifacts(validation_generated_root: Path | None) -> GeneratedArtifacts:
+    return GeneratedArtifacts(REPO_ROOT, validation_generated_root, fresh_families=("rp3", "rp5a", "rp5b", "rp5d"))
 
 
-def _run_layer_at(output_dir: Path, *, logical_output_dir: Path) -> dict[str, Any]:
+def run_layer(offline: bool = True, *, validation_generated_root: Path | None = None) -> dict[str, Any]:
+    artifacts = validation_artifacts(validation_generated_root)
+    output_dir = artifacts.output(GENERATED_DIR.relative_to(REPO_ROOT))
+    return _run_layer_at(output_dir, logical_output_dir=GENERATED_DIR, artifacts=artifacts)
+
+
+def _run_layer_at(
+    output_dir: Path, *, logical_output_dir: Path, artifacts: GeneratedArtifacts | None = None,
+) -> dict[str, Any]:
     _clean_generated_dir(output_dir)
-    reading_rows, discovery_rows, inventory_rows, consumption_rows = build_reading_and_input_ledgers()
+    reading_rows, discovery_rows, inventory_rows, consumption_rows = build_reading_and_input_ledgers(artifacts)
     materialized = build_materialization()
     readiness_quantum = build_readiness_and_quantum(materialized)
     resolver_rows, exec_view_rows, exec_query_rows = build_agent_resolver(materialized)
@@ -2001,8 +2010,9 @@ def _run_layer_at(output_dir: Path, *, logical_output_dir: Path) -> dict[str, An
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build PR168-RP5D replay/paper executability tiers.")
     parser.add_argument("--offline", action="store_true", help="Use only local generated RP5C/VS1 surfaces.")
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    report = run_layer(offline=bool(args.offline))
+    report = run_layer(offline=bool(args.offline), validation_generated_root=args.validation_generated_root)
     print(f"PR168_RP5D_RUN_OK {report['rp5c_identity_count']} identities {report['adapter_queue_row_count']} adapter rows")
     return 0
 

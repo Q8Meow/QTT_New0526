@@ -6,6 +6,8 @@ import argparse
 from pathlib import Path
 from typing import Any, Iterable
 
+from tools.validation_reliability import GeneratedArtifacts, current_generated_path
+
 from .models import (
     AUTHORITY_BOUNDARY_REF,
     BLOCKER_POLICY_REF,
@@ -161,7 +163,7 @@ SELF_AUDIT_QUESTIONS = (
 
 
 def _repo_path(repo_root: Path, ref: str) -> Path:
-    return repo_root / ref
+    return current_generated_path(repo_root / ref)
 
 
 def _row_count(path: Path) -> int:
@@ -1255,8 +1257,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", default=".")
     parser.add_argument("--out-dir", default=str(GENERATED_DIR))
     parser.add_argument("--timeout-ms", type=int, default=3600000)
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    result = build_vs2_artifacts(args.repo_root, args.out_dir)
+    inputs = GeneratedArtifacts(Path(args.repo_root), args.validation_generated_root, fresh_families=("rp5d", "rp5e"))
+    with inputs.activate():
+        result = build_vs2_artifacts(args.repo_root, args.out_dir)
     print(f"PR168-VS2 artifacts written to {result['out_dir']}")
     return 1 if result["missing_required"] else 0
 

@@ -21,8 +21,10 @@ from tools.ci_branch_context import (  # noqa: E402
     G1_TREASURY_VALIDATION_GOVERNANCE_BASE,
     G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
     G1_TREASURY_VALIDATION_GOVERNANCE_PATHS,
+    L09_TREASURY_RECEIVER_SCOPE_BRANCHES,
     g1_governance_checkout_admitted,
     github_actions_pull_request_detached_context_active,
+    l09_receiver_checkout_admitted,
     normalize_branch_context,
 )
 from tools.validation_scope_registry import is_pr_scoped_changed_path_allowed  # noqa: E402
@@ -728,13 +730,14 @@ def _validate_changed_files(
     normalized_branch = normalize_branch_context(current_branch)
     g1_product_scope = normalized_branch == G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH
     g1_governance_scope = normalized_branch == G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH
+    l09_scope = normalized_branch in L09_TREASURY_RECEIVER_SCOPE_BRANCHES
     paths = (
-        changed_paths if g1_product_scope or g1_governance_scope
+        changed_paths if g1_product_scope or g1_governance_scope or l09_scope
         else tuple(map(normalize_path, changed_paths))
     )
     for path in sorted(set(paths)):
         if (
-            (g1_product_scope or normalized_branch == ENGVR_IMPLEMENTATION_BRANCH)
+            (g1_product_scope or l09_scope or normalized_branch == ENGVR_IMPLEMENTATION_BRANCH)
             and not is_pr_scoped_changed_path_allowed(normalized_branch, path)
         ) or (
             g1_governance_scope and path not in G1_TREASURY_VALIDATION_GOVERNANCE_PATHS
@@ -853,7 +856,18 @@ def validate(
             )
     branch = _current_branch(root)
     normalized_branch = normalize_branch_context(branch)
-    if normalized_branch in {
+    if normalized_branch in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
+        selected_changed_paths = tuple(changed_paths or ())
+        if not l09_receiver_checkout_admitted(root, normalized_branch):
+            integrity_discovery_failures.append(_failure("L09_RECEIVER_CHECKOUT_OUTSIDE_APPROVED_CHANGE"))
+        try:
+            rc, baseline, _ = _git(root, ("rev-parse", "--verify", "HEAD^1"))
+            if rc:
+                raise RuntimeError("L09 receiver validation requires its exact first-parent baseline")
+            selected_changed_paths += _g1_scope_paths(root, baseline=baseline.strip())
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            integrity_discovery_failures.append(_failure("L09_RECEIVER_CHANGED_PATH_SCOPE_UNAVAILABLE", detail=exc))
+    elif normalized_branch in {
         G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
         G1_TREASURY_VALIDATION_GOVERNANCE_BRANCH,
     }:

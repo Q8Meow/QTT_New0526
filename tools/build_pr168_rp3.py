@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools.pr168_rp3_dag_orchestrator import build_all
 from tools.pr168_rp3_config import REPORT_ALIASES
+from tools.validation_reliability import GeneratedArtifacts
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -30,12 +31,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Rebuild from committed upstream artifacts only.",
     )
+    parser.add_argument("--validation-generated-root", type=Path)
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    summary = build_all(verify_online_docs=bool(args.verify_online_docs))
+    if args.validation_generated_root is not None and not args.offline:
+        raise ValueError("Run-owned RP3 output requires the offline builder")
+    artifacts = GeneratedArtifacts(REPO_ROOT, args.validation_generated_root, fresh_families=("rp3",))
+    with artifacts.activate():
+        summary = build_all(verify_online_docs=bool(args.verify_online_docs))
     print(
         json.dumps(
             {

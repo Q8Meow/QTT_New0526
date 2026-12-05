@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -11,6 +12,8 @@ from typing import Any
 
 from tools.pr168_rank_report_writer import GENERATED_DIR, read_records, read_report
 
+
+READ_RECEIPT_REPORT = "PR168_RANK_ReadReceipt.report.json"
 
 REQUIRED_PR168_RP_REPORTS = [
     "PR168_RP_FinalSummary.report.json",
@@ -232,29 +235,34 @@ def _repair_queues(records: dict[str, list[dict[str, Any]]]) -> list[dict[str, A
     return [{"reason_code": reason, "candidate_count": count} for reason, count in counts.most_common(10)]
 
 
-def _read_receipts(repo_root: Path, report_roots: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+def current_read_receipt_root(repo_root: Path, receipt_root: Path) -> Path:
+    root = receipt_root.resolve()
+    path = root / GENERATED_DIR / READ_RECEIPT_REPORT
+    historical = (repo_root / GENERATED_DIR / READ_RECEIPT_REPORT).resolve()
+    if path.resolve() != path or path == historical or (path.is_file() and historical.is_file() and path.samefile(historical)):
+        raise ValueError("Current RANK read receipt must have a separate, non-symlink output path")
+    return root
+
+
+def read_receipt_identities(report_filenames: Iterable[str]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for target in READ_RECEIPT_TARGETS:
-        path = repo_root / target
         rows.append(
             {
                 "receipt_id": f"READ::{target}",
                 "target": target,
-                "read_status": "FOUND" if path.exists() else "MISSING_GAP_ROUTED",
-                "length_bytes": path.stat().st_size if path.exists() else 0,
                 "upstream_source": target,
                 "downstream_route": "PR168_RANK_InputConsumption.report.json",
                 "owning_agent": "RankingAgent",
                 "no_orphan_status": "CONNECTED_TO_READ_RECEIPT_CONSUMER",
             }
         )
-    for filename in sorted(report_roots):
+    for filename in sorted(report_filenames):
         rows.append(
             {
                 "receipt_id": f"READ::{filename}",
                 "target": f"docs/master_plan/generated/{filename}",
                 "read_status": "FOUND",
-                "length_bytes": (repo_root / GENERATED_DIR / filename).stat().st_size,
                 "upstream_source": filename,
                 "downstream_route": "PR168_RANK_PR168RPInputResultSummary.report.json",
                 "owning_agent": "RankingAgent",
@@ -271,9 +279,22 @@ def _read_receipts(repo_root: Path, report_roots: dict[str, dict[str, Any]]) -> 
                 "source_truth_authority_created": False,
                 "live_authority_created": False,
                 "upstream_source": receipt["url"],
-                "downstream_route": "PR168_RANK_ReadReceipt.report.json",
+                "downstream_route": READ_RECEIPT_REPORT,
                 "owning_agent": "QKUResearchAgent",
                 "no_orphan_status": "CONNECTED_TO_RESEARCH_RECEIPT_CONSUMER",
             }
         )
+    return rows
+
+
+def _read_receipts(repo_root: Path, report_roots: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = read_receipt_identities(report_roots)
+    for row in rows:
+        if not row["receipt_id"].startswith("READ::"):
+            continue
+        path = repo_root / row["target"]
+        if row["target"] in READ_RECEIPT_TARGETS and not path.exists():
+            row.update(read_status="MISSING_GAP_ROUTED", length_bytes=0)
+        else:
+            row.update(read_status="FOUND", length_bytes=path.stat().st_size)
     return rows

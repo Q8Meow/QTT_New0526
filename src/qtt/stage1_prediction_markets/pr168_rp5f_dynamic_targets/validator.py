@@ -341,24 +341,25 @@ def _failures() -> list[str]:
     return failures
 
 
-def _assert_deterministic() -> None:
+def _assert_deterministic(validation_generated_root: Path | None = None) -> None:
     from .runner import run_layer
 
     before = _generated_file_texts()
-    run_layer(offline=True, fixture="sample", max_targets=25, max_seeds=500, dump_temp=True)
+    run_layer(offline=True, fixture="sample", max_targets=25, max_seeds=500, dump_temp=True,
+              validation_generated_root=validation_generated_root)
     middle = _generated_file_texts()
-    run_layer(offline=True, fixture="sample", max_targets=25, max_seeds=500, dump_temp=True)
+    run_layer(offline=True, fixture="sample", max_targets=25, max_seeds=500, dump_temp=True,
+              validation_generated_root=validation_generated_root)
     after = _generated_file_texts()
     if before != middle or middle != after:
         raise RP5FValidationError("RP5F generated outputs are not deterministic across repeated runs")
 
 
-@lru_cache(maxsize=1)
-def _validation_result() -> dict[str, Any]:
+def _validate(validation_generated_root: Path | None) -> dict[str, Any]:
     failures = _failures()
     if failures:
         raise RP5FValidationError("; ".join(failures[:150]))
-    _assert_deterministic()
+    _assert_deterministic(validation_generated_root)
     failures_after = _failures()
     if failures_after:
         raise RP5FValidationError("; ".join(failures_after[:150]))
@@ -372,15 +373,22 @@ def _validation_result() -> dict[str, Any]:
     }
 
 
-def run_validation(_section: str | None = None) -> dict[str, Any]:
-    return dict(_validation_result())
+@lru_cache(maxsize=1)
+def _validation_result() -> dict[str, Any]:
+    return _validate(None)
+
+
+def run_validation(_section: str | None = None, *, validation_generated_root: Path | None = None) -> dict[str, Any]:
+    result = _validation_result() if validation_generated_root is None else _validate(validation_generated_root)
+    return dict(result)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate PR168-RP5F dynamic target/grid artifacts.")
     parser.add_argument("section", nargs="?", default=None)
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    result = run_validation(args.section)
+    result = run_validation(args.section, validation_generated_root=args.validation_generated_root)
     print(result)
     return 0
 

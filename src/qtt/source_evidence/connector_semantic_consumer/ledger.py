@@ -17,4 +17,5 @@ def write_json_object(path: Path, value: dict[str, Any]) -> None:
     path.write_text(
         json.dumps(value, ensure_ascii=True, indent=2, sort_keys=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
