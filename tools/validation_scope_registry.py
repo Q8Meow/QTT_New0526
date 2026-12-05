@@ -51,8 +51,11 @@ G1_TREASURY_NO_LLM_QUALIFICATION_ALLOWED_EXACT_PATHS = frozenset(
 )
 
 L09_TREASURY_RECEIVER_POSTIMAGES = {
+    "docs/master_plan/generated/PR152_GrandGlobalDebugLogicalConsistencyAuditEntireQTTRepo.report.json": (
+        "M", "1e013bec4a0913cebe5d2dbd7f697657649a051f",
+    ),
     "src/qtt/service/owner_source_use.py": ("M", "f0168b5d6cde951e529c440ff5ce29b334a131c4"),
-    "src/qtt/service/treasury_public_input.py": ("A", "6d108588701184b9036d4c78e2bcfdfd1bd76b8a"),
+    "src/qtt/service/treasury_public_input.py": ("A", "55e95e81b114f90140df54bbadbe546fc72e626c"),
     "src/qtt/service/treasury_receiver.py": ("A", "b28daf1e1d654f33562df4331c3f52816fed5477"),
     "src/qtt/service/treasury_receiver_authority.py": ("A", "346405c0ddd8d7312f0d2b7499e79439afcd6e46"),
     "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py": (
@@ -62,10 +65,10 @@ L09_TREASURY_RECEIVER_POSTIMAGES = {
         "M", "6d93c0e766f0d1d17a696c9f9b59aab04363151b",
     ),
     "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_public_input.py": (
-        "A", "2f285b2a498b52e9779deb22d1b02a0904e4d747",
+        "A", "a98ce42afbaf23053ef2cf2abebb28a309f12edb",
     ),
     "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
-        "A", "0d1be3428cff922ed7abba9fa810512ee68c6f73",
+        "A", "8bf13dc5405891a00661c6400808ba3bb4a98e99",
     ),
 }
 
