@@ -249,12 +249,14 @@ G1_TREASURY_VALIDATION_GOVERNANCE_PATHS = frozenset(
 L09_TREASURY_RECEIVER_BRANCH = "codex/l09-treasury-receiver"
 L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH = "codex/l09-treasury-receiver-governance"
 L09_TREASURY_RECEIVER_GOVERNANCE_BASE = "1f650706771b55e8b934fae3ac29e30c02f2c8fe"
+_L09_RECEIVER_PUBLISHED_GOVERNANCE_HEAD = "4398db1c228ccbc32c20fde5165f79603c7c1679"
+_L09_RECEIVER_PUBLISHED_GOVERNANCE_TREE = "3a9f22f4759ddd331c331bc2a2860194750cde28"
 L09_TREASURY_RECEIVER_SCOPE_BRANCHES = frozenset(
     {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH}
 )
-_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "635c234c9bfd5b490bd39a68c80db33d7f67d81af39ccc85b1c6c9582de32bdb"
+_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "6fab6a4a9de5b777b809ecd2e1790a6171f0ae3bcd2edd7f46d53fed96b9a770"
 _L09_RECEIVER_GOVERNANCE_POSTIMAGES = {
-    "tools/validation_scope_registry.py": ("M", "ce491ddf349d0106dccd4f04569a7a49ab2bae42"),
+    "tools/validation_scope_registry.py": ("M", "50b814699779859238a26ced605d96d16b30304c"),
 }
 L09_TREASURY_RECEIVER_GOVERNANCE_PATHS = frozenset(
     {_G1_GOVERNANCE_CONTEXT_PATH, *_L09_RECEIVER_GOVERNANCE_POSTIMAGES}
@@ -3062,6 +3064,8 @@ def _l09_receiver_checkout(repo_root: pathlib.Path, branch: str) -> tuple[str, s
     if not github_actions_active():
         if (branch_rc, symbolic) == (0, f"refs/heads/{branch}") and len(fields) == 3:
             head, _, parent = fields
+            if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH:
+                return L09_TREASURY_RECEIVER_GOVERNANCE_BASE, head, head
             return parent, head, head
         return None
 
@@ -3101,7 +3105,11 @@ def _l09_receiver_delta(repo_root: pathlib.Path, base: str, head: str) -> dict[s
 def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool:
     fields = _l09_receiver_commit(repo_root, head)
     protected_base = L09_TREASURY_RECEIVER_GOVERNANCE_BASE
-    if len(fields) != 3 or fields[2] != protected_base:
+    published = _L09_RECEIVER_PUBLISHED_GOVERNANCE_HEAD
+    if len(fields) != 3 or fields[2] != published:
+        return False
+    published_identity = [published, _L09_RECEIVER_PUBLISHED_GOVERNANCE_TREE, protected_base]
+    if _l09_receiver_commit(repo_root, published) != published_identity:
         return False
     delta = _l09_receiver_delta(repo_root, protected_base, head)
     if (set(delta) != L09_TREASURY_RECEIVER_GOVERNANCE_PATHS
