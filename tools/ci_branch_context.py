@@ -251,8 +251,19 @@ L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH = "codex/l09-treasury-receiver-governanc
 L09_TREASURY_RECEIVER_GOVERNANCE_BASE = "789b137eb2499a7381469785112b0985d86cc6a7"
 _L09_RECEIVER_PUBLISHED_PRODUCT_HEAD = "5681155be4594525d04894de28f3a7e076bd7bdd"
 _L09_RECEIVER_PUBLISHED_PRODUCT_TREE = "c35f153f274bf283549b2df1a5539541d43b9083"
+L09_SYNTHETIC_HANDOFF_BRANCH = "codex/l09-synthetic-handoff"
+L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH = "codex/l09-synthetic-handoff-governance"
+L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS = frozenset({
+    _G1_GOVERNANCE_CONTEXT_PATH, "tools/validation_scope_registry.py",
+})
+_L09_SYNTHETIC_BASE = "fbd7e3a4acd1ee636078984c098a02abdf2af4f0"
+_L09_SYNTHETIC_BASE_TREE = "1926fa8e1019926d57c407bbe790d69c0198b23f"
+_L09_SYNTHETIC_GOVERNANCE_REGISTRY_BLOB = "525b9a9d4b48e377a966a0996fbf311b85f471f6"
+_L09_SYNTHETIC_GOVERNANCE_CONTEXT_BLAKE2B = "6783fde32f342a434ae9828ee2e9b01d54b6f8140e5c9e67af82380a6eb87758"
+_L09_SYNTHETIC_HANDOFF_BRANCHES = frozenset({L09_SYNTHETIC_HANDOFF_BRANCH, L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH})
+_L09_SINGLE_PARENT_BRANCHES = frozenset({L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH, *_L09_SYNTHETIC_HANDOFF_BRANCHES})
 L09_TREASURY_RECEIVER_SCOPE_BRANCHES = frozenset(
-    {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH}
+    {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH, *_L09_SYNTHETIC_HANDOFF_BRANCHES}
 )
 _L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "8708667ce4b12d342d8f75b7d74f159cacbccf5a459ae5da1bca3a8da9467b46"
 _L09_RECEIVER_GOVERNANCE_POSTIMAGES = {
@@ -3069,7 +3080,7 @@ def _l09_receiver_checkout(repo_root: pathlib.Path, branch: str) -> tuple[str, s
     branch_rc, symbolic, _ = _git_stdout(repo_root, ["symbolic-ref", "--quiet", "HEAD"])
     fields = _l09_receiver_commit(repo_root, "HEAD")
     if not github_actions_active():
-        required_fields = 3 if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH else 4
+        required_fields = 3 if branch in _L09_SINGLE_PARENT_BRANCHES else 4
         if (branch_rc, symbolic) != (0, f"refs/heads/{branch}") or len(fields) != required_fields:
             return None
         head, _, base = fields[:3]
@@ -3129,9 +3140,29 @@ def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool
     return blake2b(context.replace(assignment, neutral), digest_size=32).hexdigest() == digest
 
 
+def _l09_synthetic_governance_matches(repo_root: pathlib.Path, fields: list[str]) -> bool:
+    if (len(fields) != 3 or fields[2] != _L09_SYNTHETIC_BASE
+        or _l09_receiver_commit(repo_root, _L09_SYNTHETIC_BASE)[:2] != [_L09_SYNTHETIC_BASE, _L09_SYNTHETIC_BASE_TREE]):
+        return False
+    delta = _l09_receiver_delta(repo_root, _L09_SYNTHETIC_BASE, fields[0])
+    if (set(delta) != L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS
+        or delta["tools/validation_scope_registry.py"] != ("M", _L09_SYNTHETIC_GOVERNANCE_REGISTRY_BLOB)
+        or delta[_G1_GOVERNANCE_CONTEXT_PATH][0] != "M"):
+        return False
+    context = subprocess.check_output(
+        ["git", "--no-replace-objects", "cat-file", "blob", delta[_G1_GOVERNANCE_CONTEXT_PATH][1]], cwd=repo_root,
+    )
+    digest = _L09_SYNTHETIC_GOVERNANCE_CONTEXT_BLAKE2B
+    assignment = f'\n_L09_SYNTHETIC_GOVERNANCE_CONTEXT_BLAKE2B = "{digest}"\n'.encode("ascii")
+    if context.count(assignment) != 1:
+        return False
+    neutral = assignment.replace(digest.encode("ascii"), b"0" * 64)
+    return blake2b(context.replace(assignment, neutral), digest_size=32).hexdigest() == digest
+
+
 def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool:
-    """Admit the reviewed Windows prerequisite or forward integration of the receiver."""
-    from tools.validation_scope_registry import L09_TREASURY_RECEIVER_POSTIMAGES
+    """Admit an exact reviewed L09 governance or product checkout."""
+    from tools.validation_scope_registry import L09_SYNTHETIC_HANDOFF_POSTIMAGES, L09_TREASURY_RECEIVER_POSTIMAGES
 
     if branch not in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
         return False
@@ -3142,10 +3173,21 @@ def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool
         base, head, tested = checkout
         head_fields = _l09_receiver_commit(repo_root, head)
         tested_fields = _l09_receiver_commit(repo_root, tested)
-        required_fields = 3 if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH else 4
+        required_fields = 3 if branch in _L09_SINGLE_PARENT_BRANCHES else 4
         if len(head_fields) != required_fields or head_fields[1] != tested_fields[1]:
             return False
-        if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH:
+        if branch == L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH:
+            if base != _L09_SYNTHETIC_BASE or not _l09_synthetic_governance_matches(repo_root, head_fields):
+                return False
+        elif branch == L09_SYNTHETIC_HANDOFF_BRANCH:
+            approved_base = _l09_receiver_commit(repo_root, base)
+            if head_fields[2] != base or len(approved_base) != 4 or approved_base[2] != _L09_SYNTHETIC_BASE:
+                return False
+            governance = _l09_receiver_commit(repo_root, approved_base[3])
+            if (not _l09_synthetic_governance_matches(repo_root, governance) or approved_base[1] != governance[1]
+                or _l09_receiver_delta(repo_root, base, tested) != L09_SYNTHETIC_HANDOFF_POSTIMAGES):
+                return False
+        elif branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH:
             if base != L09_TREASURY_RECEIVER_GOVERNANCE_BASE or not _l09_receiver_governance_matches(repo_root, head):
                 return False
         else:
@@ -3161,6 +3203,9 @@ def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool
                 or _l09_receiver_delta(repo_root, base, tested) != L09_TREASURY_RECEIVER_POSTIMAGES):
                 return False
         delta = _l09_receiver_delta(repo_root, base, tested)
+        if branch == L09_SYNTHETIC_HANDOFF_BRANCH:
+            # An exact product delta needs the sealed policy on disk as well.
+            delta.update(_l09_receiver_delta(repo_root, _L09_SYNTHETIC_BASE, base))
         paths = sorted(delta)
         if any((repo_root / path).is_symlink() for path in paths):
             return False
