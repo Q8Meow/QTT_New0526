@@ -248,88 +248,13 @@ G1_TREASURY_VALIDATION_GOVERNANCE_PATHS = frozenset(
 )
 L09_TREASURY_RECEIVER_BRANCH = "codex/l09-treasury-receiver"
 L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH = "codex/l09-treasury-receiver-governance"
-L09_TREASURY_RECEIVER_GOVERNANCE_BASE = "9c1ffa86f6637ca4e2fc57eaa7feedbc50693e72"
-_L09_RECEIVER_PUBLISHED_GOVERNANCE_HEAD = "3f43a859a18e86225667d91547f34ddc2c0eb640"
-_L09_RECEIVER_PUBLISHED_GOVERNANCE_TREE = "5ca51c34033acb2da7a856c7175b49db5420d07c"
+L09_TREASURY_RECEIVER_GOVERNANCE_BASE = "1f650706771b55e8b934fae3ac29e30c02f2c8fe"
 L09_TREASURY_RECEIVER_SCOPE_BRANCHES = frozenset(
     {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH}
 )
-_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "712ff53eb5b5df18dbad401d527822323b1e99a9102caa46a4ee2899ac4c8338"
+_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "635c234c9bfd5b490bd39a68c80db33d7f67d81af39ccc85b1c6c9582de32bdb"
 _L09_RECEIVER_GOVERNANCE_POSTIMAGES = {
-    "src/qtt/memory/pr168_mem1/builder.py": ("M", "11254c7ce1678cd9e7b4a695306e494d71706ce2"),
-    "src/qtt/optimization/pr168_qopt1/builder.py": ("M", "29beb252c5876468863e4b18cef040e6596497b6"),
-    "src/qtt/optimization/pr168_qopt1/models.py": ("M", "159ee172de4680b40301da48a7365e9ec8ac1cb6"),
-    "src/qtt/optimization/pr168_qopt1/validator.py": ("M", "44a1cf01db7d448260b0d433781248c4f80ae9e0"),
-    "src/qtt/paper/pr168_vs2/builder.py": ("M", "b6cabfc78e947592c90c5753135f1d8d7229778a"),
-    "src/qtt/ranking/pr168_rank4/builder.py": ("M", "9cb85aa613c1fe72173b1534941418f4740fd11f"),
-    "src/qtt/ranking/pr168_rank4/models.py": ("M", "efd193388cc871bd3cdde6ab7d52a11e98ed8f63"),
-    "src/qtt/ranking/pr168_rank4/validator.py": ("M", "0389a45fde087b878ed13dcf3b3604e960fb8187"),
-    "src/qtt/source_evidence/connector_semantic_consumer/ledger.py": ("M", "4b960f1d4a84045be5f197f689c1bf587609800d"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5d_executability/models.py": ("M", "f20908517f8959288f303568d733cd1175ee6911"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5d_executability/runner.py": ("M", "60197909b331af57bece82a351cc6949484411bf"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5d_executability/validator.py": ("M", "a1fc7df70550d93e1ae30d3ed58b80d404d1e920"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5d_r1_unlock/models.py": ("M", "e4ce40bdc18e8228fea333bb7721fcaa735ee77f"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5d_r1_unlock/runner.py": ("M", "65f6116546e66df2ac8ef44d091e81f9ab617d43"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5d_r1_unlock/validator.py": ("M", "ccaeaa034fd96745daffc410d7bba038cc04dc2d"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5e_stack_generator/models.py": ("M", "506953b5abf628b0d49502fe67f6adddb167ceb4"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5e_stack_generator/runner.py": ("M", "d7d03e37e2feacec5cdee38ee9385b4f1288a67c"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5e_stack_generator/validator.py": ("M", "82c60b2a5e0c07127f2fcc730e326c2f4fe4716c"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5f_dynamic_targets/models.py": ("M", "c4e897d7fe4330ec16a4f3e4f771923537053f2a"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5f_dynamic_targets/runner.py": ("M", "5ba3a03b891eaf9f2e799ad2304a9fcd9515d1ce"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5f_dynamic_targets/validator.py": ("M", "f41e68542db20620ab441daa4b980cf738a03f50"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5g_trade_plan_sim/models.py": ("M", "59fcaefa16946da0b60a7d241e80e5651f6b7bb3"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5g_trade_plan_sim/runner.py": ("M", "c8b2dd113265b3c7bfb4daa9e29f95819df3854f"),
-    "src/qtt/stage1_prediction_markets/pr168_rp5g_trade_plan_sim/validator.py": ("M", "858bdcf190740af0e78bdf82b567239bac1915bb"),
-    "src/qtt/stage1_prediction_markets/pr168_vs1_trading_intelligence/models.py": ("M", "a9a07a1825caa5ae82db218b2c16e583035a9b32"),
-    "tests/fail_closed/test_run_validation_gates.py": ("M", "efe780f95218da09fce148589b66939c5ff8a963"),
-    "tests/pr168_rank/test_input_consumption.py": ("M", "3c1cace04b6cd03c40e697dff1a207fa8f18d498"),
-    "tests/pr168_rp5a/test_no_validation_scope_removal.py": ("M", "8099733a340b3b0428d3053388688a9eba7074fc"),
-    "tests/pr168_rp5e/conftest.py": ("M", "a38c0e558050bf7ee948ac7f715ecd5ca2b316d1"),
-    "tests/pr168_rp5e/test_ephemeral_use_dump.py": ("M", "334e8a7a39b9d7dc5db2498f136ec2441e291f62"),
-    "tests/pr168_rp5e/test_no_mutation_no_sha_no_live.py": ("M", "f8cff404095935a6af37fda90067864df15e584c"),
-    "tests/pr168_rp5e/test_validation.py": ("M", "6f397d4f148561c2b8782e6744bc928350b02d51"),
-    "tools/build_pr168_rank3.py": ("M", "ad72f6d95fa8fff9a78aff147a20c7abd9d2ebae"),
-    "tools/build_pr168_rank_evidence_backed_ranking.py": ("M", "4ae0303258aebb08fac43dac1f67689e135d4de6"),
-    "tools/build_pr168_rp3.py": ("M", "3da26f21f24eed18c7cab79f4d9c7df242fbf39a"),
-    "tools/build_pr168_rp5a_legacy_semantic_audit.py": ("M", "713fe79a4b96830d188b818b02a727ab150b7e47"),
-    "tools/build_pr168_rp5b_active_registry_safe_cleanup.py": ("M", "683328a5f4e92181499b9fd2e318b49df17326df"),
-    "tools/changed_area_validation_router.py": ("M", "0a26032e78475a1d4894c718c1dc5bfde9e98479"),
-    "tools/pr168_map3_report_writer.py": ("M", "a22a86105c421289be963ab52e020703109f9a4d"),
-    "tools/pr168_rank3_report_writer.py": ("M", "cd04aaa62e9cd1fb541eccf1e3b7ee9e996281d4"),
-    "tools/pr168_rank3_rp3_loader.py": ("M", "884dc49bcf5d539be7db46219c4dfc5fe98aabe9"),
-    "tools/pr168_rank_compute_kernel.py": ("M", "3f66e3a041e7cc89f31f4a8f5e817a159661c26f"),
-    "tools/pr168_rank_input_loader.py": ("M", "e22fac0032032573e71017f4c95594927bd73eb7"),
-    "tools/pr168_rank_report_writer.py": ("M", "44061b1ad47c62e87de2acb30ac401c0a8a9f2a5"),
-    "tools/pr168_rank_validator.py": ("M", "4307cd2bc9d1014ea838a6f6ab0ae272dfda6df3"),
-    "tools/pr168_rp2_reports.py": ("M", "368058d06b3905d6c38b8701d36fe0bff0f12e5d"),
-    "tools/pr168_rp3_report_writer.py": ("M", "fdb702ee1f4b175f376518ec04ed8f58c0772224"),
-    "tools/pr168_rp3_validator.py": ("M", "a30eda65994b1a8aff369991d15a90ff5bb1ae61"),
-    "tools/pr168_rp5a_report_writer.py": ("M", "f78a8cd9c84c0952f348df2f7309d09304fa2771"),
-    "tools/pr168_rp5a_validator.py": ("M", "b4c2bb4eebc661a37c04bdf0dae638d7d43c4166"),
-    "tools/pr168_rp5b_report_writer.py": ("M", "e8309f225079792bb59a17bde3cbde3d926c5625"),
-    "tools/pr168_rp5b_rp5a_loader.py": ("M", "905744b652a76b80e645ad2bdd875fb0e6a3dda3"),
-    "tools/pr168_rp5b_validator.py": ("M", "78d4b2c8e89dbb6ef1d5ea1df249a95c6de7841c"),
-    "tools/run_validation_gates.py": ("M", "830664af6843fe2e364cfafee7121dad449041a0"),
-    "tools/validate_atomicrows_exact_row_authority_classifier_bridge.py": ("M", "911ccc1900b8c808e25d2786d956273094ac675a"),
-    "tools/validate_atomicrows_exact_row_expansion_manifest.py": ("M", "0aec95b441400543c227f1348107ccefb5cc3e70"),
-    "tools/validate_atomicrows_exact_row_generator_dry_run_manifest.py": ("M", "2f00e8c2751e4af8a6196299957fcbdd0e67440c"),
-    "tools/validate_atomicrows_parameter_stack_completeness_gate.py": ("M", "008c082dd54cda92a3d05809479fd9e250882dc9"),
-    "tools/validate_atomicrows_repair_chain_grand_debug_logic_audit_manifest.py": ("M", "99de39d8d684946de828d8818fe5093fdc9c72e2"),
-    "tools/validate_edge_parameter_stack_selection_packet.py": ("M", "aa7ea742fb4e75e189e4d4f989bbfa72c2037a77"),
-    "tools/validate_idempotence_runtime_containment.py": ("M", "9fc44048ed5ad797aa0cd9ec28be14ed839b9e8f"),
-    "tools/validate_owner_quantum_priority_policy_registry.py": ("M", "886b61a12833f54110c2f150d8fe8d06fc32f849"),
-    "tools/validate_parameter_algorithm_scoring_policy_registry.py": ("M", "2f82522353948635b0b5fc43f2b38c567bfcfdec"),
-    "tools/validate_parameter_stack_scoring_and_ranking_gate.py": ("M", "4ec863d49fd728dd55887e7a02f018cabc242557"),
-    "tools/validate_pr168_rank_input_consumption.py": ("M", "976c9639f39b47c249728ebc03aec98035b28ad9"),
-    "tools/validate_pr168_rp3.py": ("M", "81919fef28396d7a48b0f4fad8984f94c95805b3"),
-    "tools/validate_pr168_rp5a_legacy_semantic_audit.py": ("M", "483e2c935db46601a290f3ac73097929f472a15d"),
-    "tools/validate_pr168_rp5b_active_registry_safe_cleanup.py": ("M", "a2106fc0df9eee85b34ae1e3307102b3ed9ac54d"),
-    "tools/validate_pr169_val1.py": ("M", "3c2192543a7b8ea993789ea76290cbeab055ea0e"),
-    "tools/validate_qtt_trade_context_packet.py": ("M", "ec3cb2386993ba4f40954278c73882913b315cee"),
-    "tools/validate_quantum_applicability_classification_registry.py": ("M", "7ed1ad16ce63cccdcf2a231a43b651b7edacdf01"),
-    "tools/validate_quantum_classical_optimizer_arbitration_gate.py": ("M", "eef5ba1264cde04b871e46561f4b20dc0213d5e3"),
-    "tools/validation_reliability.py": ("M", "e884628bc35af3b114ec73b7c751a3a14b02431a"),
-    "tools/validation_scope_registry.py": ("M", "94c37d2fdbc8d93aa1fff89d432ec2d366f5e5ea"),
+    "tools/validation_scope_registry.py": ("M", "ce491ddf349d0106dccd4f04569a7a49ab2bae42"),
 }
 L09_TREASURY_RECEIVER_GOVERNANCE_PATHS = frozenset(
     {_G1_GOVERNANCE_CONTEXT_PATH, *_L09_RECEIVER_GOVERNANCE_POSTIMAGES}
@@ -3137,11 +3062,7 @@ def _l09_receiver_checkout(repo_root: pathlib.Path, branch: str) -> tuple[str, s
     if not github_actions_active():
         if (branch_rc, symbolic) == (0, f"refs/heads/{branch}") and len(fields) == 3:
             head, _, parent = fields
-            base = (
-                L09_TREASURY_RECEIVER_GOVERNANCE_BASE
-                if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH else parent
-            )
-            return base, head, head
+            return parent, head, head
         return None
 
     pull_ref = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", os.getenv("GITHUB_REF", ""))
@@ -3179,12 +3100,8 @@ def _l09_receiver_delta(repo_root: pathlib.Path, base: str, head: str) -> dict[s
 
 def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool:
     fields = _l09_receiver_commit(repo_root, head)
-    published = _L09_RECEIVER_PUBLISHED_GOVERNANCE_HEAD
-    if len(fields) != 3 or fields[2] != published:
-        return False
     protected_base = L09_TREASURY_RECEIVER_GOVERNANCE_BASE
-    published_identity = [published, _L09_RECEIVER_PUBLISHED_GOVERNANCE_TREE, protected_base]
-    if _l09_receiver_commit(repo_root, published) != published_identity:
+    if len(fields) != 3 or fields[2] != protected_base:
         return False
     delta = _l09_receiver_delta(repo_root, protected_base, head)
     if (set(delta) != L09_TREASURY_RECEIVER_GOVERNANCE_PATHS
@@ -3203,7 +3120,7 @@ def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool
 
 
 def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool:
-    """Admit the exact governance repair or the eight reviewed receiver postimages."""
+    """Admit the exact inventory enrollment or the reviewed receiver and its audit report."""
     from tools.validation_scope_registry import L09_TREASURY_RECEIVER_POSTIMAGES
 
     if branch not in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:

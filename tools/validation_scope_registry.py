@@ -51,6 +51,9 @@ G1_TREASURY_NO_LLM_QUALIFICATION_ALLOWED_EXACT_PATHS = frozenset(
 )
 
 L09_TREASURY_RECEIVER_POSTIMAGES = {
+    "docs/master_plan/generated/PR152_GrandGlobalDebugLogicalConsistencyAuditEntireQTTRepo.report.json": (
+        "M", "1e013bec4a0913cebe5d2dbd7f697657649a051f",
+    ),
     "src/qtt/service/owner_source_use.py": ("M", "f0168b5d6cde951e529c440ff5ce29b334a131c4"),
     "src/qtt/service/treasury_public_input.py": ("A", "6d108588701184b9036d4c78e2bcfdfd1bd76b8a"),
     "src/qtt/service/treasury_receiver.py": ("A", "b28daf1e1d654f33562df4331c3f52816fed5477"),
