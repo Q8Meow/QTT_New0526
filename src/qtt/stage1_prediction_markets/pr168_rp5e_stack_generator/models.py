@@ -334,7 +334,7 @@ def stable_json(payload: Any, *, compact: bool = False) -> str:
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(stable_json(payload), encoding="utf-8")
+    path.write_text(stable_json(payload), encoding="utf-8", newline="\n")
 
 
 def read_json(path: Path) -> Any:
@@ -410,17 +410,20 @@ def with_common(
     return out
 
 
-def write_jsonl(path: Path, rows: Iterable[dict[str, Any]], *, schema_version_name: str) -> None:
+def write_jsonl(
+    path: Path, rows: Iterable[dict[str, Any]], *, schema_version_name: str, logical_path: Path | None = None,
+) -> None:
     materialized = list(rows)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(stable_json(row, compact=True) for row in materialized), encoding="utf-8")
+    path.write_text("".join(stable_json(row, compact=True) for row in materialized), encoding="utf-8", newline="\n")
+    reference = rel_ref(path if logical_path is None else logical_path)
     manifest = with_common(
         {
             "manifest_id": f"{path.stem.upper()}_MANIFEST",
-            "physical_filename": rel_ref(path),
+            "physical_filename": reference,
             "schema_version_name": schema_version_name,
             "row_count": len(materialized),
-            "shard_file_path": rel_ref(path),
+            "shard_file_path": reference,
             "generated_surface_authority_class": "RP5E_GENERATED_STACK_PREVIEW_ARTIFACT_NOT_SOURCE_TRUTH",
         },
         row_id=f"{path.stem.upper()}_MANIFEST",

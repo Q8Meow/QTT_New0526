@@ -200,6 +200,22 @@ PR169_AGENT_ORCH1_DETERMINISTIC_SCRIPT_NAMES = frozenset(
         "validate_pr169_agent_orch1.py",
     }
 )
+_RANK_RECEIPT_SCRIPTS = frozenset({
+    "build_pr168_rank_evidence_backed_ranking.py", "validate_pr168_rank_input_consumption.py",
+})
+_LEGACY_GENERATED_SCRIPTS = frozenset({
+    "build_pr168_rp3.py", "validate_pr168_rp3.py", "build_pr168_rank3.py",
+    "build_pr168_rp5a_legacy_semantic_audit.py", "validate_pr168_rp5a_legacy_semantic_audit.py",
+    "build_pr168_rp5b_active_registry_safe_cleanup.py", "validate_pr168_rp5b_active_registry_safe_cleanup.py",
+    "build_pr168_rp5d_replay_paper_executability_tiers.py", "validate_pr168_rp5d_replay_paper_executability_tiers.py",
+    "build_pr168_rp5e_stack_gen.py", "validate_pr168_rp5e_stack_gen.py",
+    "build_pr168_rp5d_r1_exec_now_unlock.py", "validate_pr168_rp5d_r1_exec_now_unlock.py",
+    "build_pr168_rp5f_dynamic_targets.py", "validate_pr168_rp5f_dynamic_targets.py",
+    "build_pr168_rp5g_trade_plan_sim.py", "validate_pr168_rp5g_trade_plan_sim.py",
+    "build_pr168_rank4_advisory_ranking.py", "validate_pr168_rank4_advisory_ranking.py",
+    "build_pr168_qopt1_batch_optimization.py", "validate_pr168_qopt1_batch_optimization.py",
+    "build_pr168_vs2_paper_intent_candidates.py", "build_pr168_mem1_condition_scoped_memory.py",
+})
 OWNER_VALIDATION_READ_ONLY_UPSTREAM_BUILDER_SCRIPT_NAMES = frozenset(
     {
         "build_pr168_rp5c_immutable_qku_formula_library.py",
@@ -4452,10 +4468,13 @@ def build_validation_commands(
             "--timeout-ms",
             "3600000",
         ],
+        [
+            sys.executable,
+            _path("tools", "validate_pr168_rank_input_consumption.py"),
+        ],
         *[
             [sys.executable, _path("tools", f"validate_pr168_rank_{name}.py")]
             for name in (
-                "input_consumption",
                 "no_fake_ranking",
                 "score_math",
                 "binary_prediction_market_pnl",
@@ -7116,6 +7135,44 @@ def _filter_foreign_branch_guarded_builders_for_owner_validation(
     return kept
 
 
+def _has_read_only_predecessor_builder(commands: Sequence[Sequence[str]]) -> bool:
+    return any(_command_script_name(command) in OWNER_VALIDATION_READ_ONLY_UPSTREAM_BUILDER_SCRIPT_NAMES
+               for command in commands)
+
+
+def _validation_destination_argv(script_name: str, validation_dir: Path) -> tuple[str, ...]:
+    if script_name in _RANK_RECEIPT_SCRIPTS:
+        return "--read-receipt-root", str(validation_dir / "master_plan_generated" / "pr168_rank")
+    if script_name in _LEGACY_GENERATED_SCRIPTS:
+        return "--validation-generated-root", str(validation_dir / "legacy-generated")
+    return ()
+
+
+def _with_validation_destinations(
+    commands: Sequence[Sequence[str]],
+    validation_dir: pathlib.Path,
+    *,
+    branch: str,
+    full_validation_route: bool,
+    read_only_predecessor_omitted: bool,
+) -> list[list[str]]:
+    from tools.ci_branch_context import L09_TREASURY_RECEIVER_SCOPE_BRANCHES, is_owner_authorized_validation_branch
+
+    scripts = [_command_script_name(command) for command in commands]
+    selected = set(scripts)
+    owned_scripts = set()
+    if _RANK_RECEIPT_SCRIPTS <= selected:
+        owned_scripts.update(_RANK_RECEIPT_SCRIPTS)
+    if (full_validation_route and read_only_predecessor_omitted
+            and branch in L09_TREASURY_RECEIVER_SCOPE_BRANCHES and is_owner_authorized_validation_branch(branch)
+            and _LEGACY_GENERATED_SCRIPTS <= selected):
+        owned_scripts.update(_LEGACY_GENERATED_SCRIPTS)
+    return [
+        [*command, *_validation_destination_argv(script, validation_dir)] if script in owned_scripts else list(command)
+        for command, script in zip(commands, scripts, strict=True)
+    ]
+
+
 def _rp5d_r1_local_branch_scope_active(
     *,
     repo_root: pathlib.Path,
@@ -7863,12 +7920,14 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
                         print(failure, file=sys.stderr, flush=True)
                     return 2
 
+                had_predecessor = _has_read_only_predecessor_builder(commands)
                 commands = (
                     _filter_foreign_branch_guarded_builders_for_owner_validation(
                         commands,
                         branch=branch_context.branch,
                     )
                 )
+                read_only_predecessor_omitted = had_predecessor and not _has_read_only_predecessor_builder(commands)
                 if _ACTIVE_SEMANTIC_CHANGED_PATHS is None:
                     effective_changed_files = tuple(args.changed_file)
                 elif args.changed_file:
@@ -8075,6 +8134,11 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
                         for failure in selected_command_failures:
                             print(failure, file=sys.stderr, flush=True)
                         return 2
+                commands = _with_validation_destinations(
+                    commands, pathlib.Path(temp_dir), branch=branch_context.branch,
+                    full_validation_route=full_validation_route,
+                    read_only_predecessor_omitted=read_only_predecessor_omitted,
+                )
                 if args.hosted_qku_partition:
                     logical_count = len(commands)
                     if full_validation_route:

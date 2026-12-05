@@ -12,6 +12,7 @@ from tools.pr168_rank3_config import GENERATED_ROOT, REPO_ROOT
 from tools.pr168_rp3_config import REPORT_ALIASES as RP3_REPORT_ALIASES
 from tools.pr168_rp3_config import ROW_SHARDS as RP3_ROW_SHARDS
 from tools.pr168_rp3_config import SHARD_ROOT as RP3_SHARD_ROOT
+from tools.validation_reliability import current_generated_path
 
 
 @dataclass(frozen=True)
@@ -39,8 +40,9 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 def load_inputs() -> RP3Inputs:
     reports: dict[str, dict[str, Any]] = {}
     for logical_id, filename in RP3_REPORT_ALIASES.items():
-        path = GENERATED_ROOT / filename
-        if path.exists():
+        logical_path = GENERATED_ROOT / filename
+        path = current_generated_path(logical_path)
+        if path != logical_path or path.exists():
             reports[logical_id] = read_json(path)
 
     rows: dict[str, list[dict[str, Any]]] = {}

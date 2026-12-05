@@ -9,6 +9,8 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable
 
+from tools.validation_reliability import GeneratedArtifacts, current_generated_path
+
 from .models import (
     AUTHORITY_BOUNDARY_REF,
     BASELINE_MAIN_HEAD,
@@ -123,7 +125,7 @@ OBJECTIVE_COMPONENTS = (
 
 
 def _repo_path(ref: str, repo_root: Path) -> Path:
-    return repo_root / ref
+    return current_generated_path(repo_root / ref)
 
 
 def _row_count(path: Path) -> int:
@@ -3059,8 +3061,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", default=str(REPO_ROOT))
     parser.add_argument("--out-dir", default=str(GENERATED_DIR))
     parser.add_argument("--timeout-ms", type=int, default=3600000)
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    result = run_layer(repo_root=args.repo_root, out_dir=args.out_dir, timeout_ms=args.timeout_ms)
+    inputs = GeneratedArtifacts(Path(args.repo_root), args.validation_generated_root, fresh_families=("rp5d", "rp5e"))
+    with inputs.activate():
+        result = run_layer(repo_root=args.repo_root, out_dir=args.out_dir, timeout_ms=args.timeout_ms)
     print(result)
     return 0
 

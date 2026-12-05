@@ -1,5 +1,6 @@
 import copy
 from collections import Counter
+import json
 from pathlib import Path
 
 from tests.pr168_rp5a._helpers import load_report
@@ -19,7 +20,7 @@ from tools.pr168_rp5a_config import report_path
 from tools.validation_scope_registry import ST12A_BRANCH
 
 
-def test_no_validation_scope_removal(monkeypatch) -> None:
+def test_no_validation_scope_removal(monkeypatch, tmp_path) -> None:
     report = load_report("PR168_RP5A_NoDeletionProof.report.json")
     final_summary = load_report("PR168_RP5A_FinalSummary.report.json")
     persisted_evidence = {
@@ -217,7 +218,9 @@ def test_no_validation_scope_removal(monkeypatch) -> None:
         preflight_dispatches.append((path, offline))
         raise _PreflightDispatchSentinel
 
+    checkpoint_path = tmp_path / "rp5a_scan_checkpoint.json"
     with monkeypatch.context() as build_dispatch_patch:
+        build_dispatch_patch.setattr(builder, "CHECKPOINT_PATH", checkpoint_path)
         build_dispatch_patch.setattr(builder, "_collect_preflight", preflight_dispatch_spy)
         try:
             builder.build_all(offline=True)
@@ -228,6 +231,10 @@ def test_no_validation_scope_removal(monkeypatch) -> None:
                 "build_all did not dispatch through preflight"
             )
     assert preflight_dispatches == [(committed_preflight_path, True)]
+    checkpoint = json.loads(checkpoint_path.read_bytes())
+    assert checkpoint["phase"] == "start"
+    assert checkpoint["offline"] is True
+    assert checkpoint["quick_selftest"] is False
 
     live_evidence = _validation_scope_delta()
     branch = current_branch_context(repo_root).branch

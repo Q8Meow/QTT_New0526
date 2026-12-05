@@ -417,18 +417,22 @@ def _final_summary_count_failures(
 
 
 def _failures() -> list[str]:
+    from tools.validation_reliability import current_generated_path
+
     failures: list[str] = []
     for name in REPORT_NAMES:
-        if not report_path(name).is_file():
+        if not current_generated_path(report_path(name), require_current=False).is_file():
             failures.append(f"MISSING_REPORT:{name}")
     for key in ROW_SHARDS:
         path = shard_path(key)
         manifest = manifest_path_for_shard(path)
-        if not path.is_file():
+        shard_exists = current_generated_path(path, require_current=False).is_file()
+        manifest_exists = current_generated_path(manifest, require_current=False).is_file()
+        if not shard_exists:
             failures.append(f"MISSING_SHARD:{generated_ref(path)}")
-        if not manifest.is_file():
+        if not manifest_exists:
             failures.append(f"MISSING_MANIFEST:{generated_ref(manifest)}")
-        if path.is_file() and manifest.is_file():
+        if shard_exists and manifest_exists:
             rows = read_jsonl(path)
             payload = read_json(manifest)
             if payload.get("row_count") != len(rows):

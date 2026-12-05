@@ -638,18 +638,18 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(stable_json(payload), encoding="utf-8")
+    path.write_text(stable_json(payload), encoding="utf-8", newline="\n")
 
 
 def write_text(path: Path, payload: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(payload, encoding="utf-8")
+    path.write_text(payload, encoding="utf-8", newline="\n")
 
 
 def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
     rows_tuple = tuple(rows)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(stable_json(row, compact=True) for row in rows_tuple), encoding="utf-8")
+    path.write_text("".join(stable_json(row, compact=True) for row in rows_tuple), encoding="utf-8", newline="\n")
     manifest = {
         "schema_version": REPORT_VERSION,
         "row_id": f"MANIFEST::{path.name}",

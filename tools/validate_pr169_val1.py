@@ -780,7 +780,9 @@ def _checked_hosted_command_roots(native: dict[str, object]) -> dict[str, str]:
 
 def _registered_hosted_execution_plan(phase: str, branch: str, routed):
     logical = runner.build_phase_commands(phase, _HOSTED_VALIDATION_OUTPUT, _HOSTED_PYTEST_BASETEMP)
+    had_predecessor = runner._has_read_only_predecessor_builder(logical)
     logical = runner._filter_foreign_branch_guarded_builders_for_owner_validation(logical, branch=branch)
+    read_only_predecessor_omitted = had_predecessor and not runner._has_read_only_predecessor_builder(logical)
     if routed is None:
         expected_router = {
             "routing_policy": "FULL_VALIDATION_NO_CHANGED_AREA_FILTER",
@@ -797,6 +799,10 @@ def _registered_hosted_execution_plan(phase: str, branch: str, routed):
         if not routed.full_validation_required:
             logical = runner._filter_commands_for_router_result(logical, phase=phase, router_result=routed)
     full = expected_router["full_validation_required"]
+    logical = runner._with_validation_destinations(
+        logical, _HOSTED_VALIDATION_OUTPUT, branch=branch, full_validation_route=full,
+        read_only_predecessor_omitted=read_only_predecessor_omitted,
+    )
     physical = runner.project_hosted_qku_partition(phase, logical, _HOSTED_PYTEST_BASETEMP) if full else logical
     return runner._prepare_execution_plan(physical), len(logical), expected_router
 

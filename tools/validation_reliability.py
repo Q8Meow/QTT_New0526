@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import UTC, datetime
 import codecs
@@ -2844,6 +2845,91 @@ def _local_layout_git(repo: Path, *args: str) -> bytes:
             "read-only layout custody query returned nonzero",
         )
     return result.stdout
+
+
+_VALIDATION_GENERATED_DIRECTORY = "docs/master_plan/generated/"
+_VALIDATION_GENERATED_FAMILY_PREFIXES = {
+    "rp3": (_VALIDATION_GENERATED_DIRECTORY + "PR168_RP3_FileAliases.report.json", _VALIDATION_GENERATED_DIRECTORY + "PR168_RP3_PathAudit.report.json"),
+    "rp5a": (_VALIDATION_GENERATED_DIRECTORY + "PR168_RP5A_", _VALIDATION_GENERATED_DIRECTORY + "rp5a/", ".tmp/rp5a_scan_checkpoint.json"),
+    "rp5b": (_VALIDATION_GENERATED_DIRECTORY + "PR168_RP5B_", _VALIDATION_GENERATED_DIRECTORY + "rp5b/"),
+    "rp5d": (_VALIDATION_GENERATED_DIRECTORY + "pr168_rp5d/",),
+    "rp5e": (_VALIDATION_GENERATED_DIRECTORY + "pr168_rp5e/", ".tmp/qtt_stack_runs/"),
+}
+_ACTIVE_VALIDATION_GENERATED_ARTIFACTS: ContextVar[GeneratedArtifacts | None] = ContextVar("validation_generated_artifacts", default=None)
+
+
+@contextmanager
+def _artifact_scope(artifacts: GeneratedArtifacts | None) -> Iterator[None]:
+    token = _ACTIVE_VALIDATION_GENERATED_ARTIFACTS.set(artifacts)
+    try:
+        yield
+    finally:
+        _ACTIVE_VALIDATION_GENERATED_ARTIFACTS.reset(token)
+
+
+def committed_generated_inputs() -> ContextManager[None]:
+    return _artifact_scope(None)
+
+
+class GeneratedArtifacts:
+    def __init__(self, repo_root: Path, validation_generated_root: Path | None, *, fresh_families: Iterable[str]) -> None:
+        self.repo_root = repo_root.resolve(strict=True)
+        self.output_root = validation_generated_root
+        self._prefixes = tuple(prefix for family in fresh_families for prefix in _VALIDATION_GENERATED_FAMILY_PREFIXES[family])
+        if self.output_root is not None and (
+            not self.output_root.is_absolute() or self.output_root.resolve() != self.output_root
+            or self.output_root.is_relative_to(self.repo_root) or self.repo_root.is_relative_to(self.output_root)
+        ):
+            raise ValueError("Validation artifacts require a separate absolute output root without links")
+
+    def _relative(self, logical_ref: str | Path) -> Path:
+        logical = Path(logical_ref)
+        relative = logical.relative_to(self.repo_root) if logical.is_absolute() else logical
+        if relative.anchor or ".." in relative.parts:
+            raise ValueError(f"Artifact reference leaves the repository: {logical_ref}")
+        return relative
+
+    def _is_fresh(self, relative: Path) -> bool:
+        ref = relative.as_posix()
+        return self.output_root is not None and any(
+            ref == prefix.rstrip("/") or (not prefix.endswith(".json") and ref.startswith(prefix)) for prefix in self._prefixes
+        )
+
+    def input(self, logical_ref: str | Path) -> Path:
+        path = self.output(logical_ref)
+        if self._is_fresh(self._relative(logical_ref)) and not path.exists():
+            raise FileNotFoundError(f"Current validation artifact is missing: {logical_ref}")
+        return path
+
+    def output(self, logical_ref: str | Path) -> Path:
+        relative = self._relative(logical_ref)
+        if not self._is_fresh(relative):
+            return self.repo_root / relative
+        physical = self.output_root / relative
+        if physical.resolve() != physical or (physical.is_file() and physical.stat().st_nlink > 1):
+            raise ValueError(f"Validation artifact path has a filesystem link: {relative.as_posix()}")
+        return physical
+
+    def logical_files(self, logical_directory: str | Path, pattern: str = "*") -> tuple[Path, ...]:
+        relative_dir = self._relative(logical_directory)
+        source_dir = self.repo_root / relative_dir
+        files = {path for path in source_dir.glob(pattern) if path.is_file() and not self._is_fresh(self._relative(path))}
+        if self.output_root is not None:
+            for path in (self.output_root / relative_dir).glob(pattern):
+                relative = path.relative_to(self.output_root)
+                if self._is_fresh(relative) and self.input(relative).is_file():
+                    files.add(self.repo_root / relative)
+        return tuple(sorted(files))
+
+    def activate(self) -> ContextManager[None]:
+        return _artifact_scope(self if self.output_root is not None else None)
+
+
+def current_generated_path(logical_path: Path, *, require_current: bool = True) -> Path:
+    artifacts = _ACTIVE_VALIDATION_GENERATED_ARTIFACTS.get()
+    if artifacts is None:
+        return logical_path
+    return artifacts.input(logical_path) if require_current else artifacts.output(logical_path)
 
 
 def _local_unlinked_path(path: Path) -> None:

@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from tools.validation_reliability import GeneratedArtifacts
+
 from .models import (
     BLOCKER_POLICY_REF,
     EXECUTION_AUTHORITY_REF,
@@ -18,6 +20,7 @@ from .models import (
     JSON_OUTPUTS,
     MARKDOWN_OUTPUTS,
     PR_ID,
+    REPO_ROOT,
     REPORT_OUTPUTS,
     all_artifact_filenames,
     manifest_name,
@@ -253,13 +256,14 @@ def _validation_result(generated_dir_key: str) -> dict[str, Any]:
     }
 
 
-def run_validation(_section: str | None = None, generated_dir: Path | None = None) -> dict[str, Any]:
+def run_validation(_section: str | None = None, generated_dir: Path | None = None, *, cached: bool = True) -> dict[str, Any]:
     global GENERATED_DIR
     original_generated_dir = GENERATED_DIR
     if generated_dir is not None:
         GENERATED_DIR = generated_dir.resolve()
     try:
-        return dict(_validation_result(str(GENERATED_DIR)))
+        validate = _validation_result if cached else _validation_result.__wrapped__
+        return dict(validate(str(GENERATED_DIR)))
     finally:
         GENERATED_DIR = original_generated_dir
 
@@ -269,11 +273,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--generated", default=str(GENERATED_DIR))
     parser.add_argument("--timeout-ms", type=int, default=3600000)
     parser.add_argument("section", nargs="?", default=None)
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
     requested = Path(args.generated)
     if not requested.is_absolute():
         requested = Path.cwd() / requested
-    result = run_validation(args.section, requested)
+    inputs = GeneratedArtifacts(REPO_ROOT, args.validation_generated_root, fresh_families=("rp5d", "rp5e"))
+    with inputs.activate():
+        result = run_validation(args.section, requested, cached=args.validation_generated_root is None)
     print(result)
     return 0
 

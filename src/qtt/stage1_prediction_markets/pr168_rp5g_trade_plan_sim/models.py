@@ -476,12 +476,12 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(stable_json(payload), encoding="utf-8")
+    path.write_text(stable_json(payload), encoding="utf-8", newline="\n")
 
 
 def write_text(path: Path, payload: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(payload, encoding="utf-8")
+    path.write_text(payload, encoding="utf-8", newline="\n")
 
 
 def stable_unique(values: Iterable[Any]) -> list[str]:
@@ -548,7 +548,7 @@ def with_common(
 def write_jsonl(path: Path, rows: Iterable[dict[str, Any]], *, schema_version_name: str) -> None:
     materialized = list(rows)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(stable_json(row, compact=True) for row in materialized), encoding="utf-8")
+    path.write_text("".join(stable_json(row, compact=True) for row in materialized), encoding="utf-8", newline="\n")
     manifest = with_common(
         {
             "manifest_id": f"{path.stem.upper()}_MANIFEST",

@@ -15,10 +15,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools.pr168_rank3_config import REPORT_ALIASES
 from tools.pr168_rank3_dag_orchestrator import build_all
+from tools.validation_reliability import GeneratedArtifacts
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--validation-generated-root", type=Path, help="Read contextual RP3 reports produced by this validation run.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--verify-online-docs",
@@ -35,7 +37,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    summary = build_all(verify_online_docs=bool(args.verify_online_docs))
+    artifacts = GeneratedArtifacts(REPO_ROOT, args.validation_generated_root, fresh_families=("rp3",))
+    with artifacts.activate():
+        summary = build_all(verify_online_docs=bool(args.verify_online_docs))
     print(
         json.dumps(
             {

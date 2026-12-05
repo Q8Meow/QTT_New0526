@@ -15,7 +15,14 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools.pr168_rank_binary_prediction_market_pnl import BinaryPnLInput, compute_binary_prediction_market_pnl
 from tools.pr168_rank_compute_kernel import EMPTY_ALLOWED_REPORTS, REQUIRED_RANK_REPORTS
-from tools.pr168_rank_report_writer import GENERATED_DIR, read_records, read_report
+from tools.pr168_rank_input_loader import (
+    READ_RECEIPT_REPORT,
+    READ_RECEIPT_TARGETS,
+    REQUIRED_PR168_RP_REPORTS,
+    current_read_receipt_root,
+    read_receipt_identities,
+)
+from tools.pr168_rank_report_writer import GENERATED_DIR, base_report, no_orphan_defaults, read_records, read_report, report_bytes
 from tools.validation_scope_registry import PR168_RANK_BRANCH, is_pr_scoped_changed_path_allowed
 
 
@@ -93,6 +100,43 @@ def validate_input_consumption() -> None:
     assert_true(summary["computed_positive_count"] == 0, "PR168_RANK_POSITIVE_COUNT", "upstream positives should be zero")
     assert_true(not summary["missing_required_reports"], "PR168_RANK_MISSING_INPUTS", str(summary["missing_required_reports"]))
     assert_true(not summary["malformed_required_reports"], "PR168_RANK_MALFORMED_INPUTS", str(summary["malformed_required_reports"]))
+
+
+def validate_current_read_receipt(repo_root: Path, receipt_root: Path) -> None:
+    repo_root = repo_root.resolve()
+    receipt_path = current_read_receipt_root(repo_root, receipt_root) / GENERATED_DIR / READ_RECEIPT_REPORT
+    assert_true(receipt_path.is_file(), "PR168_RANK_CURRENT_READ_RECEIPT_MISSING", str(receipt_path))
+    records = []
+    for identity in read_receipt_identities(REQUIRED_PR168_RP_REPORTS):
+        if identity["receipt_id"].startswith("READ::"):
+            target = repo_root / identity["target"]
+            present = target.is_file()
+            assert_true(
+                target.resolve() == target and (present or (identity["target"] in READ_RECEIPT_TARGETS and not target.exists())),
+                "PR168_RANK_CURRENT_READ_RECEIPT_TARGET_INVALID", identity["target"],
+            )
+            identity.update(read_status="FOUND" if present else "MISSING_GAP_ROUTED", length_bytes=target.stat().st_size if present else 0)
+        records.append(no_orphan_defaults(identity, READ_RECEIPT_REPORT))
+
+    input_summary = read_records(repo_root, "PR168_RANK_PR168RPInputResultSummary.report.json")[0]
+    expected = base_report(
+        Path(READ_RECEIPT_REPORT).stem.upper(),
+        records,
+        {
+            "input_decision": input_summary["decision"],
+            "input_computed_negative_count": input_summary["computed_negative_count"],
+            "input_pretrade_candidate_count": input_summary["pretrade_candidate_count"],
+            "record_count": len(records),
+            "sharded_flag": False,
+        },
+        consumer="RankingAgent",
+        downstream_route=READ_RECEIPT_REPORT,
+    )
+    assert_true(
+        receipt_path.read_bytes() == report_bytes(expected),
+        "PR168_RANK_CURRENT_READ_RECEIPT_MISMATCH",
+        "Receipt differs from current ordered input identities, byte lengths, or provenance",
+    )
 
 
 def validate_no_fake_ranking() -> None:
@@ -380,7 +424,7 @@ VALIDATORS: dict[str, Callable[[], None]] = {
 }
 
 
-def run_validation(mode: str) -> None:
+def run_validation(mode: str, *, read_receipt_root: Path | None = None) -> None:
     key = mode
     if key.startswith("validate_pr168_rank_"):
         key = key.removeprefix("validate_pr168_rank_")
@@ -388,6 +432,8 @@ def run_validation(mode: str) -> None:
         key = key[:-3]
     validator = VALIDATORS.get(key, validate_generic)
     validator()
+    if read_receipt_root is not None:
+        validate_current_read_receipt(REPO_ROOT, read_receipt_root)
     print(f"PR168_RANK_VALIDATION_OK {key}")
 
 

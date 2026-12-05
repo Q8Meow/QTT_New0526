@@ -62,6 +62,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.pr168_rp5c_library_reader import load_library, resolve_stage_agent_universe  # noqa: E402
+from tools.validation_reliability import GeneratedArtifacts
 
 ROLE_TO_AGENT = {
     "signal_probability": "StackGeneratorAgent",
@@ -92,10 +93,6 @@ FUTURE_HANDOFFS = (
     ("PR168-RP5D-R1", "to_unlock.report.json", "executable-now unlock sprint"),
     ("POSTLAUNCH-RE", "re_handoff.report.json", "future clean-room post-launch reverse-engineering handoff"),
 )
-
-
-def _repo_path(ref: str) -> Path:
-    return REPO_ROOT / ref
 
 
 def _row_count(path: Path) -> int:
@@ -145,14 +142,18 @@ def _required_refs() -> list[str]:
     )
 
 
-def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+def build_reading_rows(
+    artifacts: GeneratedArtifacts | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    if artifacts is None:
+        artifacts = validation_artifacts(None)
     read_rows: list[dict[str, Any]] = []
     consumption_rows: list[dict[str, Any]] = []
     missing_optional: list[dict[str, Any]] = []
     xwalk_rows: list[dict[str, Any]] = []
     refs = _required_refs()
     for index, ref in enumerate(refs, start=1):
-        path = _repo_path(ref)
+        path = artifacts.input(ref)
         exists = path.is_file()
         if exists:
             path.read_text(encoding="utf-8", errors="replace")
@@ -196,7 +197,7 @@ def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], li
             )
         )
     for index, ref in enumerate(CROSSWALK_OPTIONAL_FILES, start=1):
-        path = _repo_path(ref)
+        path = artifacts.input(ref)
         exists = path.is_file()
         row = with_common(
             {
@@ -231,7 +232,7 @@ def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], li
                     downstream_refs=[generated_ref("xwalk_cons.jsonl")],
                 )
             )
-    rp5d_report = read_json(_repo_path("docs/master_plan/generated/pr168_rp5d/rp5d_run_receipt.report.json"))
+    rp5d_report = read_json(artifacts.input("docs/master_plan/generated/pr168_rp5d/rp5d_run_receipt.report.json"))
     for field in (
         "universal_coverage_row_count",
         "computability_materialization_row_count",
@@ -390,19 +391,19 @@ def build_templates() -> list[dict[str, Any]]:
     return rows
 
 
-def _load_rp5d_inputs() -> dict[str, Any]:
-    base = REPO_ROOT / "docs" / "master_plan" / "generated" / "pr168_rp5d"
+def _load_rp5d_inputs(artifacts: GeneratedArtifacts) -> dict[str, Any]:
+    base = Path("docs/master_plan/generated/pr168_rp5d")
     queue_rows: list[dict[str, Any]] = []
     for name in RP5D_QUEUE_FILES:
-        queue_rows.extend(read_jsonl(base / name))
+        queue_rows.extend(read_jsonl(artifacts.input(base / name)))
     return {
-        "run_report": read_json(base / "rp5d_run_receipt.report.json"),
-        "tiers": read_jsonl(base / "rp5d_exec_tiers.jsonl"),
-        "comp": read_jsonl(base / "rp5d_comp_materialization.jsonl"),
-        "bundles": read_jsonl(base / "rp5d_contract_bundles.jsonl"),
-        "agent_resolver": read_jsonl(base / "rp5d_agent_exec_resolver.jsonl"),
+        "run_report": read_json(artifacts.input(base / "rp5d_run_receipt.report.json")),
+        "tiers": read_jsonl(artifacts.input(base / "rp5d_exec_tiers.jsonl")),
+        "comp": read_jsonl(artifacts.input(base / "rp5d_comp_materialization.jsonl")),
+        "bundles": read_jsonl(artifacts.input(base / "rp5d_contract_bundles.jsonl")),
+        "agent_resolver": read_jsonl(artifacts.input(base / "rp5d_agent_exec_resolver.jsonl")),
         "queues": queue_rows,
-        "quantum_compat": read_jsonl(base / "rp5d_quantum_compat.jsonl"),
+        "quantum_compat": read_jsonl(artifacts.input(base / "rp5d_quantum_compat.jsonl")),
     }
 
 
@@ -1749,12 +1750,18 @@ def build_temp_rows(config_dump_temp: bool, tmp_rows: list[dict[str, Any]], topk
     return eph, use_dump, manifest, fixtures, dump_rec
 
 
-def _write_temp_dir(config_dump_temp: bool, tmp_rows: list[dict[str, Any]], topk_rows: list[dict[str, Any]]) -> None:
-    tmp_dir = TMP_RUN_ROOT / RUN_ID
+def _write_temp_dir(
+    config_dump_temp: bool, tmp_rows: list[dict[str, Any]], topk_rows: list[dict[str, Any]],
+    artifacts: GeneratedArtifacts,
+) -> None:
+    logical = TMP_RUN_ROOT / RUN_ID
+    tmp_dir = artifacts.output(logical.relative_to(REPO_ROOT))
     tmp_dir.mkdir(parents=True, exist_ok=True)
     if config_dump_temp:
-        write_jsonl(tmp_dir / "previews.jsonl", tmp_rows, schema_version_name="TmpStackPreviewV1")
-        write_jsonl(tmp_dir / "topk.jsonl", topk_rows, schema_version_name="TmpTopKStackPreviewV1")
+        write_jsonl(tmp_dir / "previews.jsonl", tmp_rows, schema_version_name="TmpStackPreviewV1",
+                    logical_path=logical / "previews.jsonl")
+        write_jsonl(tmp_dir / "topk.jsonl", topk_rows, schema_version_name="TmpTopKStackPreviewV1",
+                    logical_path=logical / "topk.jsonl")
     write_json(
         tmp_dir / "manifest.json",
         {
@@ -1767,10 +1774,10 @@ def _write_temp_dir(config_dump_temp: bool, tmp_rows: list[dict[str, Any]], topk
     )
 
 
-def _clean_generated_dir() -> None:
-    GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+def _clean_generated_dir(output_dir: Path = GENERATED_DIR) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
     allowed = set(all_artifact_filenames())
-    for path in GENERATED_DIR.iterdir():
+    for path in output_dir.iterdir():
         if path.is_file() and path.name in allowed:
             path.unlink()
 
@@ -1990,11 +1997,20 @@ def _update_search_trace(search_rows: list[dict[str, Any]], tmp_rows: list[dict[
     return out
 
 
-def run_layer(offline: bool = True, fixture: str = "sample", max_stacks: int = 1000, dump_temp: bool = False) -> dict[str, Any]:
-    _clean_generated_dir()
-    rp5d = _load_rp5d_inputs()
+def validation_artifacts(validation_generated_root: Path | None) -> GeneratedArtifacts:
+    return GeneratedArtifacts(REPO_ROOT, validation_generated_root, fresh_families=("rp3", "rp5a", "rp5b", "rp5d", "rp5e"))
+
+
+def run_layer(
+    offline: bool = True, fixture: str = "sample", max_stacks: int = 1000, dump_temp: bool = False,
+    *, validation_generated_root: Path | None = None,
+) -> dict[str, Any]:
+    artifacts = validation_artifacts(validation_generated_root)
+    output_dir = artifacts.output(GENERATED_DIR.relative_to(REPO_ROOT))
+    _clean_generated_dir(output_dir)
+    rp5d = _load_rp5d_inputs(artifacts)
     candidates = _candidate_rows(rp5d)
-    read_rows, in_cons_rows, miss_opt_rows, xwalk_rows = build_reading_rows()
+    read_rows, in_cons_rows, miss_opt_rows, xwalk_rows = build_reading_rows(artifacts)
     library_query_rows = _library_query_receipt_rows()
     context_rows, ctx_rule_rows = build_contexts(candidates)
     ctx_rule_rows.extend(library_query_rows)
@@ -2066,17 +2082,18 @@ def run_layer(offline: bool = True, fixture: str = "sample", max_stacks: int = 1
         upstream_refs=[generated_ref("params.jsonl")],
         downstream_refs=[generated_ref("run_receipt.report.json")],
     )
-    write_json(GENERATED_DIR / "art_reg.json", art_reg)
+    write_json(output_dir / "art_reg.json", art_reg)
 
-    _write_temp_dir(dump_temp, tmp_rows, topk_rows)
+    _write_temp_dir(dump_temp, tmp_rows, topk_rows, artifacts)
 
     for name in JSONL_OUTPUTS:
-        write_jsonl(GENERATED_DIR / name, all_rows.get(name, []), schema_version_name=schema_name(name))
+        write_jsonl(output_dir / name, all_rows.get(name, []), schema_version_name=schema_name(name),
+                    logical_path=GENERATED_DIR / name)
 
     run_report = build_run_report(all_rows, rp5d, topk_rows, tmp_rows, discard_rows)
     reports = build_reports(run_report)
     for name in REPORT_OUTPUTS:
-        write_json(GENERATED_DIR / name, reports[name])
+        write_json(output_dir / name, reports[name])
     return run_report
 
 
@@ -2086,8 +2103,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fixture", default="sample", help="Fixture profile name; sample is deterministic and offline.")
     parser.add_argument("--max-stacks", type=int, default=1000, help="Bounded maximum temporary previews to generate.")
     parser.add_argument("--dump-temp", action="store_true", help="Write untracked temp stack run preview dumps.")
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    report = run_layer(offline=bool(args.offline), fixture=args.fixture, max_stacks=args.max_stacks, dump_temp=bool(args.dump_temp))
+    report = run_layer(offline=bool(args.offline), fixture=args.fixture, max_stacks=args.max_stacks,
+                       dump_temp=bool(args.dump_temp), validation_generated_root=args.validation_generated_root)
     print(f"PR168_RP5E_RUN_OK {report['runtime_stack_preview_rows']} previews {report['retained_topk_preview_rows']} retained")
     return 0
 

@@ -29,24 +29,24 @@ class RP5EValidationError(AssertionError):
     """Raised when RP5E generated surfaces violate their contract."""
 
 
-def _generated_file_texts() -> dict[str, str]:
+def _generated_file_texts(output_dir: Path = GENERATED_DIR) -> dict[str, str]:
     return {
         path.name: path.read_text(encoding="utf-8")
-        for path in sorted(GENERATED_DIR.glob("*"), key=lambda p: p.name)
+        for path in sorted(output_dir.glob("*"), key=lambda p: p.name)
         if path.is_file()
     }
 
 
-def _row_files() -> dict[str, list[dict[str, Any]]]:
-    return {name: read_jsonl(GENERATED_DIR / name) for name in JSONL_OUTPUTS}
+def _row_files(output_dir: Path = GENERATED_DIR) -> dict[str, list[dict[str, Any]]]:
+    return {name: read_jsonl(output_dir / name) for name in JSONL_OUTPUTS}
 
 
-def _report_files() -> dict[str, dict[str, Any]]:
-    return {name: read_json(GENERATED_DIR / name) for name in (*JSON_OUTPUTS, *REPORT_OUTPUTS)}
+def _report_files(output_dir: Path = GENERATED_DIR) -> dict[str, dict[str, Any]]:
+    return {name: read_json(output_dir / name) for name in (*JSON_OUTPUTS, *REPORT_OUTPUTS)}
 
 
-def _all_generated_text() -> str:
-    return "\n".join(path.read_text(encoding="utf-8") for path in GENERATED_DIR.glob("*") if path.is_file())
+def _all_generated_text(output_dir: Path = GENERATED_DIR) -> str:
+    return "\n".join(path.read_text(encoding="utf-8") for path in output_dir.glob("*") if path.is_file())
 
 
 def _check_common_row(filename: str, index: int, row: dict[str, Any], failures: list[str]) -> None:
@@ -99,19 +99,19 @@ def _check_common_row(filename: str, index: int, row: dict[str, Any], failures: 
         failures.append(f"ROW_MISSING_VALIDATION:{filename}:{index}")
 
 
-def _failures() -> list[str]:
+def _failures(output_dir: Path = GENERATED_DIR) -> list[str]:
     failures: list[str] = []
-    if not GENERATED_DIR.is_dir():
+    if not output_dir.is_dir():
         return ["MISSING_RP5E_GENERATED_DIR"]
     expected_files = set(all_artifact_filenames())
-    actual_files = {path.name for path in GENERATED_DIR.iterdir() if path.is_file()}
+    actual_files = {path.name for path in output_dir.iterdir() if path.is_file()}
     for name in sorted(expected_files - actual_files):
         failures.append(f"MISSING_GENERATED_FILE:{name}")
     for failure in path_safety_failures(expected_files):
         failures.append(f"PATH_SAFETY:{failure}")
     for name in JSONL_OUTPUTS:
-        path = GENERATED_DIR / name
-        manifest = GENERATED_DIR / manifest_name(name)
+        path = output_dir / name
+        manifest = output_dir / manifest_name(name)
         if path.is_file() and manifest.is_file():
             rows = read_jsonl(path)
             payload = read_json(manifest)
@@ -120,8 +120,8 @@ def _failures() -> list[str]:
     if failures:
         return failures
 
-    rows = _row_files()
-    reports = _report_files()
+    rows = _row_files(output_dir)
+    reports = _report_files(output_dir)
     run = reports["run_receipt.report.json"]
     art_reg = reports["art_reg.json"]
 
@@ -338,40 +338,45 @@ def _failures() -> list[str]:
         if int(run.get(field, -1)) != 0:
             failures.append(f"RUN_REPORT_HARD_ZERO_NONZERO:{field}:{run.get(field)}")
 
-    generated_text = _all_generated_text()
+    generated_text = _all_generated_text(output_dir)
     for state in FORBIDDEN_STATE_VALUES:
         if state in generated_text:
             failures.append(f"FORBIDDEN_STATE_VALUE_FOUND:{state}")
     if "AtomicRows.bundle" + ".sha256" in generated_text:
         failures.append("ATOMICROWS_BUNDLE_SHA_REFERENCE_FOUND")
-    if list(GENERATED_DIR.glob("*.sha256")):
+    if list(output_dir.glob("*.sha256")):
         failures.append("QTT_GENERATED_SHA_FILE_FOUND")
 
     return failures
 
 
-def _assert_deterministic() -> None:
+def _assert_deterministic(output_dir: Path, validation_generated_root: Path | None) -> None:
     from .runner import run_layer
 
-    before = _generated_file_texts()
-    run_layer(offline=True, fixture="sample", max_stacks=1000, dump_temp=True)
-    middle = _generated_file_texts()
-    run_layer(offline=True, fixture="sample", max_stacks=1000, dump_temp=True)
-    after = _generated_file_texts()
+    before = _generated_file_texts(output_dir)
+    run_layer(offline=True, fixture="sample", max_stacks=1000, dump_temp=True,
+              validation_generated_root=validation_generated_root)
+    middle = _generated_file_texts(output_dir)
+    run_layer(offline=True, fixture="sample", max_stacks=1000, dump_temp=True,
+              validation_generated_root=validation_generated_root)
+    after = _generated_file_texts(output_dir)
     if before != middle or middle != after:
         raise RP5EValidationError("RP5E generated outputs are not deterministic across repeated runs")
 
 
-@lru_cache(maxsize=1)
-def _validation_result() -> dict[str, Any]:
-    failures = _failures()
+def _validate(validation_generated_root: Path | None) -> dict[str, Any]:
+    from .runner import validation_artifacts
+
+    artifacts = validation_artifacts(validation_generated_root)
+    output_dir = artifacts.input(GENERATED_DIR.relative_to(REPO_ROOT))
+    failures = _failures(output_dir)
     if failures:
         raise RP5EValidationError("; ".join(failures[:100]))
-    _assert_deterministic()
-    failures_after = _failures()
+    _assert_deterministic(output_dir, validation_generated_root)
+    failures_after = _failures(output_dir)
     if failures_after:
         raise RP5EValidationError("; ".join(failures_after[:100]))
-    run_report = read_json(GENERATED_DIR / "run_receipt.report.json")
+    run_report = read_json(output_dir / "run_receipt.report.json")
     return {
         "artifact_dir": str(GENERATED_DIR.relative_to(REPO_ROOT)).replace("\\", "/"),
         "runtime_stack_preview_rows": run_report["runtime_stack_preview_rows"],
@@ -382,15 +387,22 @@ def _validation_result() -> dict[str, Any]:
     }
 
 
-def run_validation(_section: str | None = None) -> dict[str, Any]:
-    return dict(_validation_result())
+@lru_cache(maxsize=1)
+def _validation_result() -> dict[str, Any]:
+    return _validate(None)
+
+
+def run_validation(_section: str | None = None, *, validation_generated_root: Path | None = None) -> dict[str, Any]:
+    result = _validation_result() if validation_generated_root is None else _validate(validation_generated_root)
+    return dict(result)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate PR168-RP5E stack generator artifacts.")
     parser.add_argument("section", nargs="?", default=None)
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
-    result = run_validation(args.section)
+    result = run_validation(args.section, validation_generated_root=args.validation_generated_root)
     print(result)
     return 0
 

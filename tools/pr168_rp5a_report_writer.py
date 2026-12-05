@@ -17,29 +17,35 @@ from tools.pr168_rp5a_config import (
     report_path,
     shard_path,
 )
+from tools.validation_reliability import current_generated_path
 
 
 def write_json(path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
+    path = current_generated_path(path, require_current=False)
     materialized = dict(payload)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(materialized, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     return materialized
 
 
 def read_json(path: Path) -> dict[str, Any]:
+    path = current_generated_path(path)
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    path = current_generated_path(path)
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def write_jsonl(path: Path, rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    path = current_generated_path(path, require_current=False)
     materialized = [dict(row) for row in rows]
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as handle:
@@ -66,11 +72,12 @@ def _row_ref(row: Mapping[str, Any]) -> str:
 
 def write_shard(key: str, rows: Iterable[Mapping[str, Any]], *, logical_family_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     path = shard_path(key)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    output = current_generated_path(path, require_current=False)
+    output.parent.mkdir(parents=True, exist_ok=True)
     row_count = 0
     row_refs_limited: list[str] = []
     truncated_by_row_budget = False
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
+    with output.open("w", encoding="utf-8", newline="\n") as handle:
         for row in rows:
             if row_count >= MAX_TOTAL_ROWS_PER_SHARD:
                 truncated_by_row_budget = True

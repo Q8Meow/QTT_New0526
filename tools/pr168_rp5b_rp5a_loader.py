@@ -20,14 +20,15 @@ from tools.pr168_rp5b_config import (
     rp5a_shard_path,
 )
 from tools.pr168_rp5b_report_writer import read_json, read_jsonl
+from tools.validation_reliability import committed_generated_inputs, current_generated_path
 
 
 def load_rp5a_reports() -> dict[str, dict[str, Any]]:
-    return {name: read_json(rp5a_report_path(name)) for name in RP5A_REQUIRED_REPORTS if rp5a_report_path(name).is_file()}
+    return {name: read_json(rp5a_report_path(name)) for name in RP5A_REQUIRED_REPORTS if current_generated_path(rp5a_report_path(name)).is_file()}
 
 
 def load_rp5a_shards() -> dict[str, list[dict[str, Any]]]:
-    return {key: read_jsonl(rp5a_shard_path(key)) for key in RP5A_REQUIRED_SHARDS if rp5a_shard_path(key).is_file()}
+    return {key: read_jsonl(rp5a_shard_path(key)) for key in RP5A_REQUIRED_SHARDS if current_generated_path(rp5a_shard_path(key)).is_file()}
 
 
 def _run_text(args: list[str]) -> str:
@@ -56,10 +57,13 @@ def _run_json(args: list[str]) -> object | None:
 def collect_preflight(*, offline: bool = False) -> dict[str, Any]:
     existing = report_path("PR168_RP5B_Preflight.report.json")
     if offline and existing.is_file():
-        payload = read_json(existing)
+        with committed_generated_inputs():
+            payload = read_json(existing)
         records = payload.get("records")
         if isinstance(records, dict):
             return dict(records)
+    if offline and current_generated_path(existing, require_current=False) != existing:
+        raise ValueError("RP5B validation requires its committed offline preflight")
 
     current_branch = _run_text(["git", "branch", "--show-current"])
     origin_main_head = _run_text(["git", "rev-parse", "origin/main"])
@@ -127,22 +131,24 @@ def build_rp5a_input_integrity_rows(reports: dict[str, dict[str, Any]], shards: 
     rows: list[dict[str, Any]] = []
     for index, name in enumerate(RP5A_REQUIRED_REPORTS, start=1):
         path = rp5a_report_path(name)
+        exists = current_generated_path(path).is_file()
         rows.append(
             {
                 "row_id": f"RP5B_RP5A_INPUT_{index:04d}",
                 "input_ref": generated_ref(path),
                 "input_kind": "RP5A_REPORT",
-                "exists_flag": path.is_file(),
+                "exists_flag": exists,
                 "loaded_flag": name in reports,
-                "integrity_status": "PASS" if path.is_file() and name in reports else "FAIL",
+                "integrity_status": "PASS" if exists and name in reports else "FAIL",
             }
         )
     offset = len(rows)
     for index, key in enumerate(RP5A_REQUIRED_SHARDS, start=1):
         path = rp5a_shard_path(key)
         manifest = manifest_path_for_shard(path)
+        exists = current_generated_path(path).is_file()
         manifest_ok = False
-        if manifest.is_file():
+        if current_generated_path(manifest).is_file():
             manifest_payload = read_json(manifest)
             manifest_ok = manifest_payload.get("row_count") == len(shards.get(key, []))
         rows.append(
@@ -151,10 +157,10 @@ def build_rp5a_input_integrity_rows(reports: dict[str, dict[str, Any]], shards: 
                 "input_ref": generated_ref(path),
                 "manifest_ref": generated_ref(manifest),
                 "input_kind": "RP5A_ROW_SHARD",
-                "exists_flag": path.is_file(),
+                "exists_flag": exists,
                 "loaded_flag": key in shards,
                 "manifest_row_count_matches_flag": manifest_ok,
-                "integrity_status": "PASS" if path.is_file() and key in shards and manifest_ok else "FAIL",
+                "integrity_status": "PASS" if exists and key in shards and manifest_ok else "FAIL",
             }
         )
 

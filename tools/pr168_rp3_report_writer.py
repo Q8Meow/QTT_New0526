@@ -19,18 +19,21 @@ from tools.pr168_rp3_config import (
     route_defaults,
     shard_path,
 )
+from tools.validation_reliability import current_generated_path
 
 
 def write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path = current_generated_path(path, require_current=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(dict(payload), indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
 
 
 def read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(current_generated_path(path).read_text(encoding="utf-8"))
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:

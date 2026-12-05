@@ -2216,13 +2216,16 @@ def _expected_commands(
             "--timeout-ms",
             "3600000",
         ],
+        [
+            python_executable,
+            str(Path("tools") / "validate_pr168_rank_input_consumption.py"),
+        ],
         *[
             [
                 python_executable,
                 str(Path("tools") / f"validate_pr168_rank_{name}.py"),
             ]
             for name in (
-                "input_consumption",
                 "no_fake_ranking",
                 "score_math",
                 "binary_prediction_market_pnl",
@@ -3866,6 +3869,59 @@ def _validation_dir_from_commands(commands: list[list[str]]) -> Path:
         if len(command) > 1 and Path(command[1]).name == "master_plan_ingest.py"
     )
     return Path(ingest_command[ingest_command.index("--section-manifest-out") + 1]).parent
+
+
+def test_owned_destinations_follow_the_authenticated_selected_command_plan(monkeypatch):
+    from tools import validate_pr169_val1 as hosted
+
+    phase = "deterministic-validators-c"
+    validation_dir = hosted._HOSTED_VALIDATION_OUTPUT
+    pytest_root = hosted._HOSTED_PYTEST_BASETEMP
+    static = runner.build_phase_commands(phase, validation_dir, pytest_root)
+    predecessor = "build_pr168_rp5c_immutable_qku_formula_library.py"
+    predecessor_validator = "validate_pr168_rp5c_immutable_qku_formula_library.py"
+    legacy_flag = "--validation-generated-root"
+    rank_flag = "--read-receipt-root"
+    assert all(legacy_flag not in command and rank_flag not in command for command in static)
+    assert runner._has_read_only_predecessor_builder(static)
+
+    def scripts_with(commands, flag):
+        return {runner._command_script_name(command) for command in commands if flag in command}
+
+    monkeypatch.setattr(ci_branch_context, "is_owner_authorized_validation_branch", lambda branch: False)
+    for branch in ("main", ci_branch_context.L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH):
+        plan, count, _ = hosted._registered_hosted_execution_plan(phase, branch, None)
+        vectors = [row.execution_argv for row in plan]
+        assert count == len(static)
+        assert {predecessor, predecessor_validator} <= {runner._command_script_name(argv) for argv in vectors}
+        assert scripts_with(vectors, rank_flag) == runner._RANK_RECEIPT_SCRIPTS
+        assert not scripts_with(vectors, legacy_flag)
+
+    monkeypatch.setattr(
+        ci_branch_context, "is_owner_authorized_validation_branch",
+        lambda branch: branch in ci_branch_context.L09_TREASURY_RECEIVER_SCOPE_BRANCHES,
+    )
+    for branch in ci_branch_context.L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
+        narrowed = runner._filter_foreign_branch_guarded_builders_for_owner_validation(static, branch=branch)
+        assert not runner._has_read_only_predecessor_builder(narrowed)
+        plan, count, _ = hosted._registered_hosted_execution_plan(phase, branch, None)
+        assert count == len(static) - 1
+        vectors = [row.execution_argv for row in plan]
+        assert scripts_with(vectors, legacy_flag) == runner._LEGACY_GENERATED_SCRIPTS
+        assert scripts_with(vectors, rank_flag) == runner._RANK_RECEIPT_SCRIPTS
+        native = runner._with_validation_destinations(
+            narrowed, validation_dir, branch=branch, full_validation_route=True, read_only_predecessor_omitted=True,
+        )
+        physical = runner.project_hosted_qku_partition(phase, native, pytest_root)
+        assert tuple(vectors) == tuple(row.execution_argv for row in runner._prepare_execution_plan(physical))
+        assert predecessor_validator in {runner._command_script_name(command) for command in native}
+        unpaired = [command for command in narrowed if runner._command_script_name(command) == "validate_pr168_rank_input_consumption.py"]
+        assert runner._with_validation_destinations(
+            unpaired, validation_dir, branch=branch, full_validation_route=False, read_only_predecessor_omitted=False,
+        ) == unpaired
+        assert not scripts_with(runner._with_validation_destinations(
+            narrowed, validation_dir, branch=branch, full_validation_route=True, read_only_predecessor_omitted=False,
+        ), legacy_flag)
 
 
 def test_runner_builds_expected_command_sequence(monkeypatch):
@@ -12480,6 +12536,14 @@ def test_runner_returns_zero_when_all_mocked_commands_pass(monkeypatch, capsys, 
         )
         if command[0] != "git"
     ]
+    rank_scripts = {
+        str(Path("tools") / "build_pr168_rank_evidence_backed_ranking.py"),
+        str(Path("tools") / "validate_pr168_rank_input_consumption.py"),
+    }
+    receipt_root = validation_dir / "master_plan_generated" / "pr168_rank"
+    for command in expected:
+        if command[1] in rank_scripts:
+            command.extend(("--read-receipt-root", str(receipt_root)))
     assert seen == expected
     output = capsys.readouterr().out.splitlines()
     assert output[-1] == runner.SUCCESS_MARKER
@@ -16015,3 +16079,51 @@ def _assert_repository_local_layout_contract() -> int:
      check('st12h_real_probe_restored_after_observation', r.probe_run_filesystem is real_st12h_probe)
 
     return len(checks)
+
+
+def test_fresh_output_remains_separate_from_historical_input(tmp_path):
+    repo = tmp_path / "repo"
+    owned = tmp_path / "validation"
+    relative = Path("docs/master_plan/generated")
+    current_ref = relative / "rp5a" / "evidence.json"
+    historical_ref = relative / "rp5b" / "historical.json"
+    for ref in (current_ref, historical_ref):
+        (repo / ref).parent.mkdir(parents=True, exist_ok=True)
+        (repo / ref).write_bytes(b"published\n")
+    artifacts = reliability.GeneratedArtifacts(repo, owned, fresh_families=("rp5a",))
+
+    assert artifacts.output(current_ref.parent) == owned / current_ref.parent
+    assert artifacts.output(current_ref) == owned / current_ref
+    assert artifacts.logical_files(relative, "**/*.json") == (repo / historical_ref,)
+    assert artifacts.input(historical_ref).read_bytes() == b"published\n"
+    with pytest.raises(FileNotFoundError, match="Current validation artifact is missing"):
+        artifacts.input(current_ref)
+
+    destination = artifacts.output(current_ref)
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(b"fresh\n")
+    assert artifacts.logical_files(relative, "**/*.json") == (repo / current_ref, repo / historical_ref)
+    with artifacts.activate():
+        assert reliability.current_generated_path(repo / current_ref).read_bytes() == b"fresh\n"
+    assert reliability.current_generated_path(repo / current_ref).read_bytes() == b"published\n"
+
+
+def test_validation_artifacts_reject_path_aliases(tmp_path):
+    repo = tmp_path / "repo"
+    owned = tmp_path / "validation"
+    ref = Path("docs/master_plan/generated/PR168_RP3_PathAudit.report.json")
+    published = repo / ref
+    published.parent.mkdir(parents=True)
+    published.write_bytes(b"published\n")
+    with pytest.raises(ValueError, match="separate absolute output root"):
+        reliability.GeneratedArtifacts(repo, repo / "validation", fresh_families=("rp3",))
+
+    artifacts = reliability.GeneratedArtifacts(repo, owned, fresh_families=("rp3",))
+    with pytest.raises(ValueError, match="leaves the repository"):
+        artifacts.output("../escaping.json")
+    alias = owned / ref
+    alias.parent.mkdir(parents=True)
+    alias.hardlink_to(published)
+    with pytest.raises(ValueError, match="filesystem link"):
+        artifacts.output(ref)
+    assert published.read_bytes() == b"published\n"

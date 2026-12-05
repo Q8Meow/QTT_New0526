@@ -8,6 +8,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable
 
+from tools.validation_reliability import GeneratedArtifacts
+
 from .artifact_names import build_artifact_name_entries
 from .models import (
     BASELINE_SHA_VCS_METADATA_ONLY,
@@ -99,10 +101,6 @@ CONTRACT_COMPONENTS = (
 )
 
 
-def _repo_path(ref: str) -> Path:
-    return REPO_ROOT / ref
-
-
 def _row_count(path: Path) -> int:
     if not path.is_file():
         return 0
@@ -133,14 +131,18 @@ def _surface_family(ref: str) -> str:
     return "TOOLING"
 
 
-def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+def build_reading_rows(
+    artifacts: GeneratedArtifacts | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    if artifacts is None:
+        artifacts = validation_artifacts(None)
     read_rows: list[dict[str, Any]] = []
     in_cons: list[dict[str, Any]] = []
     miss_opt: list[dict[str, Any]] = []
     missing_required: list[str] = []
     required = list(REQUIRED_INPUT_REFS) + [f"docs/master_plan/generated/pr168_rp5d/{name}" for name in RP5D_QUEUE_FILES]
     for index, ref in enumerate(stable_unique(required), start=1):
-        path = _repo_path(ref)
+        path = artifacts.input(ref)
         exists = path.is_file()
         if not exists:
             missing_required.append(ref)
@@ -184,7 +186,7 @@ def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], li
             )
         )
     for index, ref in enumerate(OPTIONAL_INPUT_REFS, start=1):
-        path = _repo_path(ref)
+        path = artifacts.input(ref)
         exists = path.is_file()
         if exists:
             _read_text_if_present(path)
@@ -209,27 +211,27 @@ def build_reading_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], li
     return read_rows, in_cons, miss_opt, missing_required
 
 
-def _load_upstream() -> dict[str, Any]:
-    rp5d_dir = REPO_ROOT / "docs" / "master_plan" / "generated" / "pr168_rp5d"
-    rp5e_dir = REPO_ROOT / "docs" / "master_plan" / "generated" / "pr168_rp5e"
+def _load_upstream(artifacts: GeneratedArtifacts) -> dict[str, Any]:
+    rp5d_dir = Path("docs/master_plan/generated/pr168_rp5d")
+    rp5e_dir = Path("docs/master_plan/generated/pr168_rp5e")
     return {
-        "rp5d_run": read_json(rp5d_dir / "rp5d_run_receipt.report.json"),
-        "tiers": read_jsonl(rp5d_dir / "rp5d_exec_tiers.jsonl"),
-        "comp": read_jsonl(rp5d_dir / "rp5d_comp_materialization.jsonl"),
-        "bundles": read_jsonl(rp5d_dir / "rp5d_contract_bundles.jsonl"),
-        "agent_resolver": read_jsonl(rp5d_dir / "rp5d_agent_exec_resolver.jsonl"),
-        "rp5e_run": read_json(rp5e_dir / "run_receipt.report.json"),
-        "unlock_pri": read_jsonl(rp5e_dir / "unlock_pri.jsonl"),
-        "gap_rank": read_jsonl(rp5e_dir / "gap_rank.jsonl"),
-        "triage52": read_jsonl(rp5e_dir / "triage52.jsonl"),
-        "queue_dedupe": read_jsonl(rp5e_dir / "queue_dedupe.jsonl"),
-        "fdr_ctrl": read_jsonl(rp5e_dir / "fdr_ctrl.jsonl"),
-        "capacity": read_jsonl(rp5e_dir / "capacity.jsonl"),
-        "port_div": read_jsonl(rp5e_dir / "port_div.jsonl"),
-        "q_obj": read_jsonl(rp5e_dir / "q_obj.jsonl"),
-        "q_solver": read_jsonl(rp5e_dir / "q_solver.jsonl"),
-        "q_interp": read_jsonl(rp5e_dir / "q_interp.jsonl"),
-        "classic": read_jsonl(rp5e_dir / "classic.jsonl"),
+        "rp5d_run": read_json(artifacts.input(rp5d_dir / "rp5d_run_receipt.report.json")),
+        "tiers": read_jsonl(artifacts.input(rp5d_dir / "rp5d_exec_tiers.jsonl")),
+        "comp": read_jsonl(artifacts.input(rp5d_dir / "rp5d_comp_materialization.jsonl")),
+        "bundles": read_jsonl(artifacts.input(rp5d_dir / "rp5d_contract_bundles.jsonl")),
+        "agent_resolver": read_jsonl(artifacts.input(rp5d_dir / "rp5d_agent_exec_resolver.jsonl")),
+        "rp5e_run": read_json(artifacts.input(rp5e_dir / "run_receipt.report.json")),
+        "unlock_pri": read_jsonl(artifacts.input(rp5e_dir / "unlock_pri.jsonl")),
+        "gap_rank": read_jsonl(artifacts.input(rp5e_dir / "gap_rank.jsonl")),
+        "triage52": read_jsonl(artifacts.input(rp5e_dir / "triage52.jsonl")),
+        "queue_dedupe": read_jsonl(artifacts.input(rp5e_dir / "queue_dedupe.jsonl")),
+        "fdr_ctrl": read_jsonl(artifacts.input(rp5e_dir / "fdr_ctrl.jsonl")),
+        "capacity": read_jsonl(artifacts.input(rp5e_dir / "capacity.jsonl")),
+        "port_div": read_jsonl(artifacts.input(rp5e_dir / "port_div.jsonl")),
+        "q_obj": read_jsonl(artifacts.input(rp5e_dir / "q_obj.jsonl")),
+        "q_solver": read_jsonl(artifacts.input(rp5e_dir / "q_solver.jsonl")),
+        "q_interp": read_jsonl(artifacts.input(rp5e_dir / "q_interp.jsonl")),
+        "classic": read_jsonl(artifacts.input(rp5e_dir / "classic.jsonl")),
     }
 
 
@@ -811,7 +813,15 @@ def build_component_rows(attempted: list[dict[str, Any]], promoted: list[dict[st
     return outputs
 
 
-def build_proof_rows(attempted: list[dict[str, Any]], promoted: list[dict[str, Any]], target_min: int, target_max: int) -> dict[str, list[dict[str, Any]]]:
+def build_proof_rows(
+    attempted: list[dict[str, Any]], promoted: list[dict[str, Any]], target_min: int, target_max: int,
+    *, upstream: dict[str, Any] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    if upstream is None:
+        upstream = {
+            "unlock_pri": read_jsonl(REPO_ROOT / "docs/master_plan/generated/pr168_rp5e/unlock_pri.jsonl"),
+            "rp5d_run": read_json(REPO_ROOT / "docs/master_plan/generated/pr168_rp5d/rp5d_run_receipt.report.json"),
+        }
     promoted_ids = {c["unlock_candidate_id"] for c in promoted}
     rows: dict[str, list[dict[str, Any]]] = {name: [] for name in ("proof_tier.jsonl", "contract_matrix.jsonl", "calc_smoke.jsonl", "exec_now_proof.jsonl", "promote_audit.jsonl", "promote.jsonl", "nonpromote.jsonl", "tier_overlay.jsonl", "tier_delta.jsonl", "count_integrity.jsonl", "source_req.jsonl")}
     for index, candidate in enumerate(attempted, start=1):
@@ -1030,7 +1040,7 @@ def build_proof_rows(attempted: list[dict[str, Any]], promoted: list[dict[str, A
                 )
             )
     attempted_ids = {c["unlock_candidate_id"] for c in attempted}
-    all_unlock_rows = read_jsonl(REPO_ROOT / "docs" / "master_plan" / "generated" / "pr168_rp5e" / "unlock_pri.jsonl")
+    all_unlock_rows = upstream["unlock_pri"]
     existing_nonpromoted = {row["unlock_candidate_id"] for row in rows["nonpromote.jsonl"]}
     for source in all_unlock_rows:
         candidate_id = source["unlock_candidate_id"]
@@ -1056,7 +1066,7 @@ def build_proof_rows(attempted: list[dict[str, Any]], promoted: list[dict[str, A
                 downstream_refs=[generated_ref("downstream.jsonl")],
             )
         )
-    prior_count = int(read_json(REPO_ROOT / "docs" / "master_plan" / "generated" / "pr168_rp5d" / "rp5d_run_receipt.report.json").get("replay_paper_executable_now_count", 0))
+    prior_count = int(upstream["rp5d_run"].get("replay_paper_executable_now_count", 0))
     promoted_count = len(rows["promote.jsonl"])
     new_count = prior_count + promoted_count
     rows["tier_delta.jsonl"].append(
@@ -1834,17 +1844,25 @@ def _clean_generated_dir() -> None:
             path.unlink()
 
 
-def run_layer(offline: bool = True, fixture: str = "sample", target_min: int = 5, target_max: int = 15, max_unlock_candidates_attempted: int = 20) -> dict[str, Any]:
+def validation_artifacts(validation_generated_root: Path | None) -> GeneratedArtifacts:
+    return GeneratedArtifacts(REPO_ROOT, validation_generated_root, fresh_families=("rp5d", "rp5e"))
+
+
+def run_layer(
+    offline: bool = True, fixture: str = "sample", target_min: int = 5, target_max: int = 15,
+    max_unlock_candidates_attempted: int = 20, *, validation_generated_root: Path | None = None,
+) -> dict[str, Any]:
+    artifacts = validation_artifacts(validation_generated_root)
+    read_rows, in_cons_rows, miss_opt_rows, missing_required = build_reading_rows(artifacts)
+    upstream = _load_upstream(artifacts)
     _clean_generated_dir()
-    read_rows, in_cons_rows, miss_opt_rows, missing_required = build_reading_rows()
-    upstream = _load_upstream()
     all_candidates, attempted, promoted = build_candidates(upstream, max_unlock_candidates_attempted)
     blockers, params, policy = build_policy_rows()
     select_rows, tier_rows, util_rows, marginal_rows, edge_rows = build_selection_rows(all_candidates, attempted, promoted)
     gap_rows, gap_dedupe = build_gap_rows(attempted)
     plan_rows, patch_rows = build_plan_patch_rows(attempted, promoted)
     component_rows = build_component_rows(attempted, promoted)
-    proof_rows = build_proof_rows(attempted, promoted, target_min, target_max)
+    proof_rows = build_proof_rows(attempted, promoted, target_min, target_max, upstream=upstream)
     carry_rows = build_carry_rows(promoted, upstream)
     agent_rows = build_agent_and_route_rows()
 
@@ -1911,6 +1929,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-min", type=int, default=5)
     parser.add_argument("--target-max", type=int, default=15)
     parser.add_argument("--max-unlock-candidates-attempted", type=int, default=20)
+    parser.add_argument("--validation-generated-root", type=Path)
     args = parser.parse_args(argv)
     report = run_layer(
         offline=bool(args.offline),
@@ -1918,6 +1937,7 @@ def main(argv: list[str] | None = None) -> int:
         target_min=args.target_min,
         target_max=args.target_max,
         max_unlock_candidates_attempted=args.max_unlock_candidates_attempted,
+        validation_generated_root=args.validation_generated_root,
     )
     print(f"PR168_RP5D_R1_RUN_OK {report['rows_promoted']} promoted {report['new_replay_paper_executable_now_count']} new_count")
     return 0
