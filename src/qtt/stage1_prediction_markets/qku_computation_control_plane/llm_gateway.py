@@ -1559,6 +1559,21 @@ def execute_treasury_offline_proof_v1(
         )
 
 
+def preflight_treasury_local_receiver_v1(*, authority, binding, endorsement_ref, preflight_ref, snapshots=()):
+    """Use the optional commissioned public custody with the fixed inert endpoint."""
+    from ...service.treasury_receiver_authority import run_public_preflight
+    from .source_policy import SourceUseAuthorityV1, TreasuryLocalReceiverBindingV1
+
+    _lp07_require(type(authority) is SourceUseAuthorityV1 and type(binding) is TreasuryLocalReceiverBindingV1,
+                  ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "Commissioned public receiver authorities required")
+    try:
+        return run_public_preflight(authority=authority, binding=binding, endorsement_ref=endorsement_ref,
+                                    preflight_ref=preflight_ref, snapshots=snapshots)
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        raise ContractValidationError(ReasonCode.EVIDENCE_AUTHORITY_UNAVAILABLE,
+                                      "Operational receiver preflight blocked") from error
+
+
 class LLMBenchmarkFamilyV1(StrEnum):
     SOURCE_AND_CITATION = "GROUNDED_SOURCE_EXTRACTION_AND_CITATION_FIDELITY"
     FINANCIAL_REASONING = "FINANCIAL_AND_PREDICTION_MARKET_REASONING"

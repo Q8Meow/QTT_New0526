@@ -131,7 +131,7 @@ def _source_use_proposal_v1(raw: bytes):
     from ..stage1_prediction_markets.qku_computation_control_plane.serialization import safe_json_loads, _native_strict_json
     from ..stage1_prediction_markets.qku_computation_control_plane.errors import SerializationSafetyError
     from ..stage1_prediction_markets.qku_computation_control_plane.source_policy import (
-        _TREASURY_OFFLINE_PROOF_SCHEMA_V1, _parse_treasury_offline_proof_action_v1,
+        _TREASURY_OFFLINE_PROOF_SCHEMA_V1, _TREASURY_RECEIVER_SCHEMA_V1, _parse_treasury_offline_proof_action_v1,
     )
 
     _source_use_require_v1(type(raw) is bytes and 0 < len(raw) <= 262144)
@@ -139,7 +139,9 @@ def _source_use_proposal_v1(raw: bytes):
         row = safe_json_loads(raw.decode("utf-8", errors="strict"))
     except SerializationSafetyError:
         candidate = _native_strict_json(raw, max_bytes=262144)
-        if type(candidate) is dict and candidate.get("schema_version") == _TREASURY_OFFLINE_PROOF_SCHEMA_V1:
+        if type(candidate) is dict and candidate.get("schema_version") in (
+            _TREASURY_OFFLINE_PROOF_SCHEMA_V1, _TREASURY_RECEIVER_SCHEMA_V1,
+        ):
             _source_use_require_v1(len(raw) <= 8192)
             return _parse_treasury_offline_proof_action_v1(candidate)
         if type(candidate) is not dict or candidate.get("schema_version") != "PUBLIC_SOURCE_USE_ACTION_V1":
@@ -147,7 +149,9 @@ def _source_use_proposal_v1(raw: bytes):
         return _public_source_use_proposal_v1(candidate)
     if type(row) is dict and row.get("schema_version") == "PUBLIC_SOURCE_USE_ACTION_V1":
         return _public_source_use_proposal_v1(_native_strict_json(raw, max_bytes=262144))
-    if type(row) is dict and row.get("schema_version") == _TREASURY_OFFLINE_PROOF_SCHEMA_V1:
+    if type(row) is dict and row.get("schema_version") in (
+        _TREASURY_OFFLINE_PROOF_SCHEMA_V1, _TREASURY_RECEIVER_SCHEMA_V1,
+    ):
         return _parse_treasury_offline_proof_action_v1(_native_strict_json(raw, max_bytes=8192))
     _source_use_require_v1(type(row) is dict and type(row.get("action")) is str)
     action = row["action"]
