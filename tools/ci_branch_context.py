@@ -248,15 +248,22 @@ G1_TREASURY_VALIDATION_GOVERNANCE_PATHS = frozenset(
 )
 L09_TREASURY_RECEIVER_BRANCH = "codex/l09-treasury-receiver"
 L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH = "codex/l09-treasury-receiver-governance"
-L09_TREASURY_RECEIVER_GOVERNANCE_BASE = "1f650706771b55e8b934fae3ac29e30c02f2c8fe"
-_L09_RECEIVER_PUBLISHED_GOVERNANCE_HEAD = "4398db1c228ccbc32c20fde5165f79603c7c1679"
-_L09_RECEIVER_PUBLISHED_GOVERNANCE_TREE = "3a9f22f4759ddd331c331bc2a2860194750cde28"
+L09_TREASURY_RECEIVER_GOVERNANCE_BASE = "789b137eb2499a7381469785112b0985d86cc6a7"
+_L09_RECEIVER_PUBLISHED_PRODUCT_HEAD = "5681155be4594525d04894de28f3a7e076bd7bdd"
+_L09_RECEIVER_PUBLISHED_PRODUCT_TREE = "c35f153f274bf283549b2df1a5539541d43b9083"
 L09_TREASURY_RECEIVER_SCOPE_BRANCHES = frozenset(
     {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH}
 )
-_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "6fab6a4a9de5b777b809ecd2e1790a6171f0ae3bcd2edd7f46d53fed96b9a770"
+_L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "8708667ce4b12d342d8f75b7d74f159cacbccf5a459ae5da1bca3a8da9467b46"
 _L09_RECEIVER_GOVERNANCE_POSTIMAGES = {
-    "tools/validation_scope_registry.py": ("M", "50b814699779859238a26ced605d96d16b30304c"),
+    "src/qtt/service/owner_source_use_windows.py": ("M", "fe8bfd98842a5ec908e494fed0b4a25a2917570f"),
+    "tests/fail_closed/test_fail_closed_guards.py": ("M", "240853525a4287722280fa16538ba2cd08b52e41"),
+    "tests/source_evidence/test_source_fact_binding_connector_semantic_readiness_static.py": ("M", "49866137e7493d4d4c032ebf9e141500dbc39812"),
+    "tests/tools/test_validate_idempotence_runtime_containment.py": ("M", "42ef84179941636dfb89f675034da4151756ea7d"),
+    "tools/independent_validate_qku_computation_control_plane_security.py": ("M", "d79bff10d6707956b14c9ea748c7c02401a761b2"),
+    "tools/validate_no_runtime_artifacts.py": ("M", "84425fa36875b17b5d17bd75c9fa884cab4fe98c"),
+    "tools/validate_source_fact_binding_connector_semantic_readiness_static.py": ("M", "d3fb7e0c3d539f99f211c30c696658bac478fe15"),
+    "tools/validation_scope_registry.py": ("M", "c523b1b56148486eb5a51bdc457b897d94f23939"),
 }
 L09_TREASURY_RECEIVER_GOVERNANCE_PATHS = frozenset(
     {_G1_GOVERNANCE_CONTEXT_PATH, *_L09_RECEIVER_GOVERNANCE_POSTIMAGES}
@@ -3062,12 +3069,11 @@ def _l09_receiver_checkout(repo_root: pathlib.Path, branch: str) -> tuple[str, s
     branch_rc, symbolic, _ = _git_stdout(repo_root, ["symbolic-ref", "--quiet", "HEAD"])
     fields = _l09_receiver_commit(repo_root, "HEAD")
     if not github_actions_active():
-        if (branch_rc, symbolic) == (0, f"refs/heads/{branch}") and len(fields) == 3:
-            head, _, parent = fields
-            if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH:
-                return L09_TREASURY_RECEIVER_GOVERNANCE_BASE, head, head
-            return parent, head, head
-        return None
+        required_fields = 3 if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH else 4
+        if (branch_rc, symbolic) != (0, f"refs/heads/{branch}") or len(fields) != required_fields:
+            return None
+        head, _, base = fields[:3]
+        return base, head, head
 
     pull_ref = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", os.getenv("GITHUB_REF", ""))
     if (branch_rc != 1 or len(fields) != 4 or not pull_ref
@@ -3105,11 +3111,7 @@ def _l09_receiver_delta(repo_root: pathlib.Path, base: str, head: str) -> dict[s
 def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool:
     fields = _l09_receiver_commit(repo_root, head)
     protected_base = L09_TREASURY_RECEIVER_GOVERNANCE_BASE
-    published = _L09_RECEIVER_PUBLISHED_GOVERNANCE_HEAD
-    if len(fields) != 3 or fields[2] != published:
-        return False
-    published_identity = [published, _L09_RECEIVER_PUBLISHED_GOVERNANCE_TREE, protected_base]
-    if _l09_receiver_commit(repo_root, published) != published_identity:
+    if len(fields) != 3 or fields[2] != protected_base:
         return False
     delta = _l09_receiver_delta(repo_root, protected_base, head)
     if (set(delta) != L09_TREASURY_RECEIVER_GOVERNANCE_PATHS
@@ -3128,7 +3130,7 @@ def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool
 
 
 def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool:
-    """Admit the exact inventory enrollment or the reviewed receiver and its audit report."""
+    """Admit the reviewed Windows prerequisite or forward integration of the receiver."""
     from tools.validation_scope_registry import L09_TREASURY_RECEIVER_POSTIMAGES
 
     if branch not in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
@@ -3140,14 +3142,19 @@ def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool
         base, head, tested = checkout
         head_fields = _l09_receiver_commit(repo_root, head)
         tested_fields = _l09_receiver_commit(repo_root, tested)
-        if len(head_fields) != 3 or head_fields[1] != tested_fields[1]:
+        required_fields = 3 if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH else 4
+        if len(head_fields) != required_fields or head_fields[1] != tested_fields[1]:
             return False
         if branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH:
             if base != L09_TREASURY_RECEIVER_GOVERNANCE_BASE or not _l09_receiver_governance_matches(repo_root, head):
                 return False
         else:
             approved_base = _l09_receiver_commit(repo_root, base)
-            if (head_fields[2] != base or len(approved_base) != 4
+            published = _L09_RECEIVER_PUBLISHED_PRODUCT_HEAD
+            published_identity = [published, _L09_RECEIVER_PUBLISHED_PRODUCT_TREE, L09_TREASURY_RECEIVER_GOVERNANCE_BASE]
+            if (head_fields[2:] != [base, published]
+                or _l09_receiver_commit(repo_root, published) != published_identity
+                or len(approved_base) != 4
                 or approved_base[2] != L09_TREASURY_RECEIVER_GOVERNANCE_BASE
                 or not _l09_receiver_governance_matches(repo_root, approved_base[3])
                 or approved_base[1] != _l09_receiver_commit(repo_root, approved_base[3])[1]

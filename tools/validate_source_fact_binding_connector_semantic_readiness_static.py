@@ -16,7 +16,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from tools.validate_no_runtime_artifacts import (
     f14_native_admission_v1, kalshi_fee_native_admission_v1, public_data_native_admission_v1,
-    source_use_native_contract_v1,
+    source_use_native_contract_v1, treasury_native_surface_failures_v1,
 )
 
 from src.qtt.core.testing.atomicrows_bundle_state import (  # noqa: E402
@@ -593,8 +593,8 @@ def _validation_ipc_nodes(rel: pathlib.PurePosixPath, tree: ast.Module) -> froze
 
 
 def _scan_forbidden_python_usage(repo_root: pathlib.Path) -> list[str]:
-    failures: list[str] = []
     root = repo_root.resolve()
+    failures = list(treasury_native_surface_failures_v1(root))
     for path in _python_paths(root):
         rel = pathlib.PurePosixPath(path.relative_to(root).as_posix())
         try:

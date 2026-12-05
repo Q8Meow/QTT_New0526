@@ -55,9 +55,9 @@ L09_TREASURY_RECEIVER_POSTIMAGES = {
         "M", "1e013bec4a0913cebe5d2dbd7f697657649a051f",
     ),
     "src/qtt/service/owner_source_use.py": ("M", "f0168b5d6cde951e529c440ff5ce29b334a131c4"),
-    "src/qtt/service/treasury_public_input.py": ("A", "55e95e81b114f90140df54bbadbe546fc72e626c"),
-    "src/qtt/service/treasury_receiver.py": ("A", "b28daf1e1d654f33562df4331c3f52816fed5477"),
-    "src/qtt/service/treasury_receiver_authority.py": ("A", "346405c0ddd8d7312f0d2b7499e79439afcd6e46"),
+    "src/qtt/service/treasury_public_input.py": ("A", "a8dbf114ad8b1c55efe645c27e95c5b32de84513"),
+    "src/qtt/service/treasury_receiver.py": ("A", "bbb42460c84dace43fb0a1a40f6bc80667a7fbdd"),
+    "src/qtt/service/treasury_receiver_authority.py": ("A", "dbedccae995dd7685fb8ccbf6482b3256589f2f2"),
     "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py": (
         "M", "1f826b40bc31cb0d586243e30d3eda7ddb08939c",
     ),
@@ -68,7 +68,7 @@ L09_TREASURY_RECEIVER_POSTIMAGES = {
         "A", "a98ce42afbaf23053ef2cf2abebb28a309f12edb",
     ),
     "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
-        "A", "8bf13dc5405891a00661c6400808ba3bb4a98e99",
+        "A", "a8dbfd50c3be5c39c6bfeee9b1a4d92be8ca6658",
     ),
 }
 

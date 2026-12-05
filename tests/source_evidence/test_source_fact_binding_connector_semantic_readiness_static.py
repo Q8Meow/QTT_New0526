@@ -326,7 +326,7 @@ def _assert_source_use_native_boundaries(root):
     dlls = [n.args[0].value for n in ast.walk(tree) if isinstance(n, ast.Call)
             and ast.unparse(n.func) == 'ctypes.WinDLL']
     assert sorted(dlls) == sorted(('kernel32.dll', 'advapi32.dll', 'shell32.dll',
-                                  'ole32.dll', 'user32.dll', 'webauthn.dll'))
+                                  'ole32.dll', 'user32.dll', 'webauthn.dll', 'kernel32.dll', 'kernel32.dll'))
     target = root / relative
     target.parent.mkdir(parents=True)
     mutations = [
@@ -349,11 +349,22 @@ def _assert_source_use_native_boundaries(root):
         source.replace('from fido2.client import win_api', 'from fido2.client import windows as win_api'),
         source + '\nfrom fido2.client import win_api\n',
         source.replace('root.public_configuration = None', 'root.public_configuration = {}'),
-        source.replace('0x20000 | 0x80, 3, None, 3,', '0x20000 | 0x80, 7, None, 3,'),
+        source.replace('str(path), desired_access, 3, None, 3,', 'str(path), desired_access, 7, None, 3,'),
+        source.replace('pin_rename=True', 'pin_rename=False'),
+        source.replace('pin_rename=False', 'pin_rename=True'),
+        source.replace('ctypes.get_last_error() in {24, 299}', 'ctypes.get_last_error() in {5, 24, 299}'),
         source + '\ndef alternate_public_caller():\n    return _read_public_credential_key_v1(binding=None)\n',
         source + '\ndef alternate_storage_caller():\n    return _open_public_data_object_v1(None, None, False)\n',
+        source.replace('system_directory = kernel.GetSystemDirectoryW', 'system_directory = windows_directory'),
+        source.replace('child_pid = process_id(process._handle)', 'child_pid = process.pid'),
+        source.replace("ledger = directory / \"commissioned.sqlite\"", "ledger = directory / \"unowned.sqlite\""),
+        source.replace('for handle in reversed(retained):\n            all_closed', 'for handle in retained:\n            all_closed'),
+        source + '\ndef alternate_treasury_pin(root):\n    return _treasury_ledger_custody_v1(root)\n',
+        source + '\nasync def _treasury_system_directories_v1():\n    return ()\n',
+        source + '\n_treasury_ledger_custody_v1 = lambda root: None\n',
     ]
     assert runtime.source_use_native_contract_v1(relative, tree) == ()
+    assert all(candidate != source for candidate in mutations)
     for candidate in (source, *mutations):
         target.write_text(candidate, encoding='utf-8')
         expected = candidate != source
@@ -361,6 +372,45 @@ def _assert_source_use_native_boundaries(root):
         assert bool(readiness._scan_forbidden_python_usage(root)) is expected
     target.write_text(source, encoding='utf-8')
     assert runtime.source_use_native_contract_v1('src/qtt/service/alternate.py', tree)
+    receiver_paths = (
+        "src/qtt/service/treasury_public_input.py",
+        "src/qtt/service/treasury_receiver_authority.py",
+        "src/qtt/service/treasury_receiver.py",
+    )
+    assert not runtime.treasury_native_surface_failures_v1(root)
+    if any((repo / path).exists() for path in receiver_paths):
+        original_receiver = {path: (repo / path).read_text(encoding="utf-8") for path in receiver_paths}
+        for path, body in original_receiver.items():
+            (root / path).write_text(body, encoding="utf-8")
+            assert not runtime._scan_python_content(PurePosixPath(path), body, ['forbid_source_retrieval'])
+        assert not readiness._scan_forbidden_python_usage(root)
+        for path, before, after in (
+            (receiver_paths[0], "_require_treasury_tokenizer_modules_v1(process, deadline)",
+             "_require_treasury_tokenizer_modules_v1(process, deadline + 1)"),
+            (receiver_paths[1], "_treasury_ledger_custody_v1(root)", "_treasury_ledger_custody_v1(root.api)"),
+            (receiver_paths[2], "os.uname().nodename", "socket.gethostname()"),
+        ):
+            body = original_receiver[path]
+            assert before in body
+            altered = body.replace(before, after)
+            (root / path).write_text(altered, encoding="utf-8")
+            assert runtime._scan_python_content(PurePosixPath(path), altered, ['forbid_source_retrieval'])
+            assert readiness._scan_forbidden_python_usage(root)
+            (root / path).write_text(body, encoding="utf-8")
+        missing = root / receiver_paths[0]
+        missing.unlink()
+        assert runtime.treasury_native_surface_failures_v1(root) == ("TREASURY_NATIVE_SURFACE_INCOMPLETE",)
+        assert "TREASURY_NATIVE_SURFACE_INCOMPLETE" in readiness._scan_forbidden_python_usage(root)
+        missing.write_text(original_receiver[receiver_paths[0]], encoding="utf-8")
+        for path in receiver_paths:
+            (root / path).unlink()
+        gateway = root / "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py"
+        gateway.parent.mkdir(parents=True, exist_ok=True)
+        gateway.write_text("# preflight_treasury_local_receiver_v1\n", encoding="utf-8")
+        assert not runtime.treasury_native_surface_failures_v1(root)
+        gateway.write_text("def preflight_treasury_local_receiver_v1():\n    pass\n", encoding="utf-8")
+        assert "TREASURY_NATIVE_SURFACE_INCOMPLETE" in readiness._scan_forbidden_python_usage(root)
+        gateway.unlink()
     policy_path = 'src/qtt/stage1_prediction_markets/qku_computation_control_plane/source_policy.py'
     policy = (repo / policy_path).read_text(encoding='utf-8')
     assert runtime.source_use_native_contract_v1(policy_path, ast.parse(policy)) == ()
