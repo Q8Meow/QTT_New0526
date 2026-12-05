@@ -2004,6 +2004,12 @@ _TREASURY_OFFLINE_APPROVAL_ACTIONS_V1 = (
     "ENDORSE_LOCAL_TREASURY_MODEL_USE", "AUTHORIZE_OFFLINE_TREASURY_TEST_EXECUTION",
 )
 _TREASURY_OFFLINE_WITHDRAW_ACTION_V1 = "WITHDRAW_LOCAL_TREASURY_MODEL_PERMISSION"
+_TREASURY_RECEIVER_SCHEMA_V1 = "TREASURY_LOCAL_RECEIVER_ACTION_V1"
+_TREASURY_RECEIVER_APPROVALS_V1 = ("ENDORSE_TREASURY_RECEIVER_INPUT", "AUTHORIZE_TREASURY_RECEIVER_PREFLIGHT")
+_TREASURY_RECEIVER_WITHDRAW_V1 = "WITHDRAW_TREASURY_RECEIVER_APPROVAL"
+_TREASURY_COMPANION_ACTIONS_V1 = (*_TREASURY_OFFLINE_APPROVAL_ACTIONS_V1, *_TREASURY_RECEIVER_APPROVALS_V1,
+                                 _TREASURY_OFFLINE_WITHDRAW_ACTION_V1, _TREASURY_RECEIVER_WITHDRAW_V1)
+_TREASURY_COMPANION_WITHDRAWALS_V1 = {_TREASURY_OFFLINE_WITHDRAW_ACTION_V1, _TREASURY_RECEIVER_WITHDRAW_V1}
 
 
 def treasury_offline_proof_assignment_ref_v1(receipt_destination_ref: str) -> str:
@@ -2055,10 +2061,52 @@ class TreasuryOfflineProofBindingV1:
 
 
 @dataclass(frozen=True, slots=True)
+class TreasuryLocalReceiverBindingV1:
+    receipt_destination_ref: str
+    input_lock_ref: str
+    source_epoch_refs: tuple[str, ...]
+    advisory_cutoff: datetime
+    expires_at: datetime
+    recipient_key_hex: str
+    source_key_hex: str
+    input_fingerprint: str
+    host_allowance_ref: str
+    numeric_original_fingerprint: str
+    review_original_fingerprint: str
+    host_original_fingerprint: str
+    custody_generations: tuple[int, int, int]
+    assignment_ref: str = "QTT::L09::TREASURY_91282CMX6::PUBLIC_CALIBRATION_01"
+    recipient_ref: str = "QTT::L09::HOST_NEARLINE_01::BOTTOMA::TREASURY_RECEIVER_01"
+    candidate_revision: str = "f42033d1f1cbbb6c01610ee05d33644e7a611f49"
+
+    def __post_init__(self):
+        from .receipts import _source_use_require_v1, _source_use_utc_v1
+
+        for value in (self.receipt_destination_ref, self.input_lock_ref, self.host_allowance_ref):
+            _native_ident(value)
+        _public_refs_v1(self.source_epoch_refs)
+        _source_use_utc_v1(self.advisory_cutoff)
+        _source_use_utc_v1(self.expires_at)
+        _source_use_require_v1(
+            self.assignment_ref == "QTT::L09::TREASURY_91282CMX6::PUBLIC_CALIBRATION_01"
+            and self.recipient_ref == "QTT::L09::HOST_NEARLINE_01::BOTTOMA::TREASURY_RECEIVER_01"
+            and self.candidate_revision == "f42033d1f1cbbb6c01610ee05d33644e7a611f49"
+            and self.recipient_key_hex != self.source_key_hex and self.advisory_cutoff < self.expires_at
+            and type(self.custody_generations) is tuple and len(self.custody_generations) == 3
+            and all(type(generation) is int and 0 < generation <= 2**63 - 1
+                    for generation in self.custody_generations)
+            and all(type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+                    for value in (self.recipient_key_hex, self.source_key_hex, self.input_fingerprint,
+                                  self.numeric_original_fingerprint, self.review_original_fingerprint,
+                                  self.host_original_fingerprint))
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class TreasuryOfflineProofAuthorizationV1:
     approval_ref: str
     action: str
-    binding: TreasuryOfflineProofBindingV1
+    binding: TreasuryOfflineProofBindingV1 | TreasuryLocalReceiverBindingV1
     process_ref: str
     source_generation: int
     declaration_ref: str
@@ -2073,19 +2121,26 @@ def _parse_treasury_offline_proof_action_v1(row):
     from .receipts import _source_use_mapping_v1, _source_use_require_v1, _source_use_stored_utc_v1
 
     action = row.get("action")
-    if action == _TREASURY_OFFLINE_WITHDRAW_ACTION_V1:
+    receiver = row.get("schema_version") == _TREASURY_RECEIVER_SCHEMA_V1
+    approval_actions = _TREASURY_RECEIVER_APPROVALS_V1 if receiver else _TREASURY_OFFLINE_APPROVAL_ACTIONS_V1
+    withdrawal = _TREASURY_RECEIVER_WITHDRAW_V1 if receiver else _TREASURY_OFFLINE_WITHDRAW_ACTION_V1
+    binding_type = TreasuryLocalReceiverBindingV1 if receiver else TreasuryOfflineProofBindingV1
+    if action == withdrawal:
         _source_use_require_v1(set(row) == {"schema_version", "action", "target_ref"})
         return MappingProxyType({"action": action, "target_ref": _native_ident(row["target_ref"])})
     _source_use_require_v1(
-        type(action) is str and action in _TREASURY_OFFLINE_APPROVAL_ACTIONS_V1
+        type(action) is str and action in approval_actions
         and set(row) == {"schema_version", "action", "binding"}
     )
-    binding = _source_use_mapping_v1(row["binding"], TreasuryOfflineProofBindingV1)
+    binding = _source_use_mapping_v1(row["binding"], binding_type)
     _source_use_require_v1(type(binding["source_epoch_refs"]) is list)
     binding["source_epoch_refs"] = tuple(binding["source_epoch_refs"])
+    if receiver:
+        _source_use_require_v1(type(binding["custody_generations"]) is list)
+        binding["custody_generations"] = tuple(binding["custody_generations"])
     for name in ("advisory_cutoff", "expires_at"):
         binding[name] = _source_use_stored_utc_v1(binding[name])
-    return MappingProxyType({"action": action, "binding": TreasuryOfflineProofBindingV1(**binding)})
+    return MappingProxyType({"action": action, "binding": binding_type(**binding)})
 
 
 def _create_source_use_authority_v1(root):
@@ -2304,7 +2359,7 @@ class SourceUseAuthorityV1:
         from .serialization import deterministic_json
 
         proposal = _source_use_proposal_v1(raw_proposal)
-        if proposal["action"] in (*_TREASURY_OFFLINE_APPROVAL_ACTIONS_V1, _TREASURY_OFFLINE_WITHDRAW_ACTION_V1):
+        if proposal["action"] in _TREASURY_COMPANION_ACTIONS_V1:
             return self._prepare_treasury_offline_proof_v1(proposal)
         action, scope = proposal["action"], proposal["scope"]
         public = type(scope) is PublicDataSourceUseScopeV1
@@ -2467,9 +2522,11 @@ class SourceUseAuthorityV1:
             now, mono = self._live_v1()
             _source_use_require_v1(self._pending is None and self._completion_pending is None)
             head, originals = self._treasury_current_pair_v1(now=now)
-            if proposal["action"] == _TREASURY_OFFLINE_WITHDRAW_ACTION_V1:
+            if proposal["action"] in _TREASURY_COMPANION_WITHDRAWALS_V1:
                 target = self._treasury_proof_approvals.get(proposal["target_ref"])
                 _source_use_require_v1(target is not None and target.use_ref == head.record_id)
+                _source_use_require_v1((type(target.binding) is TreasuryLocalReceiverBindingV1)
+                                       == (proposal["action"] == _TREASURY_RECEIVER_WITHDRAW_V1))
                 expiry = target.binding.expires_at
             else:
                 binding = proposal["binding"]
@@ -2483,7 +2540,9 @@ class SourceUseAuthorityV1:
             request_ref = uuid4().hex
             expected = (head.record_id, *(original.record_id for original in originals))
             preview = deterministic_json({
-                "schema_version": _TREASURY_OFFLINE_PROOF_SCHEMA_V1, "request_ref": request_ref,
+                "schema_version": (_TREASURY_RECEIVER_SCHEMA_V1
+                    if proposal["action"] in (*_TREASURY_RECEIVER_APPROVALS_V1, _TREASURY_RECEIVER_WITHDRAW_V1)
+                    else _TREASURY_OFFLINE_PROOF_SCHEMA_V1), "request_ref": request_ref,
                 "proposal": dict(proposal), "source_review_ref": self._review.record_id,
                 "source_use_ref": head.record_id, "original_heads": expected[1:],
                 "owner_ref": self._root.enrollment.owner_ref, "process_ref": self._process_ref,
@@ -2497,12 +2556,13 @@ class SourceUseAuthorityV1:
         return self._authenticate_prepared_action_v1(pending)
 
     def _commit_treasury_offline_proof_v1(self, pending, proof, now):
+        from uuid import uuid4
         from .receipts import _source_use_require_v1
 
         head, _ = self._treasury_current_pair_v1(now=now)
         action = pending.proposal["action"]
         withdrawn_ref = None
-        if action == _TREASURY_OFFLINE_WITHDRAW_ACTION_V1:
+        if action in _TREASURY_COMPANION_WITHDRAWALS_V1:
             withdrawn_ref = pending.proposal["target_ref"]
             target = self._treasury_proof_approvals.get(withdrawn_ref)
             _source_use_require_v1(target is not None and target.use_ref == head.record_id)
@@ -2510,9 +2570,12 @@ class SourceUseAuthorityV1:
         else:
             binding = pending.proposal["binding"]
             _source_use_require_v1(now < binding.advisory_cutoff and now < pending.expires_at_utc)
-        approval_ref = "QTT::TREASURY::OFFLINE_APPROVAL::" + sha256(
-            deterministic_json((pending.preview, proof)).encode("utf-8")
-        ).hexdigest()
+        if type(binding) is TreasuryLocalReceiverBindingV1:
+            approval_ref = "QTT::TREASURY::RECEIVER_APPROVAL::" + uuid4().hex
+        else:
+            approval_ref = "QTT::TREASURY::OFFLINE_APPROVAL::" + sha256(
+                deterministic_json((pending.preview, proof)).encode("utf-8")
+            ).hexdigest()
         approval = TreasuryOfflineProofAuthorizationV1(
             approval_ref, action, binding, self._process_ref, head.typed_payload.generation_after,
             pending.expected[1], self._review.record_id, head.record_id, now, self._root.enrollment.owner_ref,
@@ -2525,12 +2588,24 @@ class SourceUseAuthorityV1:
         return approval
 
     def require_treasury_offline_proof_v1(self, *, binding, endorsement_ref, execution_grant_ref):
+        return self._require_treasury_companions_v1(
+            binding, TreasuryOfflineProofBindingV1, (endorsement_ref, execution_grant_ref),
+            _TREASURY_OFFLINE_APPROVAL_ACTIONS_V1,
+        )
+
+    def require_treasury_local_receiver_v1(self, *, binding, endorsement_ref, preflight_ref):
+        return self._require_treasury_companions_v1(
+            binding, TreasuryLocalReceiverBindingV1, (endorsement_ref, preflight_ref),
+            _TREASURY_RECEIVER_APPROVALS_V1,
+        )
+
+    def _require_treasury_companions_v1(self, binding, binding_type, approval_refs, actions):
         with self._lock:
             now, _ = self._live_v1()
             head, originals = self._treasury_current_pair_v1(now=now)
-            approvals = tuple(self._treasury_proof_approvals.get(ref) for ref in (endorsement_ref, execution_grant_ref))
+            approvals = tuple(self._treasury_proof_approvals.get(ref) for ref in approval_refs)
             if (
-                type(binding) is not TreasuryOfflineProofBindingV1
+                type(binding) is not binding_type
                 or self._pending is not None or self._completion_pending is not None
                 or not binding.advisory_cutoff <= now < binding.expires_at
                 or any(approval is None or approval.action != action or approval.binding != binding
@@ -2539,7 +2614,7 @@ class SourceUseAuthorityV1:
                        or approval.declaration_ref != originals[0].record_id
                        or approval.review_ref != self._review.record_id or approval.use_ref != head.record_id
                        or approval.issued_at > binding.advisory_cutoff
-                       for approval, action in zip(approvals, _TREASURY_OFFLINE_APPROVAL_ACTIONS_V1, strict=True))
+                       for approval, action in zip(approvals, actions, strict=True))
             ):
                 raise SourcePolicyError(ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED, "Treasury proof permission is not current")
             return self._review.record_id, head.record_id
@@ -2598,7 +2673,7 @@ class SourceUseAuthorityV1:
             proof = _verify_source_use_response_v1(pending.authentication, raw_response, verified_at_utc=now)
             return self._commit_verified_action_v1(pending, proof, committed)
         except BaseException:
-            if pending.proposal["action"] in {"WITHDRAW_USE", "INVALIDATE_REVIEW", _TREASURY_OFFLINE_WITHDRAW_ACTION_V1}:
+            if pending.proposal["action"] in {"WITHDRAW_USE", "INVALIDATE_REVIEW", *_TREASURY_COMPANION_WITHDRAWALS_V1}:
                 with self._lock:
                     self.stop_v1()
                     self._last_disposition = ("STOPPED_WITHDRAWAL_COMMITTED" if committed[0] else
@@ -2645,7 +2720,7 @@ class SourceUseAuthorityV1:
             _source_use_require_v1(originals_before == pending.original_heads
                                    and (None if head is None else head.record_id) == pending.expected[0])
             proposal, action = pending.proposal, pending.proposal["action"]
-            if action in (*_TREASURY_OFFLINE_APPROVAL_ACTIONS_V1, _TREASURY_OFFLINE_WITHDRAW_ACTION_V1):
+            if action in _TREASURY_COMPANION_ACTIONS_V1:
                 result = self._commit_treasury_offline_proof_v1(pending, proof, now)
                 committed[0] = True
                 return result
