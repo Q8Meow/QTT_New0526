@@ -1,0 +1,240 @@
+"""Read-only, separately commissioned custody for the public inert receiver."""
+
+from contextlib import contextmanager
+from datetime import UTC, datetime
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+from . import treasury_receiver as wire
+from .treasury_public_input import TreasuryPublicInputVerifierV1
+from ..stage1_prediction_markets.qku_computation_control_plane.evidence import (
+    _derive_treasury_document_number_v1, _recheck_treasury_document_number_v1, _treasury_document_binding_v1,
+)
+from ..stage1_prediction_markets.qku_computation_control_plane.context import _native_utc_nanoseconds
+
+
+_ROLES = ("receiver", "number", "review", "host")
+_MANIFEST_KEYS = {"scope", "destination_ref", "keys", "tokenizer_assets", "vocabulary_fingerprint", "windows_root",
+                  "host_roster"}
+
+
+@contextmanager
+def _native_station(root):
+    from .owner_source_use_windows import (
+        _object_state_v1, _open_control_object_v1, _read_control_bytes_v1, _require_native_root_v1,
+    )
+
+    _require_native_root_v1(root)
+    retained = []
+    path = root.control_path / "l09-receiver"
+    try:
+        _open_control_object_v1(root.api, path, True, root.sid, retained)
+
+        def hold(file, directory=False):
+            return _open_control_object_v1(root.api, file, directory, root.sid, retained)
+
+        def read(file, limit):
+            handle, state = hold(path / file)
+            obtained = _read_control_bytes_v1(root.api, handle, state[3], limit)
+            wire._require(_object_state_v1(root.api, handle, path / file, False) == state, "CUSTODY_FILE_CHANGED")
+            return obtained
+
+        yield path, hold, read
+    finally:
+        for handle in reversed(retained):
+            root.api.kernel.CloseHandle(handle)
+
+
+def _station_facts(read):
+    raw = read("station.json", 8192)
+    facts = json.loads(raw)
+    wire._require(wire._canonical(facts) == raw and type(facts) is dict and set(facts) == _MANIFEST_KEYS
+                  and facts["scope"] == wire._PUBLIC_SCOPE and type(facts["keys"]) is dict
+                  and set(facts["keys"]) == set(_ROLES), "PUBLIC_STATION_NOT_COMMISSIONED")
+    keys = facts["keys"]
+    wire._require(len(set(keys.values())) == len(keys) and all(wire._nonce(key) for key in keys.values()),
+                  "INDEPENDENT_AUTHORITY_KEYS_REQUIRED")
+    return facts, {role: Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)) for role, key in keys.items()}
+
+
+def _interval(row, cutoff, now):
+    issued, expires = row["issued_ns"], row["expires_ns"]
+    wire._require(type(issued) is int and type(expires) is int and 0 < issued <= cutoff <= now < expires,
+                  "CUSTODY_RECORD_UNAVAILABLE_AT_CUTOFF_OR_RELEASE")
+    return expires
+
+
+def _read_original(role, key, expected_fingerprint, generation, read, cutoff, now):
+    head = wire._verified(read(f"{role}.head.json", wire.FRAME_LIMIT), f"{role}_head", key)
+    wire._exact(head, {**wire._PUBLIC_SCOPE, "record_fingerprint": expected_fingerprint, "state": "ACTIVE",
+                       "generation": generation}, ("issued_ns", "expires_ns"))
+    expiry = _interval(head, cutoff, now)
+    raw = read(f"{role}.original.json", wire.FRAME_LIMIT)
+    wire._require(wire.fingerprint_v1(raw) == expected_fingerprint, "CURRENT_ORIGINAL_MISMATCH")
+    original = wire._verified(raw, f"{role}_original", key)
+    return original, expiry, head["issued_ns"]
+
+
+def _verify_host(host, ref, roster, cutoff, now):
+    wire._exact(host, {**wire._PUBLIC_SCOPE, "host_allowance_ref": ref, "hostname": "edgexpert-7aa9"},
+                ("issued_ns", "expires_ns", "slot_limit_bytes", "hosts"))
+    expiry = _interval(host, cutoff, now)
+    ceiling, rows = host["slot_limit_bytes"], host["hosts"]
+    wire._require(type(ceiling) is int and 0 < ceiling <= 40_000_000_000
+                  and type(rows) is list and 1 <= len(rows) <= 8, "INVALID_S2_CAPACITY")
+    expected, physical = {}, set()
+    wire._require(type(roster) is list and len(roster) == len(rows), "INCOMPLETE_S2_HOST_ROSTER")
+    for enrolled in roster:
+        wire._require(type(enrolled) is dict and set(enrolled) == {"host_id", "hostname", "quantum", "enrolled_reserve"}
+                      and type(enrolled["host_id"]) is str and enrolled["host_id"] not in expected
+                      and type(enrolled["hostname"]) is str
+                      and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", enrolled["hostname"]) is not None
+                      and enrolled["hostname"] not in physical
+                      and type(enrolled["quantum"]) is bool and type(enrolled["enrolled_reserve"]) is int
+                      and enrolled["enrolled_reserve"] > 0, "INVALID_ENROLLED_HOST")
+        expected[enrolled["host_id"]] = enrolled
+        physical.add(enrolled["hostname"])
+    host_ids, total, quantum = set(), 0, False
+    for row in rows:
+        memory = ("available_bytes", "candidate_bytes", "active_reserve", "enrolled_reserve")
+        wire._require(type(row) is dict and set(row) == {"host_id", "hostname", "quantum", *memory}
+                      and type(row["host_id"]) is str and row["host_id"] not in host_ids
+                      and type(row["quantum"]) is bool and all(type(row[key]) is int and row[key] >= 0 for key in memory)
+                      and row["enrolled_reserve"] > 0, "INVALID_S2_HOST_RECORD")
+        wire._require(row["host_id"] in expected, "UNENROLLED_S2_HOST")
+        enrolled = expected[row["host_id"]]
+        wire._require(all(type(row[key]) is type(value) and row[key] == value for key, value in enrolled.items())
+                      and (row["host_id"] != "HOST_NEARLINE_01" or row["hostname"] == "edgexpert-7aa9"),
+                      "SIGNED_AND_ENROLLED_HOST_ROSTER_DIFFER")
+        host_ids.add(row["host_id"])
+        total += row["candidate_bytes"]
+        quantum = quantum or row["quantum"]
+        available = row["available_bytes"] - row["candidate_bytes"] - max(row["active_reserve"], row["enrolled_reserve"])
+        wire._require(available >= (76_000_000_000 if row["quantum"] else 0)
+                      and (row["candidate_bytes"] > 0) == (row["host_id"] == "HOST_NEARLINE_01"),
+                      "SIGNED_S2_RESERVES_INSUFFICIENT")
+    wire._require(quantum and "HOST_NEARLINE_01" in host_ids and total <= ceiling, "INVALID_S2_CAPACITY")
+    return expiry
+
+
+def _verify_originals(*, binding, keys, read, admission, calculate, roster, time_ns):
+    cutoff = _native_utc_nanoseconds(binding.advisory_cutoff.isoformat())
+    number_generation, review_generation, host_generation = binding.custody_generations
+    number, number_head, number_head_issued = _read_original("number", keys["number"],
+        binding.numeric_original_fingerprint, number_generation, read, cutoff, time_ns)
+    review, review_head, review_head_issued = _read_original("review", keys["review"],
+        binding.review_original_fingerprint, review_generation, read, cutoff, time_ns)
+    host, host_head, host_head_issued = _read_original("host", keys["host"], binding.host_original_fingerprint,
+        host_generation, read, cutoff, time_ns)
+    source_cutoff = datetime.fromisoformat(number["source_cutoff"])
+    wire._require(source_cutoff.tzinfo is UTC, "SOURCE_CUTOFF_MUST_BE_UTC")
+    common = {**wire._PUBLIC_SCOPE, "input_fingerprint": binding.input_fingerprint,
+              "source_cutoff": source_cutoff.isoformat(), "source": admission(source_cutoff)}
+    result, independent = calculate()
+    wire._exact(number, {**common, "number": result, "unit": "PERCENT", "start_byte": 78, "end_byte": 91,
+                         "literal_start_byte": 85, "literal_end_byte": 90}, ("issued_ns", "expires_ns"))
+    wire._exact(review, {**common, "number": independent, "decision": "FIXED_SPREAD_UNCHANGED",
+                         "number_fingerprint": binding.numeric_original_fingerprint}, ("issued_ns", "expires_ns"))
+    result_expiry, review_expiry = _interval(number, cutoff, time_ns), _interval(review, cutoff, time_ns)
+    host_expiry = _verify_host(host, binding.host_allowance_ref, roster, cutoff, time_ns)
+    wire._require(result == independent and _native_utc_nanoseconds(source_cutoff.isoformat()) <= number["issued_ns"]
+                  <= review["issued_ns"] and number["issued_ns"] <= number_head_issued
+                  and review["issued_ns"] <= review_head_issued and host["issued_ns"] <= host_head_issued,
+                  "SIGNED_ORIGINALS_OUT_OF_ORDER")
+    return min(number_head, review_head, host_head, result_expiry, review_expiry, host_expiry,
+               _native_utc_nanoseconds(common["source"]["source_valid_until"]))
+
+
+def _ssh_argv(path, windows_root):
+    from .owner_source_use_windows import _treasury_system_directories_v1
+
+    wire._require(os.name == "nt", "WINDOWS_SOURCE_STATION_REQUIRED")
+    try:
+        installed_windows, installed_system = _treasury_system_directories_v1()
+    except RuntimeError as exc:
+        raise wire.TreasuryTransportError("WINDOWS_SYSTEM_FOLDER_UNAVAILABLE") from exc
+    wire._require(type(windows_root) is str and Path(windows_root) == Path(os.environ["SystemRoot"])
+                  == Path(os.environ["WINDIR"]) == installed_windows
+                  and installed_system == installed_windows / "System32", "WINDOWS_STATION_ROOT_CHANGED")
+    ssh = installed_system / "OpenSSH" / "ssh.exe"
+    wire._require(ssh.resolve(strict=True) == ssh and ssh.is_file(), "PINNED_SYSTEM_SSH_UNAVAILABLE")
+    options = ("HostName=10.250.0.2", "HostKeyAlias=10.250.0.2", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
+               f"UserKnownHostsFile={path / 'known_hosts'}", "GlobalKnownHostsFile=NUL", "IdentitiesOnly=yes",
+               "IdentityAgent=none", "BatchMode=yes", "ClearAllForwardings=yes", "ForwardAgent=no",
+               "ControlMaster=no", "ConnectionAttempts=1", "ConnectTimeout=5")
+    return (str(ssh), "-F", "NUL", "-T", "-b", "10.250.0.1", *(
+        piece for option in options for piece in ("-o", option)), "-i", str(path / "ssh-identity"),
+        "qtt-l09-receiver@bottomA", "qtt-l09-receiver")
+
+
+def run_public_preflight(*, authority, binding, endorsement_ref, preflight_ref, snapshots):
+    from .owner_source_use_windows import _treasury_ledger_custody_v1
+
+    deadline = time.monotonic_ns() + 60_000_000_000
+    root = authority._root
+
+    def current(read, keys, roster):
+        wire._require(time.monotonic_ns() < deadline, "TRANSPORT_TIMEOUT")
+        source = authority.require_treasury_local_receiver_v1(binding=binding, endorsement_ref=endorsement_ref,
+                                                              preflight_ref=preflight_ref)
+        now = datetime.now(UTC)
+
+        def admission(cutoff):
+            current_source = _treasury_document_binding_v1(authority, snapshots, cutoff, now)
+            wire._require((current_source["source_review_ref"], current_source["source_use_ref"]) == source
+                          and current_source["input_lock_ref"] == binding.input_lock_ref
+                          and tuple(current_source["source_epoch_refs"]) == binding.source_epoch_refs,
+                          "SOURCE_HEAD_CHANGED")
+            return current_source
+
+        return min(_verify_originals(binding=binding, keys=keys, read=read, admission=admission,
+            calculate=lambda: (_derive_treasury_document_number_v1(snapshots), _recheck_treasury_document_number_v1(snapshots)),
+            roster=roster, time_ns=time.time_ns()), _native_utc_nanoseconds(binding.expires_at.isoformat()))
+
+    with _native_station(root) as (path, hold, read):
+        settings, keys = _station_facts(read)
+        argv = _ssh_argv(path, settings["windows_root"])
+        roster = settings["host_roster"]
+        signing = Ed25519PrivateKey.from_private_bytes(read("sender.ed25519", 32))
+        wire._require(settings["destination_ref"] == binding.receipt_destination_ref
+                      and settings["keys"]["receiver"] == binding.recipient_key_hex
+                      and signing.public_key().public_bytes_raw().hex() == binding.source_key_hex
+                      and binding.source_key_hex not in settings["keys"].values(), "WRONG_COMMISSIONED_STATION")
+        for name in ("known_hosts", "ssh-identity"):
+            hold(path / name)
+        with _treasury_ledger_custody_v1(root) as ledger:
+            peer = wire._Peer(signing, keys["receiver"], ledger)
+            tokenizer = path / "tokenizer"
+            hold(tokenizer, True)
+            assets = tuple(map(tuple, settings["tokenizer_assets"]))
+            for name, _ in assets:
+                wire._require(type(name) is str and name == Path(name).name and name not in {".", ".."}, "TOKENIZER_ASSET_PATH")
+                hold(tokenizer / name)
+            vocabulary = path / "nemotron-f42033d1-vocab-only.gguf"
+            hold(vocabulary)
+            verifier = TreasuryPublicInputVerifierV1(tokenizer, assets, vocabulary, settings["vocabulary_fingerprint"])
+            with authority._lock, _native_station(root) as (_, _, status):
+                current(status, keys, roster)
+            verified = verifier.verify_v1(snapshots=snapshots, deadline_monotonic_ns=deadline)
+            wire._require(type(verified.token_count) is int and 0 < verified.token_count <= 2048
+                          and wire.fingerprint_v1(verified.rendered) == binding.input_fingerprint, "REVIEWED_INPUT_CHANGED")
+            with authority._lock, _native_station(root) as (_, _, status):
+                expiry = min(current(status, keys, roster), time.time_ns() + 59_000_000_000)
+            channel = wire._Channel(wire._spawn(argv), deadline)
+            try:
+                offer = wire._begin_exchange(peer, channel, expiry, scope=wire._PUBLIC_SCOPE)
+                with authority._lock, _native_station(root) as (_, _, status):
+                    wire._require(expiry <= current(status, keys, roster), "SIGNED_WINDOW_SHORTENED")
+                    release = wire._release(peer, channel, offer, verified.rendered, verified.token_count)
+                reply = wire._read_reply(peer, channel, release)
+                with authority._lock, _native_station(root) as (_, _, status):
+                    current(status, keys, roster)
+                    wire._require(reply == wire.SYNTHETIC_REPLY, "INERT_REPLY_REQUIRED")
+                    return offer["dispatch"]
+            finally:
+                channel.close()
