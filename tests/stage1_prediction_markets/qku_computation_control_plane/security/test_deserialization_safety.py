@@ -87,6 +87,16 @@ def _synthetic_source_use_root(*, enrollment=None, private=None, mutate_observat
             return False
 
     class Kernel:
+        machine_codes = (0, 0x8664)
+        machine_query_success = 1
+        def GetCurrentProcess(self):
+            return ctypes.c_void_p(-1).value
+        def IsWow64Process2(self, handle, process, host):
+            assert handle == self.GetCurrentProcess()
+            for pointer, code in zip((process, host), self.machine_codes):
+                if code is not None:
+                    ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint16)).contents.value = code
+            return self.machine_query_success
         def GetCurrentProcessId(self):
             return 501
         def CreateFileW(self, name, access, sharing, security, creation, flags, template):
@@ -141,7 +151,7 @@ def _synthetic_source_use_root(*, enrollment=None, private=None, mutate_observat
     acl = dict(owner="S-1-5-18", protected=True, present=1, defaulted=0,
         aces=(("S-1-5-18", 0x1F01FF, 0, 0), ("S-1-5-32-544", 0x1F01FF, 0, 0),
               (enrollment.approval_sid, 0x1200A9, 0, 0)))
-    observed_sys = SimpleNamespace(version_info=(3, 14, 6), platform="win32", implementation=SimpleNamespace(_multiarch="win-amd64"),
+    observed_sys = SimpleNamespace(version_info=(3, 14, 6), platform="win32", implementation=SimpleNamespace(name="cpython"),
         flags=SimpleNamespace(isolated=1, no_site=1, ignore_environment=1, safe_path=1, dont_write_bytecode=1),
         prefix=str(installation / "runtime"), base_prefix=str(installation / "runtime"),
         exec_prefix=str(installation / "runtime"), base_exec_prefix=str(installation / "runtime"),
@@ -562,7 +572,13 @@ def _assert_source_use_native_extended(monkeypatch):
     changes = [
         lambda o: setattr(o.system, "version_info", (3, 14, 7)),
         lambda o: setattr(o.system, "platform", "linux"),
-        lambda o: setattr(o.system.implementation, "_multiarch", "win-arm64"),
+        lambda o: setattr(o.system.implementation, "name", "pypy"),
+        lambda o: setattr(o.api.kernel, "machine_codes", (0, 0xAA64)),
+        lambda o: setattr(o.api.kernel, "machine_codes", (0x8664, 0xAA64)),
+        lambda o: setattr(o.api.kernel, "machine_codes", (0x014C, 0x8664)),
+        lambda o: setattr(o.api.kernel, "machine_codes", (None, 0x8664)),
+        lambda o: setattr(o.api.kernel, "machine_codes", (0, None)),
+        lambda o: setattr(o.api.kernel, "machine_query_success", 0),
         lambda o: setattr(o.system, "prefix", "other-runtime"),
         lambda o: setattr(o.system, "executable", str(o.installation / "runtime/python.exe")),
         lambda o: o.system.path.append("writable-extension"),
@@ -583,6 +599,14 @@ def _assert_source_use_native_extended(monkeypatch):
         with pytest.raises((RuntimeError, ComputationControlPlaneError)):
             with _synthetic_source_use_root(mutate_observations=change):
                 raise AssertionError("inadmissible bootstrap accepted")
+
+    with monkeypatch.context() as patch:
+        # An older kernel without the export must fail before opening a path.
+        patch.setattr(native, "sys", SimpleNamespace(platform="win32"))
+        patch.setattr(ctypes, "WinDLL", lambda *_args, **_options:
+                      SimpleNamespace(GetCurrentProcess=lambda: -1), raising=False)
+        with pytest.raises(RuntimeError, match="OWNER_SOURCE_USE_NATIVE_BOUNDARY_REJECTED"):
+            native._native_system_v1()
 
     for kind, field, value in ((9, "attributes", 0x400), (9, "tag", 1),
                                (1, "links", 2), (1, "delete_pending", 1)):
