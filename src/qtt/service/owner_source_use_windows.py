@@ -55,6 +55,10 @@ def _native_system_v1():
     o = ctypes.WinDLL("ole32.dll", use_last_error=True, winmode=0x800)
     h, p, d, b = ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32
     k.GetCurrentProcess.argtypes, k.GetCurrentProcess.restype = [], h
+    machine_query = getattr(k, "IsWow64Process2", None)
+    _require(machine_query is not None)
+    machine_pointer = ctypes.POINTER(ctypes.c_uint16)
+    machine_query.argtypes, machine_query.restype = [h, machine_pointer, machine_pointer], b
     k.GetCurrentThread.argtypes, k.GetCurrentThread.restype = [], h
     k.GetCurrentProcessId.argtypes, k.GetCurrentProcessId.restype = [], d
     k.CloseHandle.argtypes, k.CloseHandle.restype = [h], b
@@ -379,11 +383,11 @@ def _read_control_bytes_v1(api, handle, size, maximum):
     return buffer.raw[:size]
 
 
-def _check_interpreter_v1(installation):
+def _check_interpreter_v1(api, installation):
     runtime = installation / "runtime"
     expected = (runtime / "python314.zip", runtime, installation / "app", installation / "deps")
     _require(sys.version_info[:3] == (3, 14, 6) and sys.platform == "win32" and os.name == "nt"
-             and ctypes.sizeof(ctypes.c_void_p) == 8 and getattr(sys.implementation, "_multiarch", None) == "win-amd64"
+             and ctypes.sizeof(ctypes.c_void_p) == 8 and sys.implementation.name == "cpython"
              and all(getattr(sys.flags, name) == 1 for name in ("isolated", "no_site", "ignore_environment", "safe_path", "dont_write_bytecode"))
              and sys.prefix == sys.base_prefix and sys.exec_prefix == sys.base_exec_prefix
              and os.path.normcase(sys.executable) == os.path.normcase(str(runtime / "pythonw.exe"))
@@ -394,6 +398,11 @@ def _check_interpreter_v1(installation):
              and len(sys.argv) == 1 and os.path.normcase(sys.argv[0])
              == os.path.normcase(str(installation / "app" / "qtt" / "service" / "owner_source_use_windows.py"))
              and os.path.normcase(__file__) == os.path.normcase(sys.argv[0]))
+    process_machine, native_machine = ctypes.c_uint16(0xFFFF), ctypes.c_uint16(0xFFFF)
+    # UNKNOWN process machine means native execution. Require an AMD64 host.
+    _require(api.kernel.IsWow64Process2(api.kernel.GetCurrentProcess(), ctypes.byref(process_machine),
+                                       ctypes.byref(native_machine))
+             and (process_machine.value, native_machine.value) == (0, 0x8664))
 
 
 def _bind_native_module_identity_v1():
@@ -427,7 +436,7 @@ def _bootstrap_owner_source_use_v1():
         sid = _check_principal_v1(_observe_principal_v1(api))
         program_files, program_data = _known_folders_v1(api)
         installation = program_files / "QTT" / "OwnerControl"
-        _check_interpreter_v1(installation)
+        _check_interpreter_v1(api, installation)
         for anchor in (program_files, program_data):
             _open_control_object_v1(api, anchor / "QTT", True, sid, retained)
             _open_control_object_v1(api, anchor / "QTT" / "OwnerControl", True, sid, retained)
