@@ -15,6 +15,9 @@ from tools.ci_branch_context import (
     L09_TREASURY_RECEIVER_BRANCH,
     L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH,
     L09_TREASURY_RECEIVER_GOVERNANCE_PATHS,
+    L09_WINDOWS_BOOTSTRAP_REPAIR_BRANCH,
+    L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_BRANCH,
+    L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_PATHS,
     is_owner_authorized_validation_branch,
     normalize_branch_context,
     S1_KALSHI_FEE_ROUNDING_CASHFLOW_BRANCH,
@@ -84,6 +87,28 @@ L09_SYNTHETIC_HANDOFF_POSTIMAGES = {
     ),
     "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
         "M", "515d2489b4fc3af8560a50f7a4c9fff2140cf1a3",
+    ),
+}
+
+L09_WINDOWS_BOOTSTRAP_REPAIR_POSTIMAGES = {
+    "src/qtt/service/owner_source_use_windows.py": ("M", "f1ffbb07ee996c7d85e4ce4936590f04ed37e339"),
+    "tests/source_evidence/test_source_fact_binding_connector_semantic_readiness_static.py": (
+        "M", "8938f1301380ada012223988f60abd2d072bfd06",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/security/test_deserialization_safety.py": (
+        "M", "ac376138d70e5618e2b8c04f4c7f090c6dbe505b",
+    ),
+    "tools/validate_no_runtime_artifacts.py": ("M", "3928a950be0be13ea290544b58e1d1fa5e44d504"),
+}
+
+_L09_PAIRED_SCOPES = {
+    L09_SYNTHETIC_HANDOFF_BRANCH: ("L09-SYNTHETIC-HANDOFF", L09_SYNTHETIC_HANDOFF_POSTIMAGES),
+    L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH: (
+        "L09-SYNTHETIC-HANDOFF-GOVERNANCE", L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS,
+    ),
+    L09_WINDOWS_BOOTSTRAP_REPAIR_BRANCH: ("L09-WINDOWS-BOOTSTRAP-REPAIR", L09_WINDOWS_BOOTSTRAP_REPAIR_POSTIMAGES),
+    L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_BRANCH: (
+        "L09-WINDOWS-BOOTSTRAP-REPAIR-GOVERNANCE", L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_PATHS,
     ),
 }
 
@@ -3547,17 +3572,19 @@ def explain_pr_scope_decision(branch: str, path: str) -> dict[str, object]:
             "reason": "registered_exact_path" if allowed else "path_not_registered_for_pr_scope",
         }
     receiver_branch = normalize_branch_context(branch_name)
-    if receiver_branch in {L09_SYNTHETIC_HANDOFF_BRANCH, L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH}:
-        product = receiver_branch == L09_SYNTHETIC_HANDOFF_BRANCH
-        paths = L09_SYNTHETIC_HANDOFF_POSTIMAGES if product else L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS
+    if receiver_branch in _L09_PAIRED_SCOPES:
+        scope_id, paths = _L09_PAIRED_SCOPES[receiver_branch]
         registered = path in paths
         allowed = registered and is_owner_authorized_validation_branch(receiver_branch)
         return {
             "allowed": allowed,
             "branch": receiver_branch,
             "normalized_path": normalized,
-            "pr_id": "L09-SYNTHETIC-HANDOFF" if product else "L09-SYNTHETIC-HANDOFF-GOVERNANCE",
-            "matched_rule": f"exact:{path}" if allowed else "no_admitted_l09_synthetic_scope_rule",
+            "pr_id": scope_id,
+            "matched_rule": f"exact:{path}" if allowed else (
+                "no_admitted_l09_synthetic_scope_rule" if scope_id.startswith("L09-SYNTHETIC-")
+                else "no_admitted_l09_windows_bootstrap_repair_scope_rule"
+            ),
             "reason": ("registered_exact_path" if allowed else "checkout_outside_approved_change" if registered
                        else "path_not_registered_for_pr_scope"),
         }
