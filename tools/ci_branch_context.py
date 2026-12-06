@@ -260,11 +260,33 @@ _L09_SYNTHETIC_BASE = "fbd7e3a4acd1ee636078984c098a02abdf2af4f0"
 _L09_SYNTHETIC_BASE_TREE = "1926fa8e1019926d57c407bbe790d69c0198b23f"
 _L09_SYNTHETIC_GOVERNANCE_REGISTRY_BLOB = "525b9a9d4b48e377a966a0996fbf311b85f471f6"
 _L09_SYNTHETIC_GOVERNANCE_CONTEXT_BLAKE2B = "6783fde32f342a434ae9828ee2e9b01d54b6f8140e5c9e67af82380a6eb87758"
-_L09_SYNTHETIC_HANDOFF_BRANCHES = frozenset({L09_SYNTHETIC_HANDOFF_BRANCH, L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH})
-_L09_SINGLE_PARENT_BRANCHES = frozenset({L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH, *_L09_SYNTHETIC_HANDOFF_BRANCHES})
-L09_TREASURY_RECEIVER_SCOPE_BRANCHES = frozenset(
-    {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH, *_L09_SYNTHETIC_HANDOFF_BRANCHES}
-)
+L09_WINDOWS_BOOTSTRAP_REPAIR_BRANCH = "codex/l09-windows-bootstrap-repair"
+L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_BRANCH = "codex/l09-windows-bootstrap-repair-governance"
+L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_PATHS = L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS
+_L09_WINDOWS_BOOTSTRAP_REPAIR_BASE = "78e263d00adc80dc832e5a5c5a6d9bbc49559ce2"
+_L09_WINDOWS_BOOTSTRAP_REPAIR_BASE_TREE = "39811142bae043d340d953219d146d2a1d143941"
+_L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_REGISTRY_BLOB = "d7ff2bb30d49683f628998f15fa1a885fa49a075"
+_L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_CONTEXT_BLAKE2B = "a627a3ffc363d98939ff79efba57bf5327fa4f7b0762f326e91a6d88ed8a2457"
+_L09_PAIRED_GOVERNANCE = {
+    L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH: (
+        _L09_SYNTHETIC_BASE, _L09_SYNTHETIC_BASE_TREE, L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS,
+        _L09_SYNTHETIC_GOVERNANCE_REGISTRY_BLOB,
+        "_L09_SYNTHETIC_GOVERNANCE_CONTEXT_BLAKE2B", _L09_SYNTHETIC_GOVERNANCE_CONTEXT_BLAKE2B,
+    ),
+    L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_BRANCH: (
+        _L09_WINDOWS_BOOTSTRAP_REPAIR_BASE, _L09_WINDOWS_BOOTSTRAP_REPAIR_BASE_TREE,
+        L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_PATHS, _L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_REGISTRY_BLOB,
+        "_L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_CONTEXT_BLAKE2B", _L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_CONTEXT_BLAKE2B,
+    ),
+}
+_L09_PAIRED_PRODUCT_GOVERNANCE = {
+    L09_SYNTHETIC_HANDOFF_BRANCH: L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH,
+    L09_WINDOWS_BOOTSTRAP_REPAIR_BRANCH: L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_BRANCH,
+}
+_L09_SINGLE_PARENT_BRANCHES = frozenset({
+    L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH, *_L09_PAIRED_GOVERNANCE, *_L09_PAIRED_PRODUCT_GOVERNANCE,
+})
+L09_TREASURY_RECEIVER_SCOPE_BRANCHES = frozenset({L09_TREASURY_RECEIVER_BRANCH, *_L09_SINGLE_PARENT_BRANCHES})
 _L09_RECEIVER_GOVERNANCE_CONTEXT_BLAKE2B = "8708667ce4b12d342d8f75b7d74f159cacbccf5a459ae5da1bca3a8da9467b46"
 _L09_RECEIVER_GOVERNANCE_POSTIMAGES = {
     "src/qtt/service/owner_source_use_windows.py": ("M", "fe8bfd98842a5ec908e494fed0b4a25a2917570f"),
@@ -3140,20 +3162,20 @@ def _l09_receiver_governance_matches(repo_root: pathlib.Path, head: str) -> bool
     return blake2b(context.replace(assignment, neutral), digest_size=32).hexdigest() == digest
 
 
-def _l09_synthetic_governance_matches(repo_root: pathlib.Path, fields: list[str]) -> bool:
-    if (len(fields) != 3 or fields[2] != _L09_SYNTHETIC_BASE
-        or _l09_receiver_commit(repo_root, _L09_SYNTHETIC_BASE)[:2] != [_L09_SYNTHETIC_BASE, _L09_SYNTHETIC_BASE_TREE]):
+def _l09_paired_governance_matches(repo_root: pathlib.Path, fields: list[str], branch: str) -> bool:
+    base, tree, paths, registry_blob, digest_name, digest = _L09_PAIRED_GOVERNANCE[branch]
+    if (len(fields) != 3 or fields[2] != base
+        or _l09_receiver_commit(repo_root, base)[:2] != [base, tree]):
         return False
-    delta = _l09_receiver_delta(repo_root, _L09_SYNTHETIC_BASE, fields[0])
-    if (set(delta) != L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS
-        or delta["tools/validation_scope_registry.py"] != ("M", _L09_SYNTHETIC_GOVERNANCE_REGISTRY_BLOB)
+    delta = _l09_receiver_delta(repo_root, base, fields[0])
+    if (set(delta) != paths
+        or delta["tools/validation_scope_registry.py"] != ("M", registry_blob)
         or delta[_G1_GOVERNANCE_CONTEXT_PATH][0] != "M"):
         return False
     context = subprocess.check_output(
         ["git", "--no-replace-objects", "cat-file", "blob", delta[_G1_GOVERNANCE_CONTEXT_PATH][1]], cwd=repo_root,
     )
-    digest = _L09_SYNTHETIC_GOVERNANCE_CONTEXT_BLAKE2B
-    assignment = f'\n_L09_SYNTHETIC_GOVERNANCE_CONTEXT_BLAKE2B = "{digest}"\n'.encode("ascii")
+    assignment = f'\n{digest_name} = "{digest}"\n'.encode("ascii")
     if context.count(assignment) != 1:
         return False
     neutral = assignment.replace(digest.encode("ascii"), b"0" * 64)
@@ -3162,7 +3184,11 @@ def _l09_synthetic_governance_matches(repo_root: pathlib.Path, fields: list[str]
 
 def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool:
     """Admit an exact reviewed L09 governance or product checkout."""
-    from tools.validation_scope_registry import L09_SYNTHETIC_HANDOFF_POSTIMAGES, L09_TREASURY_RECEIVER_POSTIMAGES
+    from tools.validation_scope_registry import (
+        L09_SYNTHETIC_HANDOFF_POSTIMAGES,
+        L09_TREASURY_RECEIVER_POSTIMAGES,
+        L09_WINDOWS_BOOTSTRAP_REPAIR_POSTIMAGES,
+    )
 
     if branch not in L09_TREASURY_RECEIVER_SCOPE_BRANCHES:
         return False
@@ -3176,16 +3202,20 @@ def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool
         required_fields = 3 if branch in _L09_SINGLE_PARENT_BRANCHES else 4
         if len(head_fields) != required_fields or head_fields[1] != tested_fields[1]:
             return False
-        if branch == L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH:
-            if base != _L09_SYNTHETIC_BASE or not _l09_synthetic_governance_matches(repo_root, head_fields):
+        if branch in _L09_PAIRED_GOVERNANCE:
+            if base != _L09_PAIRED_GOVERNANCE[branch][0] or not _l09_paired_governance_matches(repo_root, head_fields, branch):
                 return False
-        elif branch == L09_SYNTHETIC_HANDOFF_BRANCH:
+        elif branch in _L09_PAIRED_PRODUCT_GOVERNANCE:
+            governance_branch = _L09_PAIRED_PRODUCT_GOVERNANCE[branch]
+            protected_base = _L09_PAIRED_GOVERNANCE[governance_branch][0]
             approved_base = _l09_receiver_commit(repo_root, base)
-            if head_fields[2] != base or len(approved_base) != 4 or approved_base[2] != _L09_SYNTHETIC_BASE:
+            if head_fields[2] != base or len(approved_base) != 4 or approved_base[2] != protected_base:
                 return False
             governance = _l09_receiver_commit(repo_root, approved_base[3])
-            if (not _l09_synthetic_governance_matches(repo_root, governance) or approved_base[1] != governance[1]
-                or _l09_receiver_delta(repo_root, base, tested) != L09_SYNTHETIC_HANDOFF_POSTIMAGES):
+            postimages = (L09_SYNTHETIC_HANDOFF_POSTIMAGES if branch == L09_SYNTHETIC_HANDOFF_BRANCH
+                          else L09_WINDOWS_BOOTSTRAP_REPAIR_POSTIMAGES)
+            if (not _l09_paired_governance_matches(repo_root, governance, governance_branch)
+                or approved_base[1] != governance[1] or _l09_receiver_delta(repo_root, base, tested) != postimages):
                 return False
         elif branch == L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH:
             if base != L09_TREASURY_RECEIVER_GOVERNANCE_BASE or not _l09_receiver_governance_matches(repo_root, head):
@@ -3203,9 +3233,9 @@ def l09_receiver_checkout_admitted(repo_root: pathlib.Path, branch: str) -> bool
                 or _l09_receiver_delta(repo_root, base, tested) != L09_TREASURY_RECEIVER_POSTIMAGES):
                 return False
         delta = _l09_receiver_delta(repo_root, base, tested)
-        if branch == L09_SYNTHETIC_HANDOFF_BRANCH:
+        if branch in _L09_PAIRED_PRODUCT_GOVERNANCE:
             # An exact product delta needs the sealed policy on disk as well.
-            delta.update(_l09_receiver_delta(repo_root, _L09_SYNTHETIC_BASE, base))
+            delta.update(_l09_receiver_delta(repo_root, protected_base, base))
         paths = sorted(delta)
         if any((repo_root / path).is_symlink() for path in paths):
             return False
