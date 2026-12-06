@@ -482,6 +482,11 @@ class OwnerSourceUseControllerV1:
         self._pending_ref, self._preview = request, preview
         return request, preview
 
+    def run_treasury_synthetic_handoff_v1(self, handoff):
+        from .treasury_receiver import _run_synthetic_candidate_v1
+
+        return _run_synthetic_candidate_v1(self, handoff)
+
     def _confirm_prepared_v1(self):
         from .owner_source_use_windows import _start_native_operation_v1
 
@@ -605,9 +610,12 @@ class OwnerSourceUseControllerV1:
     def stop_v1(self):
         from .owner_source_use_windows import _cancel_native_operation_v1
 
-        self._closed = True
-        if self._authority is not None:
-            self._authority.stop_v1()
+        if self._authority is None:
+            self._closed = True
+        else:
+            with self._authority._lock:
+                self._closed = True
+                self._authority.stop_v1()
         self._pending_ref = self._preview = self._enrollment_pending = self._enrollment_pending_deadline = None
         _cancel_native_operation_v1(self._root)
 

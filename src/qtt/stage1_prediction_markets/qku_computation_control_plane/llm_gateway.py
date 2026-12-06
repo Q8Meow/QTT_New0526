@@ -1431,6 +1431,10 @@ def _treasury_offline_proof_packet_v1(task, snapshots) -> bytes:
 
 def _treasury_validate_supplied_response_v1(bounded, raw, numeric):
     _lp07_require(len(raw) <= 512, ReasonCode.BUDGET_EXCEEDED, "supplied proof response exceeds byte cap")
+    return _treasury_validate_response_v1(bounded, raw, numeric)
+
+
+def _treasury_validate_response_v1(bounded, raw, numeric):
     rows, abstention = _lp07_response_rows(bounded.read_output(raw))
     if abstention is not None:
         return None, abstention

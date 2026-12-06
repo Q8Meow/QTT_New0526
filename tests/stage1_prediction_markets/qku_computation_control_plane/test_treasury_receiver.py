@@ -1,6 +1,8 @@
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 import json
 import os
 import sqlite3
@@ -94,6 +96,10 @@ def test_signed_capacity_is_a_single_attempt_across_process_restarts(setup_trans
     accepted = receiver._read_record(receiver_ledger, "receiver_result")
     assert accepted == receiver._read_record(source.ledger, "source_result")
     facts = receiver._verified(accepted, "inert_reply", target_key.public_key())
+    assert facts["mode"] == "SUPPLIED_RESPONSE_ONLY"
+    assert json.loads(receiver.SYNTHETIC_REPLY) == {
+        "disposition": "ABSTAIN", "claims": [], "abstention_code": "TASK_OUTSIDE_SCOPE",
+    }
     assert facts["content_fingerprint"] == receiver.fingerprint_v1(receiver.SYNTHETIC_REQUEST)
     assert facts["length"] == len(receiver.SYNTHETIC_REQUEST)
     assert receiver._read_record(source.ledger, "source_claim") is not None
@@ -343,5 +349,417 @@ def test_commissioned_dispatch_joins_source_gate_and_signed_process_delivery(tmp
             dispatch = preflight_treasury_local_receiver_v1(**invoke)
             signed_receipt = wire._read_record(source_ledger, "source_result")
             facts = wire._verified(signed_receipt, "inert_reply", keys["receiver"].public_key())
+            assert facts["mode"] == "PUBLIC_RECEIVER_PREFLIGHT_ONLY"
             assert (facts["dispatch"], facts["content_fingerprint"], facts["native_tokens"]) == (dispatch, payload_id, 53)
             assert wire._read_record(recipient_ledger, "receiver_result") == signed_receipt
+
+
+@pytest.fixture
+def synthetic_handoff_controller():
+    from tests.stage1_prediction_markets.qku_computation_control_plane.security.test_deserialization_safety import (
+        _synthetic_source_use_root,
+    )
+
+    with _synthetic_source_use_root() as protected:
+        yield protected.controller
+
+
+def test_synthetic_handoff_accepts_only_the_signed_grounded_fixture(synthetic_handoff_controller):
+    controller = synthetic_handoff_controller
+    with receiver.SyntheticTreasuryHandoffV1(controller) as handoff:
+        assert handoff.source_ledger.parent != handoff.recipient_ledger.parent
+        number = receiver._read_record(handoff.source_ledger, "number_original")
+        review = receiver._read_record(handoff.source_ledger, "number_review")
+        assert handoff._number_key.public_bytes_raw() != handoff._reviewer_key.public_bytes_raw()
+        original = receiver._verified(number, "synthetic_number_original", handoff._number_key)
+        independent = receiver._verified(review, "synthetic_number_review", handoff._reviewer_key)
+        assert independent["original_fingerprint"] == receiver.fingerprint_v1(number)
+        assert independent["decision"] == "INDEPENDENT_FIXTURE_MATCH"
+        assert original["numeric_quote"] == independent["numeric_quote"] == "7.250"
+        assert (original["literal_start_byte"], original["literal_end_byte"]) == (13, 18)
+        assert (original["unit"], original["basis"]) == ("PERCENT", "ORIGINAL_FIXED_SPREAD")
+
+        endorsement = receiver._read_record(handoff.source_ledger, "source_endorsement")
+        execution = receiver._read_record(handoff.source_ledger, "source_execution")
+        owner_key = handoff._owner_key.public_key()
+        purpose = receiver._verified(endorsement, "synthetic_candidate_endorsement", owner_key)
+        dispatch = receiver._verified(execution, "synthetic_candidate_execution", owner_key)
+        assert purpose == {**dispatch, "issued_tick": purpose["issued_tick"]}
+        assert (purpose["number_fingerprint"], purpose["review_fingerprint"]) == (
+            receiver.fingerprint_v1(number), receiver.fingerprint_v1(review),
+        )
+        assert purpose["input_fingerprint"] == receiver.fingerprint_v1(receiver.SYNTHETIC_CANDIDATE_REQUEST_V1)
+        assert purpose["source_cutoff_tick"] == original["source_cutoff_tick"]
+        assert (purpose["source_cutoff_tick"] < original["issued_tick"] < independent["review_tick"]
+                < purpose["issued_tick"] < dispatch["issued_tick"] < dispatch["advisory_cutoff_tick"])
+
+        receipt = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert (receipt.disposition, receipt.reason, receipt.last_proved_stage, receipt.delivery) == (
+            "GROUNDED", None, "PUBLISHED", "RECEIVED",
+        )
+        claim = receipt.claim
+        assert claim is not None
+        assert (claim.source_ref, claim.source_sha256, claim.start_byte, claim.end_byte) == (
+            "QTT::L09::SYNTHETIC_CANDIDATE::SOURCE", sha256(b"Fixture rate 7.250%").hexdigest(), 0, 19,
+        )
+        assert (claim.text, claim.numeric_quote, claim.unit, claim.basis) == (
+            "Fixture rate 7.250%", "7.250", "PERCENT", "ORIGINAL_FIXED_SPREAD",
+        )
+
+        signed_result = receiver._read_record(handoff.recipient_ledger, "receiver_result")
+        assert receiver._read_record(handoff.source_ledger, "source_result") == signed_result
+        result = receiver._verified(signed_result, "synthetic_candidate_result", handoff._peer.peer_key)
+        assert result["dispatch"] == receipt.dispatch_ref
+        assert result["assignment"] == "QTT::L09::SYNTHETIC_CANDIDATE::ONE_SHOT"
+        assert result["mode"] == "SUPPLIED_SYNTHETIC_CANDIDATE_ONLY"
+        assert (result["endorsement_fingerprint"], result["execution_fingerprint"]) == (
+            receiver.fingerprint_v1(endorsement), receiver.fingerprint_v1(execution),
+        )
+        assert result["response_length"] == len(receiver.SYNTHETIC_CANDIDATE_REPLY_V1)
+        assert result["response_digest"] == receiver.fingerprint_v1(receiver.SYNTHETIC_CANDIDATE_REPLY_V1)
+        assert (result["generated_tokens"], result["model_loads"], result["model_calls"]) == (0, 0, 0)
+        signed_terminal = receiver._read_record(handoff.source_ledger, "source_terminal")
+        terminal = receiver._verified(signed_terminal, "synthetic_candidate_terminal",
+                                      handoff._peer.signing_key.public_key())
+        assert receipt.terminal_ref == receiver.fingerprint_v1(signed_terminal)
+        assert (terminal["dispatch"], terminal["result_fingerprint"], terminal["scope"]) == (
+            receipt.dispatch_ref, receiver.fingerprint_v1(signed_result), "VALIDATION_ONLY",
+        )
+        assert terminal["claim_fingerprint"] == receiver.fingerprint_v1(receiver._canonical(asdict(claim)))
+        prepared = receiver._read_record(handoff.source_ledger, "source_publication_prepared")
+        preparation = receiver._verified(prepared, "synthetic_candidate_publication_prepared",
+                                         handoff._peer.signing_key.public_key())
+        assert (preparation["dispatch"], preparation["terminal_fingerprint"], preparation["scope"]) == (
+            receipt.dispatch_ref, receipt.terminal_ref, "PREPARATION_ONLY",
+        )
+        assert (preparation["result_fingerprint"], preparation["claim_fingerprint"]) == (
+            terminal["result_fingerprint"], terminal["claim_fingerprint"],
+        )
+        assert receiver._read_record(handoff.source_ledger, "source_publication") is None
+        assert receiver._read_record(handoff.source_ledger, "source_withheld") is None
+        fixture_directory = handoff.source_ledger.parent.parent
+    assert not fixture_directory.exists()
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("wrong_reviewer", "SYNTHETIC_NUMERIC_NOT_CURRENT"),
+    ("early_advisory_tick", "SYNTHETIC_APPROVAL_NOT_CURRENT"),
+])
+def test_synthetic_handoff_denies_disallowed_source_custody_before_transport(
+    synthetic_handoff_controller, monkeypatch, fault, reason,
+):
+    controller = synthetic_handoff_controller
+    with receiver.SyntheticTreasuryHandoffV1(controller) as handoff:
+        if fault == "wrong_reviewer":
+            raw = receiver._read_record(handoff.source_ledger, "number_review")
+            review = receiver._verified(raw, "synthetic_number_review", handoff._reviewer_key)
+            wrong_signer = receiver._signed("synthetic_number_review", review, handoff._peer.signing_key)
+            with closing(sqlite3.connect(handoff.source_ledger)) as database, database:
+                database.execute("UPDATE receipt SET signed_text = ? WHERE purpose = 'number_review'", (wrong_signer,))
+        else:
+            monkeypatch.setattr(handoff, "_advisory_tick", handoff._advisory_tick - 1)
+
+        def no_transport(_):
+            pytest.fail("invalid synthetic custody started a recipient")
+
+        monkeypatch.setattr(receiver, "_spawn", no_transport)
+        blocked = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert (blocked.disposition, blocked.reason, blocked.dispatch_ref, blocked.terminal_ref, blocked.claim) == (
+            "BLOCKED", reason, None, None, None,
+        )
+        assert (blocked.last_proved_stage, blocked.delivery) == ("NO_NEW_CLAIM", "NOT_ATTEMPTED")
+        assert receiver._read_record(handoff.source_ledger, "source_claim") is None
+        assert receiver._read_record(handoff.recipient_ledger, "receiver_claim") is None
+
+
+@pytest.mark.parametrize("fault", ["wrong_literal", "over_cap"])
+def test_synthetic_handoff_withholds_invalid_supplied_candidate(synthetic_handoff_controller, fault):
+    controller = synthetic_handoff_controller
+    response = receiver.SYNTHETIC_CANDIDATE_REPLY_V1
+    limit = len(response)
+    if fault == "wrong_literal":
+        candidate = json.loads(response)
+        candidate["claims"][0]["numeric_quote"] = "7.125"
+        response = receiver._canonical(candidate)
+    else:
+        limit -= 1
+    with receiver.SyntheticTreasuryHandoffV1(controller, supplied_response=response, reply_byte_limit=limit) as handoff:
+        withheld = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert withheld.disposition == "FAIL" and withheld.dispatch_ref is not None
+        assert withheld.claim is None and withheld.terminal_ref is None
+        body = receiver._read_record(handoff.recipient_ledger, "receiver_body")
+        assert body is not None
+        signed_result = receiver._read_record(handoff.recipient_ledger, "receiver_result")
+        if fault == "wrong_literal":
+            result = receiver._verified(signed_result, "synthetic_candidate_result", handoff._peer.peer_key)
+            assert result["response_digest"] == receiver.fingerprint_v1(response)
+            assert withheld.reason == "SYNTHETIC_CANDIDATE_REJECTED"
+            assert receiver._read_record(handoff.source_ledger, "source_result") == signed_result
+        else:
+            assert withheld.reason == "CHANNEL_CLOSED"
+            assert signed_result is None and receiver._read_record(handoff.source_ledger, "source_result") is None
+        assert receiver._read_record(handoff.source_ledger, "source_terminal") is None
+        assert receiver._read_record(handoff.source_ledger, "source_publication_prepared") is None
+
+
+def test_synthetic_handoff_withdrawal_after_ready_sends_no_body(synthetic_handoff_controller, monkeypatch):
+    controller = synthetic_handoff_controller
+    with receiver.SyntheticTreasuryHandoffV1(controller) as handoff:
+        attempted_writes = []
+        send, write = handoff._send_body_v1, handoff._write_v1
+
+        def withdraw_before_send(channel, frame):
+            assert receiver._read_record(handoff.recipient_ledger, "receiver_claim") is not None
+            handoff.withdraw_v1()
+            send(channel, frame)
+
+        def observe_write(channel, data):
+            attempted_writes.append(data)
+            write(channel, data)
+
+        monkeypatch.setattr(handoff, "_send_body_v1", withdraw_before_send)
+        monkeypatch.setattr(handoff, "_write_v1", observe_write)
+        withheld = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert (withheld.disposition, withheld.reason, withheld.last_proved_stage, withheld.delivery) == (
+            "BLOCKED", "SYNTHETIC_WITHDRAWAL", "RECEIVER_READY", "NOT_ATTEMPTED",
+        )
+        assert withheld.dispatch_ref is not None and withheld.terminal_ref is None and withheld.claim is None
+        offer = receiver._read_record(handoff.source_ledger, "source_claim")
+        assert attempted_writes == [offer + b"\n"]
+        assert receiver._read_record(handoff.source_ledger, "source_withdrawal") is not None
+        assert receiver._read_record(handoff.source_ledger, "source_release") is None
+        assert receiver._read_record(handoff.recipient_ledger, "receiver_body") is None
+        assert receiver._read_record(handoff.recipient_ledger, "receiver_result") is None
+        assert receiver._read_record(handoff.source_ledger, "source_terminal") is None
+        assert receiver._read_record(handoff.source_ledger, "source_publication_prepared") is None
+        signed_withheld = receiver._read_record(handoff.source_ledger, "source_withheld")
+        denial = receiver._verified(signed_withheld, "synthetic_candidate_withheld", handoff._peer.signing_key.public_key())
+        assert (denial["dispatch"], denial["delivery"], denial["validated_terminal_fingerprint"]) == (
+            withheld.dispatch_ref, "NOT_ATTEMPTED", None,
+        )
+
+
+def test_synthetic_handoff_stop_withholds_after_durable_validation(synthetic_handoff_controller, monkeypatch):
+    controller = synthetic_handoff_controller
+    with receiver.SyntheticTreasuryHandoffV1(controller) as handoff:
+        publish = handoff._publish_v1
+
+        def stop_before_visibility(dispatch, terminal, claim, *, deadline_ns):
+            assert claim.numeric_quote == "7.250"
+            assert receiver._read_record(handoff.source_ledger, "source_terminal") == terminal
+            assert receiver._read_record(handoff.source_ledger, "source_publication_prepared") is None
+            controller.stop_v1()
+            return publish(dispatch, terminal, claim, deadline_ns=deadline_ns)
+
+        monkeypatch.setattr(handoff, "_publish_v1", stop_before_visibility)
+        withheld = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert (withheld.disposition, withheld.reason, withheld.last_proved_stage, withheld.delivery) == (
+            "BLOCKED", "SYNTHETIC_SOURCE_NOT_CURRENT", "VALIDATED", "RECEIVED",
+        )
+        assert withheld.dispatch_ref is not None and withheld.claim is None
+        assert receiver._read_record(handoff.recipient_ledger, "receiver_body") is not None
+        signed_result = receiver._read_record(handoff.recipient_ledger, "receiver_result")
+        assert signed_result is not None and receiver._read_record(handoff.source_ledger, "source_result") == signed_result
+        signed_terminal = receiver._read_record(handoff.source_ledger, "source_terminal")
+        terminal = receiver._verified(signed_terminal, "synthetic_candidate_terminal",
+                                      handoff._peer.signing_key.public_key())
+        assert terminal["scope"] == "VALIDATION_ONLY"
+        assert withheld.terminal_ref == receiver.fingerprint_v1(signed_terminal)
+        assert receiver._read_record(handoff.source_ledger, "source_publication_prepared") is None
+        signed_withheld = receiver._read_record(handoff.source_ledger, "source_withheld")
+        denial = receiver._verified(signed_withheld, "synthetic_candidate_withheld", handoff._peer.signing_key.public_key())
+        assert (denial["dispatch"], denial["delivery"], denial["validated_terminal_fingerprint"]) == (
+            withheld.dispatch_ref, "RECEIVED", withheld.terminal_ref,
+        )
+
+
+def test_synthetic_handoff_expiry_during_durable_preparation_withholds_claim(
+    synthetic_handoff_controller, monkeypatch,
+):
+    controller = synthetic_handoff_controller
+    with receiver.SyntheticTreasuryHandoffV1(controller) as handoff:
+        record, read, real_clock = receiver._record, receiver._read_record, receiver.time
+        elapsed_ns = 0
+        prepared = []
+
+        def expire_after_preparation(ledger, purpose, wire):
+            nonlocal elapsed_ns
+            record(ledger, purpose, wire)
+            if ledger == handoff.source_ledger and purpose == "source_publication_prepared":
+                assert read(ledger, purpose) == wire
+                prepared.append(wire)
+                elapsed_ns = 10_000_000_000
+
+        monkeypatch.setattr(receiver, "_record", expire_after_preparation)
+        monkeypatch.setattr(receiver, "time", SimpleNamespace(
+            monotonic_ns=lambda: real_clock.monotonic_ns() + elapsed_ns,
+            time_ns=real_clock.time_ns, sleep=real_clock.sleep,
+        ))
+        withheld = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert (withheld.disposition, withheld.reason, withheld.last_proved_stage, withheld.delivery) == (
+            "FAIL", "CANDIDATE_TIMEOUT", "VALIDATED", "RECEIVED",
+        )
+        assert withheld.claim is None and withheld.dispatch_ref is not None
+        terminal = read(handoff.source_ledger, "source_terminal")
+        assert withheld.terminal_ref == receiver.fingerprint_v1(terminal)
+        prepared_wire, = prepared
+        assert read(handoff.source_ledger, "source_publication_prepared") == prepared_wire
+        assert read(handoff.source_ledger, "source_publication") is None
+        source_key = handoff._peer.signing_key.public_key()
+        preparation = receiver._verified(prepared_wire, "synthetic_candidate_publication_prepared", source_key)
+        assert (preparation["dispatch"], preparation["terminal_fingerprint"], preparation["scope"]) == (
+            withheld.dispatch_ref, withheld.terminal_ref, "PREPARATION_ONLY",
+        )
+        denial = receiver._verified(read(handoff.source_ledger, "source_withheld"),
+                                    "synthetic_candidate_withheld", source_key)
+        assert (denial["dispatch"], denial["reason"], denial["validated_terminal_fingerprint"]) == (
+            withheld.dispatch_ref, "CANDIDATE_TIMEOUT", withheld.terminal_ref,
+        )
+
+
+@pytest.mark.parametrize("can_readback", [True, False])
+def test_synthetic_handoff_interrupted_claim_never_sends_offer(synthetic_handoff_controller, monkeypatch, can_readback):
+    controller = synthetic_handoff_controller
+    with receiver.SyntheticTreasuryHandoffV1(controller) as handoff:
+        record, read = receiver._record, receiver._read_record
+        committed, readbacks = [], []
+
+        def lose_claim_acknowledgement(ledger, purpose, wire):
+            record(ledger, purpose, wire)
+            if ledger == handoff.source_ledger and purpose == "source_claim":
+                assert read(ledger, purpose) == wire
+                committed.append(wire)
+                raise receiver.TreasuryTransportError("RECEIPT_READBACK_FAILED")
+
+        def read_current_claim(ledger, purpose):
+            if ledger == handoff.source_ledger and purpose == "source_claim":
+                readbacks.append(purpose)
+                if not can_readback:
+                    raise sqlite3.OperationalError("fixture readback unavailable")
+            return read(ledger, purpose)
+
+        def no_offer(*_):
+            pytest.fail("an interrupted source claim attempted transport")
+
+        monkeypatch.setattr(receiver, "_record", lose_claim_acknowledgement)
+        monkeypatch.setattr(receiver, "_read_record", read_current_claim)
+        monkeypatch.setattr(handoff, "_write_v1", no_offer)
+        withheld = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert readbacks
+        offer, = committed
+        assert read(handoff.source_ledger, "source_claim") == offer
+        source_key = handoff._peer.signing_key.public_key()
+        facts = receiver._verified(offer, "synthetic_candidate_offer", source_key)
+        if can_readback:
+            assert (withheld.disposition, withheld.reason, withheld.last_proved_stage, withheld.dispatch_ref) == (
+                "FAIL", "SOURCE_CLAIM_COMMIT_INTERRUPTED", "SOURCE_CLAIM", facts["dispatch"],
+            )
+            denial = receiver._verified(read(handoff.source_ledger, "source_withheld"),
+                                        "synthetic_candidate_withheld", source_key)
+            assert (denial["dispatch"], denial["reason"], denial["last_proved_stage"]) == (
+                facts["dispatch"], "SOURCE_CLAIM_COMMIT_INTERRUPTED", "SOURCE_CLAIM",
+            )
+        else:
+            assert (withheld.disposition, withheld.reason, withheld.last_proved_stage, withheld.dispatch_ref) == (
+                "BLOCKED", "SOURCE_CLAIM_CUSTODY_UNKNOWN", "SOURCE_CLAIM_UNKNOWN", None,
+            )
+            monkeypatch.setattr(receiver, "_read_record", read)
+            monkeypatch.setattr(receiver, "_spawn", no_offer)
+            assert controller.run_treasury_synthetic_handoff_v1(handoff) == withheld
+        assert (withheld.delivery, withheld.terminal_ref, withheld.claim) == ("NOT_ATTEMPTED", None, None)
+        assert read(handoff.source_ledger, "source_release") is None
+        assert read(handoff.source_ledger, "source_publication_prepared") is None
+        assert read(handoff.recipient_ledger, "receiver_claim") is None
+        assert read(handoff.recipient_ledger, "receiver_body") is None
+
+
+def test_synthetic_handoff_uncertain_return_cannot_replay_after_child_restart(synthetic_handoff_controller, monkeypatch):
+    controller = synthetic_handoff_controller
+    with receiver.SyntheticTreasuryHandoffV1(controller) as handoff:
+        children = []
+        spawn = receiver._spawn
+
+        def observe_child(argv):
+            assert argv[:4] == (sys.executable, "-I", "-B", "-c")
+            assert Path(argv[-1]) == handoff.recipient_ledger.parent
+            process = spawn(argv)
+            children.append(process)
+            return process
+
+        monkeypatch.setattr(receiver, "_spawn", observe_child)
+        send = handoff._send_body_v1
+
+        def interrupt_after_recipient_durability(channel, frame):
+            send(channel, frame)
+            assert channel.read() == receiver._read_record(handoff.recipient_ledger, "receiver_result")
+            raise receiver.TreasuryTransportError("FIXTURE_UNCERTAIN_RETURN")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(handoff, "_send_body_v1", interrupt_after_recipient_durability)
+            lost = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert (lost.disposition, lost.reason, lost.last_proved_stage, lost.delivery) == (
+            "FAIL", "FIXTURE_UNCERTAIN_RETURN", "RECEIVER_RESULT", "RECEIVED",
+        )
+        assert lost.dispatch_ref is not None and lost.claim is None and lost.terminal_ref is None
+        previous = tuple(receiver._read_record(ledger, purpose) for ledger, purpose in (
+            (handoff.source_ledger, "source_claim"), (handoff.recipient_ledger, "receiver_claim"),
+            (handoff.recipient_ledger, "receiver_body"), (handoff.recipient_ledger, "receiver_result"),
+        ))
+        assert all(previous)
+        assert receiver._read_record(handoff.source_ledger, "source_result") is None
+
+        def no_replay_write(*_):
+            pytest.fail("a consumed attempt wrote another offer or body")
+
+        monkeypatch.setattr(handoff, "_write_v1", no_replay_write)
+        replay = controller.run_treasury_synthetic_handoff_v1(handoff)
+        assert (replay.disposition, replay.reason, replay.dispatch_ref, replay.terminal_ref, replay.claim) == (
+            "BLOCKED", "RECEIPT_ALREADY_EXISTS_OR_UNAVAILABLE", None, None, None,
+        )
+        assert (replay.last_proved_stage, replay.delivery) == ("NO_NEW_CLAIM", "NOT_ATTEMPTED")
+        assert len(children) == 2 and all(process.poll() is not None for process in children)
+        assert tuple(receiver._read_record(ledger, purpose) for ledger, purpose in (
+            (handoff.source_ledger, "source_claim"), (handoff.recipient_ledger, "receiver_claim"),
+            (handoff.recipient_ledger, "receiver_body"), (handoff.recipient_ledger, "receiver_result"),
+        )) == previous
+        assert receiver._read_record(handoff.source_ledger, "source_result") is None
+        assert receiver._read_record(handoff.source_ledger, "source_terminal") is None
+
+
+def test_synthetic_handoff_translates_remaining_lifetimes_to_transport_clock(
+    synthetic_handoff_controller, monkeypatch,
+):
+    controller = synthetic_handoff_controller
+    with receiver.SyntheticTreasuryHandoffV1(controller) as handoff:
+        wall_ns = 1_795_000_000_000_000_000
+        transport_now = 72_000_000_000
+        authority_mono = 850_000_000_000
+        authority_now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+        authority = handoff._authority
+        with monkeypatch.context() as clock:
+            clock.setattr(receiver, "time", SimpleNamespace(
+                monotonic_ns=lambda: transport_now, time_ns=lambda: wall_ns,
+            ))
+            clock.setattr(authority, "_live_v1", lambda: (authority_now, authority_mono))
+            for signed_ns, native_ns, authority_wall_us, remaining_ns in (
+                (150_000_000, 400_000_000, 500_000, 150_000_000),
+                (350_000_000, 125_000_000, 500_000, 125_000_000),
+                (350_000_000, 400_000_000, 123_456, 123_456_000),
+                (20_000_000_000, 20_000_000_000, 20_000_000, 10_000_000_000),
+            ):
+                clock.setitem(handoff._binding, "expires_ns", wall_ns + signed_ns)
+                clock.setattr(authority, "_deadline", authority_mono + native_ns)
+                clock.setattr(authority, "_expires", authority_now + timedelta(microseconds=authority_wall_us))
+                with authority._lock:
+                    assert handoff._deadline_v1() == transport_now + remaining_ns
+
+
+def test_legacy_treasury_supplied_response_keeps_512_byte_envelope():
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError, ReasonCode
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.llm_gateway import (
+        _treasury_validate_supplied_response_v1,
+    )
+
+    with pytest.raises(ComputationControlPlaneError) as rejected:
+        _treasury_validate_supplied_response_v1(None, b" " * 513, None)
+    assert rejected.value.reason_code is ReasonCode.BUDGET_EXCEEDED
