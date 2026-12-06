@@ -9,9 +9,13 @@ from tools.ci_branch_context import (
     F13_PRIVATE_CLOCK_STORAGE_REPLAY_BRANCH,
     F14_PRIVATE_EVIDENCE_JOIN_BRANCH,
     G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+    L09_SYNTHETIC_HANDOFF_BRANCH,
+    L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH,
+    L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS,
     L09_TREASURY_RECEIVER_BRANCH,
     L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH,
     L09_TREASURY_RECEIVER_GOVERNANCE_PATHS,
+    is_owner_authorized_validation_branch,
     normalize_branch_context,
     S1_KALSHI_FEE_ROUNDING_CASHFLOW_BRANCH,
     S1_KALSHI_QUADRATIC_TAKER_INPUTS_BRANCH,
@@ -69,6 +73,17 @@ L09_TREASURY_RECEIVER_POSTIMAGES = {
     ),
     "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
         "A", "a8dbfd50c3be5c39c6bfeee9b1a4d92be8ca6658",
+    ),
+}
+
+L09_SYNTHETIC_HANDOFF_POSTIMAGES = {
+    "src/qtt/service/owner_source_use.py": ("M", "480b56b40b8981829b09f1053fb60889166574a7"),
+    "src/qtt/service/treasury_receiver.py": ("M", "358d2bb740388e3af9568b2ce3891d76cd8fea48"),
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py": (
+        "M", "5c2d7f54c5e914e248e7dc56526e5d5949f0ce4c",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
+        "M", "515d2489b4fc3af8560a50f7a4c9fff2140cf1a3",
     ),
 }
 
@@ -3532,6 +3547,20 @@ def explain_pr_scope_decision(branch: str, path: str) -> dict[str, object]:
             "reason": "registered_exact_path" if allowed else "path_not_registered_for_pr_scope",
         }
     receiver_branch = normalize_branch_context(branch_name)
+    if receiver_branch in {L09_SYNTHETIC_HANDOFF_BRANCH, L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH}:
+        product = receiver_branch == L09_SYNTHETIC_HANDOFF_BRANCH
+        paths = L09_SYNTHETIC_HANDOFF_POSTIMAGES if product else L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS
+        registered = path in paths
+        allowed = registered and is_owner_authorized_validation_branch(receiver_branch)
+        return {
+            "allowed": allowed,
+            "branch": receiver_branch,
+            "normalized_path": normalized,
+            "pr_id": "L09-SYNTHETIC-HANDOFF" if product else "L09-SYNTHETIC-HANDOFF-GOVERNANCE",
+            "matched_rule": f"exact:{path}" if allowed else "no_admitted_l09_synthetic_scope_rule",
+            "reason": ("registered_exact_path" if allowed else "checkout_outside_approved_change" if registered
+                       else "path_not_registered_for_pr_scope"),
+        }
     if receiver_branch in {L09_TREASURY_RECEIVER_BRANCH, L09_TREASURY_RECEIVER_GOVERNANCE_BRANCH}:
         paths = (L09_TREASURY_RECEIVER_POSTIMAGES if receiver_branch == L09_TREASURY_RECEIVER_BRANCH
                  else L09_TREASURY_RECEIVER_GOVERNANCE_PATHS)
