@@ -1010,7 +1010,45 @@ def _copy_native_response_v1(pointer, operation, client_data):
         copied["object"] if operation == "CREATE" else None)
 
 
-def _webauthn_table_v1(root):
+class _EnrollmentDiagnosticV1:
+    """Retain the first fixed failure stage and its observed HRESULT for this attempt."""
+
+    def __init__(self):
+        from threading import Lock
+
+        self._lock = Lock()
+        self._call = None
+        self._failure = None
+        self._ignore_late_failures = False
+
+    def observe_call(self, phase, hresult):
+        with self._lock:
+            self._call = (phase, hresult)
+
+    def call_hresult(self, phase):
+        with self._lock:
+            if self._call is not None and self._call[0] == phase:
+                return self._call[1]
+        return None
+
+    def reject(self, phase, stage, hresult=None):
+        with self._lock:
+            if self._failure is None and not self._ignore_late_failures:
+                code = "UNOBSERVED"
+                if type(hresult) is int and -(1 << 31) <= hresult <= 0xFFFFFFFF:
+                    code = f"0x{hresult & 0xFFFFFFFF:08X}"
+                self._failure = (f"{phase}_{stage}", code)
+
+    def ignore_late_failures(self):
+        with self._lock:
+            self._ignore_late_failures = True
+
+    def failure(self):
+        with self._lock:
+            return self._failure
+
+
+def _webauthn_table_v1(root, diagnostic=None, phase=None):
     _require_native_root_v1(root)
     w = ctypes.WinDLL("webauthn.dll", use_last_error=True, winmode=0x800)
     w.WebAuthNGetApiVersionNumber.argtypes, w.WebAuthNGetApiVersionNumber.restype = [], ctypes.c_uint32
@@ -1037,7 +1075,14 @@ def _webauthn_table_v1(root):
     w.WebAuthNFreeCredentialAttestation.argtypes, w.WebAuthNFreeCredentialAttestation.restype = [p], None
     w.WebAuthNFreeAssertion.argtypes, w.WebAuthNFreeAssertion.restype = [p], None
     available = ctypes.c_int32()
-    _require(w.WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable(ctypes.byref(available)) == 0 and available.value == 1)
+    result = None
+    try:
+        result = w.WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable(ctypes.byref(available))
+        _require(result == 0 and available.value == 1)
+    except BaseException:
+        if diagnostic is not None:
+            diagnostic.reject(phase, "PLATFORM_AUTHENTICATOR", result)
+        raise
     return w, win_api
 
 
@@ -1056,18 +1101,24 @@ def _acquire_native_response_v1(root, operation):
     import time
     from .owner_source_use import _source_use_b64_v1
 
-    _require_native_root_v1(root)
-    window = _check_owned_window_v1(root)
-    before = _check_principal_v1(_observe_principal_v1(root.api))
-    _require(before == root.sid)
-    library, table = operation.library, operation.table
-    authentication = operation.authentication
-    remaining_ms = (operation.deadline - time.monotonic_ns()) // 1_000_000
-    _require(1 <= remaining_ms <= 120000)
-    client = library.WebAuthNClientData(authentication.client_data)
-    pointer = ctypes.c_void_p()
-    operation.keepalive = [window, operation.guid, client]
+    diagnostic = getattr(operation, "enrollment_diagnostic", None)
+    phase = operation.enrollment_phase if diagnostic is not None else None
+    stage = "NATIVE_REQUEST"
+    result = pointer = None
     try:
+        _require_native_root_v1(root)
+        window = _check_owned_window_v1(root)
+        before = _check_principal_v1(_observe_principal_v1(root.api))
+        _require(before == root.sid)
+        library, table = operation.library, operation.table
+        authentication = operation.authentication
+        stage = "NATIVE_TIMEOUT_CHECK"
+        remaining_ms = (operation.deadline - time.monotonic_ns()) // 1_000_000
+        _require(1 <= remaining_ms <= 120000)
+        stage = "NATIVE_REQUEST"
+        client = library.WebAuthNClientData(authentication.client_data)
+        pointer = ctypes.c_void_p()
+        operation.keepalive = [window, operation.guid, client]
         if authentication.operation == "GET":
             options = library.WebAuthNGetAssertionOptions(timeout=remaining_ms,
                 attachment=library.WebAuthNAuthenticatorAttachment.PLATFORM,
@@ -1077,6 +1128,7 @@ def _acquire_native_response_v1(root, operation):
                 cancellationId=operation.guid, extensions=[], flags=0,
                 cred_large_blob_operation=library.WebAuthNLargeBlobOperation.NONE)
             operation.keepalive.append(options)
+            stage = "NATIVE_CALL"
             result = table.WebAuthNAuthenticatorGetAssertion(window.hwnd, "localhost", ctypes.byref(client),
                 ctypes.byref(options), ctypes.byref(pointer))
         else:
@@ -1094,56 +1146,89 @@ def _acquire_native_response_v1(root, operation):
                 "name": authentication.enrollment.owner_ref, "displayName": authentication.enrollment.owner_ref})
             algorithms = library.WebAuthNCoseCredentialParameters([{"type": "public-key", "alg": -7}])
             operation.keepalive.extend((options, rp, user, algorithms))
+            stage = "NATIVE_CALL"
             result = table.WebAuthNAuthenticatorMakeCredential(window.hwnd, ctypes.byref(rp), ctypes.byref(user),
                 ctypes.byref(algorithms), ctypes.byref(client), ctypes.byref(options), ctypes.byref(pointer))
-        _require(result == 0 and pointer.value)
+        if diagnostic is not None:
+            if result == 0:
+                diagnostic.observe_call(phase, result)
+            else:
+                diagnostic.reject(phase, stage, result)
+        _require(result == 0)
+        stage = "NATIVE_OUTPUT"
+        _require(pointer.value)
+        stage = "POST_CALL_PRINCIPAL"
         after = _check_principal_v1(_observe_principal_v1(root.api))
         _require(after == before == root.sid)
+        stage = "NATIVE_RESPONSE_COPY"
         raw = _copy_native_response_v1(pointer.value, authentication.operation, authentication.client_data)
         return raw, before, after
+    except BaseException:
+        if diagnostic is not None:
+            diagnostic.reject(phase, stage, result)
+        raise
     finally:
-        if pointer.value:
+        if pointer is not None and pointer.value:
             if authentication.operation == "GET":
                 table.WebAuthNFreeAssertion(pointer)
             else:
                 table.WebAuthNFreeCredentialAttestation(pointer)
 
 
-def _start_native_operation_v1(root, pending_ref, authentication, deadline):
+def _start_native_operation_v1(root, pending_ref, authentication, deadline, *, diagnostic=None):
     from threading import Thread
 
-    _require_native_root_v1(root)
-    _check_owned_window_v1(root)
-    with root.operation_lock:
-        _require(root.operation is None)
-    table, library = _webauthn_table_v1(root)
-    guid = library.GUID()
-    _require(table.WebAuthNGetCancellationId(ctypes.byref(guid)) == 0)
-    operation = SimpleNamespace(root=root, pending_ref=pending_ref, authentication=authentication,
-        deadline=deadline, table=table, library=library, guid=guid, keepalive=[], result=None,
-        error=None, cancelled=False, terminal=False)
+    phase = None
+    stage = "NATIVE_INITIALIZATION"
+    result = None
+    try:
+        _require_native_root_v1(root)
+        _check_owned_window_v1(root)
+        with root.operation_lock:
+            _require(root.operation is None)
+        if diagnostic is None:
+            table, library = _webauthn_table_v1(root)
+        else:
+            phase = "CREATE" if authentication.operation == "CREATE" else "POSSESSION_GET"
+            table, library = _webauthn_table_v1(root, diagnostic, phase)
+        stage = "CANCELLATION_ID"
+        guid = library.GUID()
+        result = table.WebAuthNGetCancellationId(ctypes.byref(guid))
+        _require(result == 0)
+        stage = "NATIVE_INITIALIZATION"
+        result = None
+        operation = SimpleNamespace(root=root, pending_ref=pending_ref, authentication=authentication,
+            deadline=deadline, table=table, library=library, guid=guid, keepalive=[], result=None,
+            error=None, cancelled=False, terminal=False,
+            enrollment_diagnostic=diagnostic, enrollment_phase=phase)
 
-    def worker():
+        def worker():
+            try:
+                acquired = _acquire_native_response_v1(root, operation)
+                with root.operation_lock:
+                    operation.result = acquired
+            except BaseException:
+                if diagnostic is not None:
+                    diagnostic.reject(phase, "NATIVE_RESPONSE", diagnostic.call_hresult(phase))
+                with root.operation_lock:
+                    operation.error = "NATIVE_AUTHENTICATION_REJECTED"
+            finally:
+                with root.operation_lock:
+                    operation.terminal = True
+
+        operation.worker = Thread(target=worker, name="QTT-owner-authentication", daemon=False)
+        with root.operation_lock:
+            _require(root.operation is None)
+            root.operation = operation
         try:
-            result = _acquire_native_response_v1(root, operation)
-            with root.operation_lock:
-                operation.result = result
+            operation.worker.start()
         except BaseException:
             with root.operation_lock:
-                operation.error = "NATIVE_AUTHENTICATION_REJECTED"
-        finally:
-            with root.operation_lock:
-                operation.terminal = True
-
-    operation.worker = Thread(target=worker, name="QTT-owner-authentication", daemon=False)
-    with root.operation_lock:
-        _require(root.operation is None)
-        root.operation = operation
-    try:
-        operation.worker.start()
+                root.operation = None
+            raise
     except BaseException:
-        with root.operation_lock:
-            root.operation = None
+        if diagnostic is not None and phase is not None:
+            diagnostic.reject(phase, stage, result)
         raise
 
 
@@ -1250,6 +1335,17 @@ def _run_local_window_v1(root, controller):
     def set_text(control, text):
         _require(user.SetWindowTextW(window.controls[control], _display_text_v1(text)))
 
+    def show_status(fallback=None):
+        if fallback is not None and controller._authority is not None:
+            set_text(15, fallback)
+            return
+        status = controller.read_status_v1()
+        if "enrollment_failure_stage" in status:
+            set_text(15, f"ENROLLMENT_REJECTED {status['enrollment_failure_stage']} "
+                         f"HRESULT {status['enrollment_windows_hresult']}")
+        else:
+            set_text(15, fallback if fallback is not None else json.dumps(dict(status), ensure_ascii=True))
+
     def busy():
         return root.operation is not None or root.completion_worker is not None
 
@@ -1280,7 +1376,12 @@ def _run_local_window_v1(root, controller):
                 window.completion_error = "ACTION_REJECTED"
 
     def timer():
-        if root.operation is not None and time.monotonic_ns() >= root.operation.deadline:
+        operation = root.operation
+        if operation is not None and time.monotonic_ns() >= operation.deadline:
+            diagnostic = operation.enrollment_diagnostic
+            if diagnostic is not None and not operation.cancelled:
+                phase = operation.enrollment_phase
+                diagnostic.reject(phase, "DEADLINE", diagnostic.call_hresult(phase))
             try:
                 controller.cancel_v1()
             except BaseException:
@@ -1290,7 +1391,7 @@ def _run_local_window_v1(root, controller):
             reference, raw, error = completed
             if error is not None:
                 controller.cancel_v1()
-                set_text(15, error)
+                show_status(error)
             elif controller._authority is None:
                 candidate = controller._complete_enrollment_v1(reference, raw)
                 if candidate is not None:
@@ -1315,7 +1416,7 @@ def _run_local_window_v1(root, controller):
                     set_text(14, json.dumps(dict(model), ensure_ascii=False, indent=2))
                 except BaseException:
                     set_text(15, "RESULT_NOT_CURRENT; no new result display authorized")
-        set_text(15, json.dumps(dict(controller.read_status_v1()), ensure_ascii=True))
+        show_status()
         enable_inputs()
         if window.closing and not busy():
             _require(user.DestroyWindow(window.hwnd))
@@ -1380,7 +1481,7 @@ def _run_local_window_v1(root, controller):
             try:
                 controller.cancel_v1()
                 if window.controls:
-                    set_text(15, "LOCAL_ACTION_REJECTED")
+                    show_status("LOCAL_ACTION_REJECTED")
                     enable_inputs()
             except BaseException:
                 try:
