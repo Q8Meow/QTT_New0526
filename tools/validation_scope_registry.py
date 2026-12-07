@@ -9,6 +9,9 @@ from tools.ci_branch_context import (
     F13_PRIVATE_CLOCK_STORAGE_REPLAY_BRANCH,
     F14_PRIVATE_EVIDENCE_JOIN_BRANCH,
     G1_TREASURY_NO_LLM_QUALIFICATION_BRANCH,
+    L09_OWNER_ENROLLMENT_DIAGNOSTIC_BRANCH,
+    L09_OWNER_ENROLLMENT_DIAGNOSTIC_GOVERNANCE_BRANCH,
+    L09_OWNER_ENROLLMENT_DIAGNOSTIC_GOVERNANCE_PATHS,
     L09_SYNTHETIC_HANDOFF_BRANCH,
     L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH,
     L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS,
@@ -101,7 +104,22 @@ L09_WINDOWS_BOOTSTRAP_REPAIR_POSTIMAGES = {
     "tools/validate_no_runtime_artifacts.py": ("M", "3928a950be0be13ea290544b58e1d1fa5e44d504"),
 }
 
+L09_OWNER_ENROLLMENT_DIAGNOSTIC_POSTIMAGES = {
+    "src/qtt/service/owner_source_use.py": ("M", "9250190ad94ffad9061b463ebcaef46fba327e3b"),
+    "src/qtt/service/owner_source_use_windows.py": ("M", "5cde1b316909dc359e757b0541211f05b19ecc7b"),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/security/test_deserialization_safety.py": (
+        "M", "9d795657c9af9b74990df7b1bb398a3df4747b96",
+    ),
+    "tools/validate_no_runtime_artifacts.py": ("M", "5d9586f5cfc1c72b33c043665b54de5e1572867a"),
+}
+
 _L09_PAIRED_SCOPES = {
+    L09_OWNER_ENROLLMENT_DIAGNOSTIC_BRANCH: (
+        "L09-OWNER-ENROLLMENT-DIAGNOSTIC", L09_OWNER_ENROLLMENT_DIAGNOSTIC_POSTIMAGES,
+    ),
+    L09_OWNER_ENROLLMENT_DIAGNOSTIC_GOVERNANCE_BRANCH: (
+        "L09-OWNER-ENROLLMENT-DIAGNOSTIC-GOVERNANCE", L09_OWNER_ENROLLMENT_DIAGNOSTIC_GOVERNANCE_PATHS,
+    ),
     L09_SYNTHETIC_HANDOFF_BRANCH: ("L09-SYNTHETIC-HANDOFF", L09_SYNTHETIC_HANDOFF_POSTIMAGES),
     L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH: (
         "L09-SYNTHETIC-HANDOFF-GOVERNANCE", L09_SYNTHETIC_HANDOFF_GOVERNANCE_PATHS,
@@ -3583,7 +3601,7 @@ def explain_pr_scope_decision(branch: str, path: str) -> dict[str, object]:
             "pr_id": scope_id,
             "matched_rule": f"exact:{path}" if allowed else (
                 "no_admitted_l09_synthetic_scope_rule" if scope_id.startswith("L09-SYNTHETIC-")
-                else "no_admitted_l09_windows_bootstrap_repair_scope_rule"
+                else f"no_admitted_{scope_id.removesuffix('-GOVERNANCE').lower().replace('-', '_')}_scope_rule"
             ),
             "reason": ("registered_exact_path" if allowed else "checkout_outside_approved_change" if registered
                        else "path_not_registered_for_pr_scope"),
