@@ -385,7 +385,7 @@ def _assert_source_use_enrollment_lifecycle():
                             raw = replace(raw, signature=b"invalid synthetic signature")
                     observed = native._check_principal_v1(native._observe_principal_v1(h.api))
                     return raw, observed, observed
-                patch.setattr(native, "_webauthn_table_v1", lambda actual: (
+                patch.setattr(native, "_webauthn_table_v1", lambda actual, *diagnostic: (
                     SimpleNamespace(WebAuthNGetCancellationId=lambda guid: 0,
                                     WebAuthNCancelCurrentOperation=lambda guid: 0), SimpleNamespace(GUID=Guid)))
                 patch.setattr(native, "_acquire_native_response_v1", acquire)
@@ -916,9 +916,12 @@ def _assert_source_use_local_ui(monkeypatch):
         patch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
         assert native._run_local_window_v1(h.root, h.controller) == 0
         assert changed == [reference] and h.authority._stopped and h.controller._closed
+        assert {"enrollment_failure_stage", "enrollment_windows_hresult"}.isdisjoint(h.controller.read_status_v1())
         assert user.unregister == [("QTT.OwnerSourceUse.V1", None)] and not user.alive
         for message in (0x300, 0x301, 0x7B):
             assert h.root.window.callbacks[1](114, message, 0, 0) == 0
+
+    _assert_source_use_enrollment_failure_ui(monkeypatch, User)
 
     from threading import Event, Thread
     from tests.stage1_prediction_markets.qku_computation_control_plane.accounting.test_contract_matrix import _synthetic_kalshi_observation
@@ -997,6 +1000,228 @@ def _assert_source_use_local_ui(monkeypatch):
             assert native.run_owner_source_use_local_v1() == int(fail_window or fail_cleanup)
             assert len(controllers) == 1 and controllers[0]._closed and controllers[0]._authority._stopped
             assert cleanup == [h.root]
+
+
+
+def _assert_source_use_enrollment_failure_ui(monkeypatch, user_type):
+    import ctypes
+    import json
+    import time
+    from dataclasses import replace
+    from hashlib import sha256
+    from threading import Event
+    from types import SimpleNamespace
+    from fido2 import cbor, client
+    from src.qtt.service import owner_source_use as service, owner_source_use_windows as native
+
+    class Input(ctypes.Structure):
+        _fields_ = [("placeholder", ctypes.c_uint32)]
+
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    library = SimpleNamespace(GUID=Input, WEBAUTHN_API_VERSION=3, WebAuthNClientData=Input,
+        WebAuthNGetAssertionOptions=Input, WebAuthNMakeCredentialOptions=Input,
+        WebAuthNRpEntityInformation=Input, WebAuthNUserEntityInformation=Input, WebAuthNCoseCredentialParameters=Input,
+        WebAuthNAuthenticatorAttachment=SimpleNamespace(PLATFORM=1),
+        WebAuthNUserVerificationRequirement=SimpleNamespace(REQUIRED=1),
+        WebAuthNLargeBlobOperation=SimpleNamespace(NONE=0),
+        WebAuthNAttestationConveyancePreference=SimpleNamespace(NONE=1),
+        WebAuthNEnterpriseAttestation=SimpleNamespace(NONE=0), WebAuthNLargeBlobSupport=SimpleNamespace(NONE=0))
+
+    private, installed = _source_use_synthetic_key()
+    enrollment = replace(installed, root_state="ENROLLMENT_ONLY", key_id_b64=None, key_data_b64=None,
+                         initial_counter=None, key_backup_eligible=None, registered_at_utc=None)
+    key_data = service._source_use_b64_v1(installed.key_data_b64, maximum=4096)
+    auth = sha256(b"localhost").digest() + b"\x45" + bytes(4) + key_data
+    detail = "synthetic exception or response detail"
+    cases = (
+        ("prepare", "CREATE_PREPARATION", "UNOBSERVED", 1, ()),
+        ("probe_error", "CREATE_PLATFORM_AUTHENTICATOR", "0x80004005", 1, ("probe",)),
+        ("probe_false", "CREATE_PLATFORM_AUTHENTICATOR", "0x00000000", 1, ("probe",)),
+        ("cancel_id", "CREATE_CANCELLATION_ID", "0x80090036", 1, ("probe", "cancel_id")),
+        ("create_error", "CREATE_NATIVE_CALL", "0x80090027", 0, ("probe", "cancel_id", "create", "free")),
+        ("deadline", "CREATE_DEADLINE", "UNOBSERVED", 0, ("probe", "cancel_id", "create", "cancel")),
+        ("human_cancel", None, None, 0, ("probe", "cancel_id", "create", "cancel")),
+        ("create_no_output", "CREATE_NATIVE_OUTPUT", "0x00000000", 0, ("probe", "cancel_id", "create")),
+        ("post_call_principal", "CREATE_POST_CALL_PRINCIPAL", "0x00000000", 0, ("probe", "cancel_id", "create", "free")),
+        ("copy", "CREATE_NATIVE_RESPONSE_COPY", "0x00000000", 0, ("probe", "cancel_id", "create", "copy", "free")),
+        ("completion_time", "CREATE_TIME_CHECK", "0x00000000", 1, ("probe", "cancel_id", "create", "copy", "free")),
+        ("verify", "CREATE_RESPONSE_VERIFICATION", "0x00000000", 1, ("probe", "cancel_id", "create", "copy", "free")),
+        ("get_prepare", "POSSESSION_GET_PREPARATION", "UNOBSERVED", 1,
+         ("probe", "cancel_id", "create", "copy", "free")),
+        ("get_error", "POSSESSION_GET_NATIVE_CALL", "0x800704C7", 0,
+         ("probe", "cancel_id", "create", "copy", "free", "probe", "cancel_id", "get")),
+    )
+    for failure, stage, hresult, exit_code, expected_calls in cases:
+        calls = []
+        native_entered, native_released = Event(), Event()
+        blocked = failure in ("deadline", "human_cancel")
+
+        def platform_authenticator(pointer):
+            calls.append("probe")
+            pointer._obj.value = int(failure != "probe_false")
+            return ctypes.c_int32(0x80004005).value if failure == "probe_error" else 0
+
+        def cancellation_id(pointer):
+            calls.append("cancel_id")
+            return ctypes.c_int32(0x80090036).value if failure == "cancel_id" else 0
+
+        def create(*args):
+            calls.append("create")
+            if blocked:
+                native_entered.set()
+                assert native_released.wait(5)
+                return ctypes.c_int32(0x800704C7).value
+            if failure != "create_no_output":
+                args[-1]._obj.value = 41
+            return ctypes.c_int32(0x80090027).value if failure == "create_error" else 0
+
+        def get(*args):
+            calls.append("get")
+            assert args[1] == "localhost"
+            return ctypes.c_int32(0x800704C7).value
+
+        def free(pointer):
+            assert pointer.value == 41
+            calls.append("free")
+
+        def copy_response(pointer, operation, client_data):
+            assert (pointer, operation) == (41, "CREATE")
+            calls.append("copy")
+            if failure == "copy":
+                raise RuntimeError(detail)
+            attestation = cbor.encode({"fmt": detail if failure == "verify" else "none",
+                                       "authData": auth, "attStmt": {}})
+            return service._RawSourceUseResponseV1(operation,
+                service._source_use_b64_v1(installed.key_id_b64, maximum=1024),
+                client_data, auth, None, None, attestation)
+
+        def cancel(pointer):
+            assert blocked and native_entered.is_set() and not native_released.is_set()
+            calls.append("cancel")
+            return 0
+
+        def unexpected_call(*args):
+            calls.append("unexpected")
+            raise AssertionError(detail)
+
+        table = SimpleNamespace(WebAuthNGetApiVersionNumber=lambda: 3,
+            WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable=platform_authenticator,
+            WebAuthNGetCancellationId=cancellation_id, WebAuthNCancelCurrentOperation=cancel,
+            WebAuthNAuthenticatorMakeCredential=create, WebAuthNAuthenticatorGetAssertion=get,
+            WebAuthNFreeCredentialAttestation=free, WebAuthNFreeAssertion=unexpected_call)
+
+        def load(dll, **options):
+            assert dll == "webauthn.dll" and options == {"use_last_error": True, "winmode": 0x800}
+            return table
+
+        with _synthetic_source_use_root(enrollment=enrollment, private=private) as h, monkeypatch.context() as patch:
+            user = user_type()
+            user.messages = [(0x113, 0), (0x111, 16), (0x113, 0), (0x113, 0), (0x113, 0),
+                             (0x111, 19), (0x113, 0), (0x111, 18), (0x113, 0), (0x10, 0)]
+            if failure == "human_cancel":
+                user.messages.insert(2, (0x111, 19))
+            user.MessageBoxW = lambda *args: 6
+            recorded, ticks = [], []
+            clock = [time.monotonic_ns()]
+            wall = [time.time_ns()]
+            if failure == "completion_time":
+                patch.setattr(time, "time_ns", lambda: wall[0])
+            if failure == "deadline":
+                patch.setattr(time, "monotonic_ns", lambda: clock[0])
+
+            def set_text(control, text):
+                recorded.append((control, text))
+                user.text[control] = text
+                return 1
+
+            def dispatch(pointer):
+                message = pointer._obj
+                timer = message.message == 0x113
+                operation = h.root.operation
+                cancel_command = (message.message, message.wparam) == (0x111, 19)
+                expire_now = timer and failure == "deadline"
+                cancel_now = cancel_command and failure == "human_cancel"
+                cancel_inflight = operation is not None and not native_released.is_set() and (expire_now or cancel_now)
+                if cancel_inflight:
+                    assert native_entered.wait(5)
+                    if expire_now:
+                        clock[0] = operation.deadline
+                elif timer and operation is not None:
+                    operation.worker.join(5)
+                    assert not operation.worker.is_alive()
+                    if failure == "completion_time":
+                        wall[0] += 121_000_000_000
+                result = user.callback(7, message.message, message.wparam, 0)
+                if timer:
+                    ticks.append((user.text[115], dict(h.controller.read_status_v1())))
+                if cancel_inflight:
+                    assert operation.cancelled and operation.worker.is_alive() and user.alive
+                    assert h.root.operation is operation and not h.root.completed
+                    native_released.set()
+                return result
+
+            user.SetWindowTextW = set_text
+            user.DispatchMessageW = dispatch
+            patch.setattr(native, "_user_table_v1", lambda: user)
+            patch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+            patch.setattr(ctypes, "WinDLL", load, raising=False)
+            patch.setattr(client, "win_api", library, raising=False)
+            patch.setattr(native, "_check_output_layouts_v1", lambda library: None)
+            patch.setattr(native, "_copy_native_response_v1", copy_response)
+            if failure in ("prepare", "get_prepare"):
+                prepare = service._begin_source_use_authentication_v1
+                failed_operation = "CREATE" if failure == "prepare" else "GET"
+
+                def reject_preparation(enrollment, *, operation):
+                    if operation == failed_operation:
+                        raise RuntimeError(detail)
+                    return prepare(enrollment, operation=operation)
+
+                patch.setattr(service, "_begin_source_use_authentication_v1", reject_preparation)
+            if failure == "post_call_principal":
+                observe = native._observe_principal_v1
+
+                def changed_principal(api):
+                    principal = observe(api)
+                    if "create" in calls:
+                        principal["elevated"] = 1
+                    return principal
+
+                patch.setattr(native, "_observe_principal_v1", changed_principal)
+
+            try:
+                assert native._run_local_window_v1(h.root, h.controller) == exit_code, failure
+            finally:
+                native_released.set()
+                if blocked and h.root.operation is not None:
+                    h.root.operation.worker.join(5)
+                    native._take_native_completion_v1(h.root)
+            assert tuple(calls) == expected_calls
+            clean_status = dict(action="ENROLLMENT", disposition="ENROLLMENT_ONLY", request_ref=None,
+                                generation=0, state="DENIED", expiry=None, already_started=False)
+            assert json.loads(ticks[0][0]) == ticks[0][1] == clean_status
+            if failure == "human_cancel":
+                assert [(json.loads(text), status) for text, status in ticks[1:5]] == [(clean_status, clean_status)] * 4
+                stopped_status = {**clean_status, "disposition": "STOPPED"}
+                assert (json.loads(ticks[5][0]), ticks[5][1]) == (stopped_status, stopped_status)
+            else:
+                expected_status = {**clean_status, "enrollment_failure_stage": stage, "enrollment_windows_hresult": hresult}
+                expected_display = f"ENROLLMENT_REJECTED {stage} HRESULT {hresult}"
+                assert ticks[2:5] == [(expected_display, expected_status)] * 3
+                if failure == "deadline":
+                    assert ticks[1] == (expected_display, expected_status)
+                assert ticks[5] == (expected_display, {**expected_status, "disposition": "STOPPED"})
+            assert {control for control, _ in recorded} == {115}
+            for _, text in recorded:
+                assert all(value not in text for value in (
+                    detail, enrollment.approval_sid, enrollment.user_handle_b64, installed.key_data_b64, installed.key_id_b64))
+            assert h.controller._authority is None and h.controller._enrollment_candidate is None
+            assert h.controller._enrollment_pending is None and h.controller._pending_ref is None
+            assert h.root.operation is None and h.root.completion_worker is None and not h.root.completed
+            assert h.controller._closed and h.root.enrollment == enrollment
+            assert user.unregister == [("QTT.OwnerSourceUse.V1", None)] and not user.alive
 
 
 def _assert_source_use_closed_storage(directory):
