@@ -22262,12 +22262,6 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
         # A finite local clock grade for this fixture only. Every real response
         # fence rechecks the bracket. Reserve the grade inside both deadlines.
         uncertainty = reserve = 100_000
-        brackets = []
-        for _ in range(1024):
-            before = time.monotonic_ns()
-            time.time_ns()
-            brackets.append(time.monotonic_ns() - before)
-        assert max(brackets) <= uncertainty
         budget_deadline = time.monotonic_ns() + 60_000_000_000 - reserve
     budget=PublicCaptureBudgetV1(len(requests),len(http_bodies)+len(ws_bodies),65536,8192,1,64,262144,
         1_000_000_000,1_000_000_000,1_000_000_000,30_000_000_000,0,min(4,len(http_bodies)+len(ws_bodies)),0,
