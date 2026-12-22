@@ -1336,8 +1336,9 @@ def _assert_lp08_genuine_archive_scan(tmp_path) -> None:
         tuple((name, Decimal(".01")) for name in AP2_EVI_COST_CLASSES_V2),
         Decimal(".02"), Decimal("0"), 500_000_000, profile_ref,
     )
+    funded_evi = replace(evi, remaining_ns=store._limits["active_local_processing_elapsed_ns"])
     lifecycle = store.admit_lp08_lifecycle_view_v1(
-        state=state, prior_terminal_ref=parent, evi_inputs=evi, owner_context=contexts.owner,
+        state=state, prior_terminal_ref=parent, evi_inputs=funded_evi, owner_context=contexts.owner,
     )
     reopened_intent = lambda version: replace(
         request, route=ResearchScanRouteV1.APPROVED_DEEP_PUBLIC, source_refs=("LP08::SOURCE::DEEP",),
@@ -1421,33 +1422,63 @@ def _assert_lp08_genuine_archive_scan(tmp_path) -> None:
             stopped_ref = stopped.receipt_refs[0]
             recovered_view = store.admit_lp08_lifecycle_view_v1(
                 state=replace(state, admitted_receipt_refs=(stopped_ref,), observed_at=current()[0]),
-                prior_terminal_ref=stopped_ref, evi_inputs=evi, owner_context=contexts.owner,
+                prior_terminal_ref=stopped_ref, evi_inputs=funded_evi, owner_context=contexts.owner,
             )
             recovered = read_result(service.submit_candidate_proposal(
                 prepare(replace(material, decision_at=current()[0]), "EQUAL_LATER_POSITIVE", recovered_view)
             ), blocked=False)
             assert recovered["prior_disposition"] == "RETEST" and recovered["condition_memory_ref"] is not None
 
-    reopen_operation = prepare(reopened_intent("1"), "REOPEN", lifecycle)
+    reopen_intent = reopened_intent("1")
+    reopen_operation = prepare(reopen_intent, "REOPEN", lifecycle)
+    condition_ref = reopen_intent.condition.condition_ref
+    claim_ref = _lp08_ref_v1(
+        "SCAN_TERMINAL", store._enrollment, candidate.candidate_ref, condition_ref, "MATERIAL_RETEST", "WORK_CLAIM",
+    )
+    holder_ref = _lp08_ref_v1("SCANNER_LOCK", reopen_operation.source_candidate_refs[0], candidate.candidate_ref)
+    reopen_terminal_ref = _lp08_ref_v1(
+        "SCAN_TERMINAL", store._enrollment, TEST_PRINCIPAL_ID, operation, reopen_operation.idempotency_key,
+    )
+    settled_work = None
     with pytest.MonkeyPatch.context() as patch:
-        def fail_retest_terminal(*_args):
+        def fail_retest_terminal(scan_request, result, _admission, context, _publication_fence):
+            nonlocal settled_work
+            assert context.input_lock_id == holder_ref and scan_request == reopen_intent
+            assert result.prior_disposition == "RETEST" and not result.reason_codes, (
+                result.prior_disposition, result.reason_codes, result.diagnostic,
+            )
+            settled_work = store._load_lp08_scan_work_v1(claim_ref, holder_ref)
+            assert settled_work is not None
+            duration, outcome = settled_work
+            assert duration > 0 and not outcome["deadline_exhausted"] and outcome["failure"] is None
+            material = outcome["value"]
+            assert material["failure"] is None
+            assert material["origins"] == safe_json_loads(deterministic_json(result.origins))
+            assert tuple(map(tuple, material["witnessed"])) == result.source_bindings
             raise PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "injected after retest work settlement")
 
         patch.setattr(store, "_commit_lp08_scan_terminal_v1", fail_retest_terminal)
         with pytest.raises(PersistenceContractError, match="injected after retest work settlement"):
             service.submit_candidate_proposal(reopen_operation)
-    assert store._read_lp08_scan_memory_v1(candidate.candidate_ref, "BLS-CPI-U-CURRENT").retests_consumed == 0
+    assert settled_work is not None and store._load_lp08_scan_work_v1(claim_ref, holder_ref) == settled_work
+    assert store._read_lp08_scan_memory_v1(candidate.candidate_ref, condition_ref).retests_consumed == 0
+    with store._database_v1(read_only=True) as reader:
+        assert store._read_v1(reader, "SCAN_TERMINAL", reopen_terminal_ref, allow_missing=True) is None
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(scanner, "_read_source_v1", no_research_work)
         patch.setattr(scanner, "_prepare_recipe_v1", no_research_work)
         patch.setattr(store, "_read_lp08_offline_archive_v1", no_research_work)
-        reopened = read_result(service.submit_candidate_proposal(reopen_operation), blocked=False)
+        patch.setattr(store, "_settle_lp08_scan_work_v1", no_research_work)
+        reopen_response = service.submit_candidate_proposal(reopen_operation)
+        reopened = read_result(reopen_response, blocked=False)
+    assert reopen_response.receipt_refs[0] == reopen_terminal_ref
     assert reopened["lifecycle"]["state"] == "REOPENED_ON_MATERIAL_CHANGE"
     assert reopened["prior_disposition"] == "RETEST" and reopened["condition_memory_ref"]
+    assert reopened["origins"] == settled_work[1]["value"]["origins"]
     assert reopened["origins"][0]["origin_ref"] == original_use._grant.grant_ref
     paid_budget = safe_json_loads(reopened["policy_evidence_json"])["budget"]
     assert dict(paid_budget["consumed_units"])["local_compute_units"] == store._limits["component_cost_units"]
-    assert len(paid_budget["child_reservation_refs"]) == 1 and paid_budget["duration_consumed_ns"] > 0
+    assert paid_budget["child_reservation_refs"] == [claim_ref] and paid_budget["duration_consumed_ns"] == settled_work[0]
     repeated_operation = prepare(reopened_intent("1"), "REOPEN_REPEAT", lifecycle)
     submit_without_work(repeated_operation, expected_reason=ReasonCode.OPERATION_BLOCKED.value)
     with store._database_v1(read_only=True) as reader:
