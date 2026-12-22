@@ -5021,6 +5021,13 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
         and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
         and all(value is None for value in (published_kelly_source, measured_edge_source, measured_decay_fit, matched_lp08))
     )
+    multiple_testing_completion = (
+        original_positive and requested_case == ("MATH-13", None, False, False)
+        and register is True and requested_fixture_cut is None and baseline_currency == "USD"
+        and envelope.component_closure == ("MATH-13",)
+        and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+        and all(value is None for value in (published_kelly_source, measured_edge_source, measured_decay_fit, matched_lp08))
+    )
     original_sharpe = original_positive and selected_math == "MATH-18" and cold_native_writer is False
     exact_cut_request = (register and not cpu_boundary_witness and cold_native_writer is False
         and requested_case == (selected_math, review_cut, False, False)
@@ -5250,6 +5257,13 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                 # Two retained 18s lanes leave 60s for measured work through durable closeout.
                 assert aggregate_cpu_ns == 72_000_000_000 and positive_review
                 aggregate_cpu_ns = 96_000_000_000
+            if multiple_testing_completion:
+                # Hosted #921 refused closeout readback. Its diagnostic later reported
+                # 36.203125s measured CPU. MATH-12 used 3.46875s from its final ACK
+                # readback to final accounting.
+                # Retain both lane reservations and allow 48s through durable readback.
+                assert aggregate_cpu_ns == 72_000_000_000 and positive_review
+                aggregate_cpu_ns = 84_000_000_000
             if original_positive and selected_math in ("MATH-06", "MATH-07") and cold_native_writer is False:
                 # Hosted MATH-06 used 52.265625s at AGENT_ORCH1 acceptance readback.
                 # Hosted MATH-07 used 53.09375s at SVC1 ACK readback. Keep 36s reserved through closeout.
@@ -7443,7 +7457,7 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                         issuer, issuer_context, producer_host, registered, compiler, store, review_cut=review_cut, attempt_cut=attempt_cut,
                         measured_decay_fit=measured_decay_fit, kelly_publication=kelly_publication,
                         calibration_completion=calibration_completion, relative_spread_completion=relative_spread_completion,
-                        log_loss_completion=log_loss_completion)
+                        log_loss_completion=log_loss_completion, multiple_testing_completion=multiple_testing_completion)
 
                 if cold_native_writer in ("before_data", "data_only", "publication_pending_readback"):
                     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import _EvidenceLaneOperationV1
@@ -9502,7 +9516,7 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
 def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, adapters,
                                     issuer, issuer_context, producer_host, registered, compiler, control_store, *, review_cut=None, attempt_cut=None,
                                     measured_decay_fit=None, kelly_publication=None, calibration_completion=False,
-                                    relative_spread_completion=False, log_loss_completion=False):
+                                    relative_spread_completion=False, log_loss_completion=False, multiple_testing_completion=False):
     """Original Brier/research profiles through the same native four-ACK path."""
     import json
     from dataclasses import replace
@@ -10857,7 +10871,7 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
                 admission_commit=operation.admission_commit, admission_readback=operation.admission_readback,
                 acceptance_commit=operation.acceptance_commit, acceptance_readback=operation.acceptance_readback,
                 commit=operation.commit_observation, readback=operation.readback_observation, consumed=dict(operation.consumed)))
-        bounded_closeout = calibration_completion or log_loss_completion
+        bounded_closeout = calibration_completion or log_loss_completion or multiple_testing_completion
         try:
             closed = service.close_measured_bundle_v1(candidate_ref, receiver_ack_refs=tuple(ack_refs))
         except ContractValidationError as error:
@@ -10892,11 +10906,13 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
             assert len(closeout.parent_readbacks) == 8
             assert closeout.commit_observation is not None and closeout.readback_observation is not None
             assert closeout.commit_observation[1] <= closeout.readback_observation[1]
-        if relative_spread_completion or log_loss_completion:
+        if relative_spread_completion or log_loss_completion or multiple_testing_completion:
             import pytest
 
             original_envelope = registered.envelope_entry[3]
             expected_math, expected_cpu = ("MATH-09", 96_000_000_000) if log_loss_completion else ("MATH-05", 84_000_000_000)
+            if multiple_testing_completion:
+                expected_math = "MATH-13"
             assert original_envelope.component_closure == (expected_math,) and review_cut is attempt_cut is None
             assert original_envelope.aggregate_execution_limits.max_cpu_ns == expected_cpu
             assert original_envelope.per_attempt_limits.max_cpu_ns == 18_000_000_000
@@ -10911,7 +10927,7 @@ def _assert_lp03_brier_measured_flow(tmp_path, fixture_keys, hosts, bindings, ad
                 ContractValidationError, match="^ST12A_INVALID_CONTRACT: LP03_REGISTRATION_RESOURCE_EXHAUSTED$"
             ) as denied:
                 _EvidenceRegistrationOperationV1._room_v1(registered, cpu_ns=remaining_cpu + 1)
-            if log_loss_completion:
+            if log_loss_completion or multiple_testing_completion:
                 operands = _lp03_resource_refusal_detail(denied.value)
                 assert operands["failed_counter"] == "cpu_ns"
                 assert operands["comparison_value"] == expected_cpu + 1 and operands["signed_cap"] == expected_cpu

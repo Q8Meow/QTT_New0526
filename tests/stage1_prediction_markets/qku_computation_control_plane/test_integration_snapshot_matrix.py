@@ -1823,27 +1823,31 @@ def _check_lp05_offline_execution_episode_owner(tmp_path, monkeypatch) -> None:
         mutated_store.close()
 
 
-    short_host, short_store, short_signed = open_owner(tmp_path, validity_ns=3_000_000_000)
+    # Allow for native store setup and the first read on this runner, then
+    # cross the signed expiry while the fit is still in progress.
+    expiring_host, expiring_store, expiring_signed = open_owner(tmp_path, validity_ns=30_000_000_000)
     try:
-        publish(short_host, short_store, short_signed)
-        expiry = short_host.public_configuration.verification_keys[0].exclusive_expiry_wall_ns
-        began = []
+        publish(expiring_host, expiring_store, expiring_signed)
+        expiry = expiring_host.public_configuration.verification_keys[0].exclusive_expiry_wall_ns
+        fit_windows = []
 
         def expired_during_fit(**kwargs):
-            began.append(time_ns())
+            began = time_ns()
             result = real_fit(**kwargs)
             sleep(max(0, expiry - time_ns()) / 10**9 + 0.002)
+            fit_windows.append((began, time_ns()))
             return result
 
         with monkeypatch.context() as patch_fit:
             patch_fit.setattr(execution_science, "fit_execution_fill_quantities_v1", expired_during_fit)
             with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
-                resolve(short_host, short_store, short_signed)
-        assert len(began) == 1 and began[0] < expiry <= time_ns()
-        with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
-            resolve(short_host, short_store, short_signed)
+                resolve(expiring_host, expiring_store, expiring_signed)
+            with pytest.raises(ComputationControlPlaneError, match="LP05_CONFORMANCE_EXPIRED_OR_REVOKED"):
+                resolve(expiring_host, expiring_store, expiring_signed)
+        (began, ended), = fit_windows
+        assert began < expiry <= ended, (began, expiry, ended)
     finally:
-        short_store.close()
+        expiring_store.close()
 
 
 def _register_lp08_no_trade_kernel(store, *, publication, context, decision_ref, subject, owner_context,
