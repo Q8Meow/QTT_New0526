@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from hashlib import blake2b, sha256
@@ -18,7 +18,7 @@ import sys
 from tempfile import TemporaryDirectory, gettempdir
 import threading
 import time
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
@@ -434,10 +434,27 @@ SYNTHETIC_CANDIDATE_REPLY_V1 = _canonical({"disposition": "GROUNDED", "abstentio
                                                         "text": _CANDIDATE_SOURCE.decode("ascii"),
                                                         "numeric_quote": "7.250"}]})
 _CANDIDATE_REPLY_MAX = 16_384
+_CANDIDATE_WORKER_SECONDS = 10
 _CANDIDATE_HANDOFFS = WeakValueDictionary()
 _CANDIDATE_APPROVAL_FIELDS = ("process", "source_generation", "approval_nonce", "expires_ns", "input_fingerprint",
                               "source_key", "recipient_key", "reply_limit", "number_fingerprint", "review_fingerprint",
-                              "source_cutoff_tick", "advisory_cutoff_tick", "issued_tick")
+                              "host_fingerprint", "source_cutoff_tick", "advisory_cutoff_tick", "issued_tick")
+
+
+def _synthetic_candidate_scope_v1(fixture):
+    return {**_CANDIDATE_SCOPE, "assignment": f"{_CANDIDATE_SCOPE['assignment']}::{fixture}", "fixture": fixture}
+
+
+def _inactive_owner_preview_v1():
+    return {"mode": "PUBLIC_INACTIVE", "assignment": ASSIGNMENT, "fixture": None,
+            "recipient": RECIPIENT, "candidate": CANDIDATE, "input_fingerprint": None,
+            "source_cutoff": None, "advisory_cutoff": None, "expires_ns": None,
+            "limits": MappingProxyType({"request_body_bytes": PAYLOAD_LIMIT, "reply_body_bytes_ceiling": _CANDIDATE_REPLY_MAX,
+                                        "input_tokens": 2048, "generated_tokens": 512,
+                                        "model_seconds_ceiling": 60, "model_calls_ceiling": 1,
+                                        "authorized_model_calls": 0, "external_fees_usd": 0}),
+            "receipt_destination": "PROTECTED_SOURCE_AND_RECIPIENT_LEDGERS",
+            "eligibility": "Public execution is unavailable. No reviewed input, approvals or receipt destination are bound."}
 
 
 def _synthetic_candidate_authority_v1(controller):
@@ -462,6 +479,7 @@ def _synthetic_candidate_generation_v1(controller, authority):
     from ..stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
 
     _require(not controller._closed and not authority._stopped and not authority._root.closed
+             and controller._source_preparation is None
              and authority._pending is None and authority._completion_pending is None
              and authority._head is None and authority._selected_scope is None
              and authority._public_configuration is None, "SYNTHETIC_SOURCE_NOT_CURRENT")
@@ -479,6 +497,20 @@ def _synthetic_candidate_ledger_v1(directory):
     with closing(sqlite3.connect(path)) as database, database:
         database.execute(_LEDGER_SCHEMA)
     return path
+
+
+@contextmanager
+def _hold_candidate_heads_v1(*paths):
+    """Keep the signed ledger heads stable through one nonblocking effect."""
+    with ExitStack() as opened:
+        for path in paths:
+            ledger = opened.enter_context(closing(sqlite3.connect(
+                _ledger_path(path).as_uri() + "?mode=ro", uri=True, timeout=0.05)))
+            ledger.execute("BEGIN")
+            ledger.execute("SELECT count(*) FROM receipt").fetchone()
+            _require(ledger.execute("PRAGMA journal_mode").fetchone() == ("delete",),
+                     "CANDIDATE_CUSTODY_MODE_CHANGED")
+        yield
 
 
 def _synthetic_candidate_file_v1(path, value):
@@ -499,7 +531,8 @@ def _synthetic_candidate_approvals_v1(endorsement, execution, owner, scope, keys
              and type(process) is str and len(process) == 32 and all(char in "0123456789abcdef" for char in process)
              and type(purpose["source_generation"]) is int
              and purpose["source_generation"] == 0
-             and all(_nonce(purpose[name]) for name in ("approval_nonce", "number_fingerprint", "review_fingerprint"))
+             and all(_nonce(purpose[name]) for name in ("approval_nonce", "number_fingerprint",
+                                                      "review_fingerprint", "host_fingerprint"))
              and purpose["input_fingerprint"] == fingerprint_v1(SYNTHETIC_CANDIDATE_REQUEST_V1)
              and type(purpose["reply_limit"]) is int and 0 < purpose["reply_limit"] <= _CANDIDATE_REPLY_MAX,
              "SYNTHETIC_APPROVAL_NOT_CURRENT")
@@ -509,6 +542,18 @@ def _synthetic_candidate_approvals_v1(endorsement, execution, owner, scope, keys
 
 def _serve_synthetic_candidate_v1(directory):
     """Fixed local test child. This is separate from the installed forced command."""
+    # A stalled parent cannot leave the child blocked on pipe I/O or ledger custody.
+    watchdog = threading.Timer(_CANDIDATE_WORKER_SECONDS, os._exit, args=(124,))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        _exchange_synthetic_candidate_v1(directory)
+    finally:
+        watchdog.cancel()
+        watchdog.join(timeout=0.1)
+
+
+def _exchange_synthetic_candidate_v1(directory):
     directory = Path(directory)
     parent = directory.parent
     _require(directory.name == "recipient" and parent.name.startswith("qtt-l09-candidate-")
@@ -532,7 +577,7 @@ def _serve_synthetic_candidate_v1(directory):
                  Ed25519PublicKey.from_public_bytes(bytes.fromhex(settings["source_key"])),
                  directory / "synthetic-candidate.sqlite")
     owner = Ed25519PublicKey.from_public_bytes(bytes.fromhex(settings["owner_key"]))
-    enrollment = {**_CANDIDATE_SCOPE, "fixture": settings["fixture"]}
+    enrollment = _synthetic_candidate_scope_v1(settings["fixture"])
     keys = {"source_key": settings["source_key"], "recipient_key": peer.signing_key.public_key().public_bytes_raw().hex()}
     endorsement = read_fixture("synthetic-endorsement.json", FRAME_LIMIT)
     execution = read_fixture("synthetic-execution.json", FRAME_LIMIT)
@@ -568,12 +613,21 @@ def _serve_synthetic_candidate_v1(directory):
 
 
 class _SyntheticCandidateChannelV1(_Channel):
-    def __init__(self, process, deadline, recipient_key, reply_limit):
+    def __init__(self, process, deadline, recipient_key, reply_limit, wait_reason):
         self.process, self.deadline_ns = process, deadline
         self.frames = Queue(maxsize=4)
         self.recipient_key, self.reply_limit = recipient_key, reply_limit
+        self.wait_reason = wait_reason
+        self.claims = None
         self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
+        try:
+            self.reader.start()
+        except RuntimeError:
+            self.process.kill()
+            self.process.wait(timeout=1)
+            self.process.stdin.close()
+            self.process.stdout.close()
+            raise
 
     def _read(self):
         try:
@@ -588,16 +642,31 @@ class _SyntheticCandidateChannelV1(_Channel):
         except (OSError, ValueError, KeyError):
             self.frames.put_nowait(None)
 
+    def read(self):
+        while True:
+            if (reason := self.wait_reason()) is not None:
+                raise TreasuryTransportError(reason)
+            remaining = (self.deadline_ns - time.monotonic_ns()) / 1_000_000_000
+            _require(remaining > 0, "TRANSPORT_TIMEOUT")
+            try:
+                data = self.frames.get(timeout=min(remaining, 0.05))
+            except Empty:
+                continue
+            _require(data is not None, "CHANNEL_CLOSED")
+            return data
+
     def close(self):
-        self.process.stdin.close()
         try:
-            self.process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait(timeout=2)
-        self.reader.join(timeout=2)
-        _require(not self.reader.is_alive(), "CANDIDATE_READER_NOT_REAPED")
-        self.process.stdout.close()
+            self.process.stdin.close()
+            try:
+                self.process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=1)
+        finally:
+            self.reader.join(timeout=1)
+            _require(not self.reader.is_alive(), "CANDIDATE_READER_NOT_REAPED")
+            self.process.stdout.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,6 +690,10 @@ class SyntheticTreasuryHandoffV1:
         self._authority = _synthetic_candidate_authority_v1(controller)
         self._controller = controller
         self._claim_custody_unknown = False
+        self._owner_action = None
+        self._legacy_running = False
+        self._offer_expires_ns = None
+        self._withdrawn = threading.Event()
         _require(type(supplied_response) is bytes and 0 < len(supplied_response) <= _CANDIDATE_REPLY_MAX
                  and type(reply_byte_limit) is int and 0 < reply_byte_limit <= _CANDIDATE_REPLY_MAX,
                  "INVALID_SYNTHETIC_CANDIDATE_FIXTURE")
@@ -631,36 +704,47 @@ class SyntheticTreasuryHandoffV1:
             path = Path(self._temporary.name).resolve(strict=True)
             self._source_ledger = _synthetic_candidate_ledger_v1(path / "source")
             self._recipient_ledger = _synthetic_candidate_ledger_v1(path / "recipient")
-            self._owner_key, number, reviewer, source, recipient = (Ed25519PrivateKey.generate() for _ in range(5))
+            self._owner_key, number, reviewer, host, source, recipient = (
+                Ed25519PrivateKey.generate() for _ in range(6))
             self._number_key, self._reviewer_key = number.public_key(), reviewer.public_key()
+            self._host_key = host.public_key()
             self._peer = _Peer(source, recipient.public_key(), self.source_ledger)
             self._keys = {"source_key": source.public_key().public_bytes_raw().hex(),
                           "recipient_key": recipient.public_key().public_bytes_raw().hex()}
             _require(len({*self._keys.values(), self._owner_key.public_key().public_bytes_raw().hex(),
-                          self._number_key.public_bytes_raw().hex(), self._reviewer_key.public_bytes_raw().hex()}) == 5,
+                          self._number_key.public_bytes_raw().hex(), self._reviewer_key.public_bytes_raw().hex(),
+                          self._host_key.public_bytes_raw().hex()}) == 6,
                      "DISTINCT_CANDIDATE_FIXTURE_IDENTITIES_REQUIRED")
             self._reply_limit = reply_byte_limit
-            self._scope = {**_CANDIDATE_SCOPE, "fixture": secrets.token_hex(32)}
+            self._scope = _synthetic_candidate_scope_v1(secrets.token_hex(32))
+            lease_start = time.time_ns()
             # Logical fixture order is independent of the wall-clock transport lease.
             value = Decimal(_CANDIDATE_SOURCE.split()[-1][:-1].decode("ascii"))
             self._number = {**self._scope, **binding, **_CANDIDATE_CITATION, "numeric_quote": format(value, ".3f"),
                             "literal_start_byte": _CANDIDATE_SOURCE.rindex(b" ") + 1,
                             "literal_end_byte": len(_CANDIDATE_SOURCE) - 1, "unit": "PERCENT",
-                            "basis": "ORIGINAL_FIXED_SPREAD", "source_cutoff_tick": 1, "issued_tick": 2, "generation": 1}
+                            "basis": "ORIGINAL_FIXED_SPREAD", "source_cutoff_tick": 1, "issued_tick": 2,
+                            "generation": 1, "expires_ns": lease_start + 49_000_000_000}
             original = _signed("synthetic_number_original", self._number, number)
             _record(self.source_ledger, "number_original", original)
             whole, fractional = _CANDIDATE_SOURCE.split()[-1][:-1].split(b".")
             rechecked = f"{int(whole)}.{int(fractional):03d}"
             _require(rechecked == self._number["numeric_quote"], "SYNTHETIC_NUMERIC_REVIEW_MISMATCH")
             self._review = {**self._number, "original_fingerprint": fingerprint_v1(original), "review_tick": 3,
-                            "decision": "INDEPENDENT_FIXTURE_MATCH"}
+                            "decision": "INDEPENDENT_FIXTURE_MATCH", "expires_ns": lease_start + 47_000_000_000}
             review = _signed("synthetic_number_review", self._review, reviewer)
             _record(self.source_ledger, "number_review", review)
+            self._host = {**self._scope, **binding, "state": "ACTIVE", "generation": 1, "issued_tick": 3,
+                          "model_loads": 0, "model_calls": 0, "generated_tokens": 0,
+                          "expires_ns": lease_start + 40_000_000_000}
+            host_record = _signed("synthetic_host_original", self._host, host)
+            _record(self.source_ledger, "host_original", host_record)
             self._binding = {**self._scope, **binding, **self._keys, "approval_nonce": secrets.token_hex(32),
-                             "expires_ns": time.time_ns() + 45_000_000_000, "reply_limit": reply_byte_limit,
+                             "expires_ns": lease_start + 45_000_000_000, "reply_limit": reply_byte_limit,
                              "source_cutoff_tick": 1, "advisory_cutoff_tick": 6,
                              "input_fingerprint": fingerprint_v1(SYNTHETIC_CANDIDATE_REQUEST_V1),
-                             "number_fingerprint": fingerprint_v1(original), "review_fingerprint": fingerprint_v1(review)}
+                             "number_fingerprint": fingerprint_v1(original), "review_fingerprint": fingerprint_v1(review),
+                             "host_fingerprint": fingerprint_v1(host_record)}
             self._endorsement = _signed("synthetic_candidate_endorsement", {**self._binding, "issued_tick": 4}, self._owner_key)
             _record(self.source_ledger, "source_endorsement", self._endorsement)
             self._execution = _signed("synthetic_candidate_execution", {**self._binding, "issued_tick": 5}, self._owner_key)
@@ -673,7 +757,11 @@ class SyntheticTreasuryHandoffV1:
             _synthetic_candidate_file_v1(path / "recipient" / "synthetic-endorsement.json", self._endorsement)
             _synthetic_candidate_file_v1(path / "recipient" / "synthetic-execution.json", self._execution)
             _synthetic_candidate_file_v1(path / "recipient" / "synthetic-response.bin", supplied_response)
-            _CANDIDATE_HANDOFFS[id(self)] = self
+            with self._authority._lock:
+                _require(_synthetic_candidate_generation_v1(controller, self._authority) == binding
+                         and _CANDIDATE_HANDOFFS.get(id(controller)) is None,
+                         "SYNTHETIC_REHEARSAL_ALREADY_BOUND")
+                _CANDIDATE_HANDOFFS[id(controller)] = self
         except BaseException:
             self._temporary.cleanup()
             raise
@@ -691,7 +779,16 @@ class SyntheticTreasuryHandoffV1:
 
     def __exit__(self, *_):
         with self._authority._lock:
-            _CANDIDATE_HANDOFFS.pop(id(self), None)
+            _require(not self._legacy_running, "CANDIDATE_WORKER_NOT_REAPED")
+            action = self._owner_action
+            if action is not None:
+                action.cancelled.set()
+        if action is not None and action.worker is not None:
+            action.worker.join(timeout=4)
+            _require(not action.worker.is_alive(), "CANDIDATE_WORKER_NOT_REAPED")
+        with self._authority._lock:
+            if _CANDIDATE_HANDOFFS.get(id(self._controller)) is self:
+                _CANDIDATE_HANDOFFS.pop(id(self._controller))
         self._temporary.cleanup()
 
     def withdraw_v1(self):
@@ -699,14 +796,29 @@ class SyntheticTreasuryHandoffV1:
             self._current_v1()
             withdrawal = _signed("synthetic_candidate_withdrawal", self._binding, self._owner_key)
             _record(self.source_ledger, "source_withdrawal", withdrawal)
+            self._withdrawn.set()
+
+    def _wait_reason_v1(self):
+        if self._controller._closed:
+            return "SYNTHETIC_SOURCE_NOT_CURRENT"
+        if self._owner_action is not None and self._owner_action.cancelled.is_set():
+            return "TREASURY_ACTION_CANCELLED"
+        if self._withdrawn.is_set():
+            return "SYNTHETIC_WITHDRAWAL"
+        return None
 
     def _current_v1(self):
-        _require(_CANDIDATE_HANDOFFS.get(id(self)) is self, "SYNTHETIC_ENROLLMENT_REQUIRED")
+        _require(_CANDIDATE_HANDOFFS.get(id(self._controller)) is self, "SYNTHETIC_ENROLLMENT_REQUIRED")
+        if self._owner_action is not None:
+            _require(self._controller._treasury_action is self._owner_action
+                     and not self._owner_action.cancelled.is_set(), self._wait_reason_v1() or "SYNTHETIC_SOURCE_NOT_CURRENT")
         now = _synthetic_candidate_generation_v1(self._controller, self._authority)
         _require(all(self._binding[key] == value for key, value in now.items()), "SYNTHETIC_SOURCE_NOT_CURRENT")
         if (withdrawal := _read_record(self.source_ledger, "source_withdrawal")) is not None:
             _exact(_verified(withdrawal, "synthetic_candidate_withdrawal", self._owner_key.public_key()), self._binding)
             raise TreasuryTransportError("SYNTHETIC_WITHDRAWAL")
+        # Restoring the ledger cannot clear a withdrawal recorded by this handoff.
+        _require(not self._withdrawn.is_set(), "SYNTHETIC_WITHDRAWAL")
         endorsement = _read_record(self.source_ledger, "source_endorsement")
         execution = _read_record(self.source_ledger, "source_execution")
         try:
@@ -730,35 +842,64 @@ class SyntheticTreasuryHandoffV1:
                      and approval["source_cutoff_tick"] == number_facts["source_cutoff_tick"]
                      < number_facts["issued_tick"] < review_facts["review_tick"] < approval["issued_tick"],
                      "SYNTHETIC_NUMERIC_NOT_CURRENT")
-            return number_facts
+            _current(number_facts["expires_ns"])
+            _current(review_facts["expires_ns"])
         except TreasuryTransportError as exc:
             raise TreasuryTransportError("SYNTHETIC_NUMERIC_NOT_CURRENT") from exc
+        try:
+            host_record = _read_record(self.source_ledger, "host_original")
+            host_facts = _verified(host_record, "synthetic_host_original", self._host_key)
+            _exact(host_facts, self._host)
+            _require(fingerprint_v1(host_record) == approval["host_fingerprint"]
+                     and approval["source_cutoff_tick"] < host_facts["issued_tick"] < approval["issued_tick"],
+                     "SYNTHETIC_HOST_NOT_CURRENT")
+            _current(host_facts["expires_ns"])
+        except TreasuryTransportError as exc:
+            raise TreasuryTransportError("SYNTHETIC_HOST_NOT_CURRENT") from exc
+        return number_facts
+
+    def _read_claims_v1(self, channel):
+        source, recipient = channel.claims
+        _require(_read_record(self.source_ledger, "source_claim") == source
+                 and _read_record(self.recipient_ledger, "receiver_claim") == recipient,
+                 "CANDIDATE_CLAIM_READBACK_FAILED")
 
     def _send_body_v1(self, channel, frame):
         with self._authority._lock:
             self._current_transaction_v1(channel.deadline_ns)
+            self._read_claims_v1(channel)
             _record(self.source_ledger, "source_release", frame)
-        self._write_v1(channel, frame + b"\n" + SYNTHETIC_CANDIDATE_REQUEST_V1)
+        self._write_v1(channel, frame + b"\n")
+        self._write_v1(channel, SYNTHETIC_CANDIDATE_REQUEST_V1)
+
+    def _remaining_v1(self, limit_ns):
+        authority_now, authority_mono = self._authority._live_v1()
+        authority_wall_remaining = (self._authority._expires - authority_now) // timedelta(microseconds=1) * 1_000
+        return min(limit_ns, min(self._binding["expires_ns"], self._number["expires_ns"],
+                                 self._review["expires_ns"], self._host["expires_ns"]) - time.time_ns(),
+                   self._authority._deadline - authority_mono, authority_wall_remaining)
 
     def _deadline_v1(self):
         started = time.monotonic_ns()
-        authority_now, authority_mono = self._authority._live_v1()
-        authority_wall_remaining = (self._authority._expires - authority_now) // timedelta(microseconds=1) * 1_000
-        remaining = min(10_000_000_000, self._binding["expires_ns"] - time.time_ns(),
-                        self._authority._deadline - authority_mono, authority_wall_remaining)
+        remaining = self._remaining_v1(_CANDIDATE_WORKER_SECONDS * 1_000_000_000)
         _require(remaining > 0, "CANDIDATE_TIMEOUT")
         return started + remaining
 
     def _current_transaction_v1(self, deadline_ns):
         number = self._current_v1()
         _require(time.monotonic_ns() < deadline_ns, "CANDIDATE_TIMEOUT")
+        if self._offer_expires_ns is not None:
+            _require(time.time_ns() < self._offer_expires_ns, "CANDIDATE_TIMEOUT")
         return number
 
     def _write_v1(self, channel, data):
         pending = memoryview(data)
+        ledgers = (self.source_ledger,) if channel.claims is None else (self.source_ledger, self.recipient_ledger)
         while pending:
             try:
-                with self._authority._lock:
+                with self._authority._lock, _hold_candidate_heads_v1(*ledgers):
+                    if channel.claims is not None:
+                        self._read_claims_v1(channel)
                     self._current_transaction_v1(channel.deadline_ns)
                     count = os.write(channel.process.stdin.fileno(), pending)
             except BlockingIOError:
@@ -805,23 +946,63 @@ class SyntheticTreasuryHandoffV1:
                                    "claim_fingerprint": facts["claim_fingerprint"], "scope": "PREPARATION_ONLY"},
                                   self._peer.signing_key)
             _record(self.source_ledger, "source_publication_prepared", preparation)
-            _require(_read_record(self.source_ledger, "source_publication_prepared") == preparation
-                     and _read_record(self.source_ledger, "source_terminal") == terminal
-                     and _read_record(self.source_ledger, "source_result") == result
-                     and _read_record(self.recipient_ledger, "receiver_result") == result,
-                     "CANDIDATE_PUBLICATION_PREPARATION_READBACK_FAILED")
-            receipt = SyntheticTreasuryHandoffReceiptV1("GROUNDED", dispatch_ref=dispatch,
-                                                         terminal_ref=terminal_fingerprint, claim=claim,
-                                                         last_proved_stage="PUBLISHED", delivery="RECEIVED")
-            # The durable preparation never establishes visibility to the caller.
-            self._current_transaction_v1(deadline_ns)
-            return receipt
+            with _hold_candidate_heads_v1(self.source_ledger, self.recipient_ledger):
+                self._read_prepared_release_v1(dispatch, terminal_fingerprint, claim)
+                receipt = SyntheticTreasuryHandoffReceiptV1("GROUNDED", dispatch_ref=dispatch,
+                                                             terminal_ref=terminal_fingerprint, claim=claim,
+                                                             last_proved_stage="PUBLISHED", delivery="RECEIVED")
+                # The durable preparation never establishes visibility on its own.
+                self._current_transaction_v1(deadline_ns)
+                if self._owner_action is not None:
+                    self._owner_action.receipt = receipt
+                    self._owner_action.disposition = receipt.disposition
+                return receipt
+
+    def _read_prepared_release_v1(self, dispatch, terminal_fingerprint, claim):
+        source_key = self._peer.signing_key.public_key()
+        terminal = _read_record(self.source_ledger, "source_terminal")
+        _require(terminal is not None and fingerprint_v1(terminal) == terminal_fingerprint,
+                 "CANDIDATE_TERMINAL_MISSING")
+        result = _read_record(self.source_ledger, "source_result")
+        _require(result is not None and _read_record(self.recipient_ledger, "receiver_result") == result,
+                 "RECIPIENT_RESULT_READBACK_FAILED")
+        joined = {**self._scope, "dispatch": dispatch, "result_fingerprint": fingerprint_v1(result),
+                  "claim_fingerprint": fingerprint_v1(_canonical(asdict(claim)))}
+        _exact(_verified(terminal, "synthetic_candidate_terminal", source_key),
+               {**joined, "disposition": "GROUNDED", "scope": "VALIDATION_ONLY"})
+        preparation = _read_record(self.source_ledger, "source_publication_prepared")
+        _exact(_verified(preparation, "synthetic_candidate_publication_prepared", source_key),
+               {**joined, "terminal_fingerprint": terminal_fingerprint, "scope": "PREPARATION_ONLY"})
+        raw_claim = _read_record(self.source_ledger, "source_claim")
+        offer = _verified(raw_claim, "synthetic_candidate_offer", source_key)
+        _exact(offer, {**self._scope, "dispatch": dispatch,
+                       "endorsement_fingerprint": fingerprint_v1(self._endorsement),
+                       "execution_fingerprint": fingerprint_v1(self._execution),
+                       "expires_ns": self._offer_expires_ns}, ("receiver_nonce",))
+        _exact(_verified(_read_record(self.recipient_ledger, "receiver_claim"), "synthetic_candidate_ready",
+                         self._peer.peer_key), offer)
+        release = {**offer, "length": len(SYNTHETIC_CANDIDATE_REQUEST_V1),
+                   "content_fingerprint": self._binding["input_fingerprint"]}
+        _exact(_verified(_read_record(self.source_ledger, "source_release"), "synthetic_candidate_release",
+                         source_key), release)
+        _exact(_verified(_read_record(self.recipient_ledger, "receiver_body"), "synthetic_candidate_body",
+                         self._peer.peer_key), release)
+        _exact(_verified(result, "synthetic_candidate_result", self._peer.peer_key),
+               {**release, "model_loads": 0, "model_calls": 0, "generated_tokens": 0},
+               ("response_length", "response_digest"))
 
     def _withheld_stage_v1(self, dispatch, terminal, stage):
         delivery = "NOT_ATTEMPTED"
         if _read_record(self.source_ledger, "source_release") is not None:
             # Intent precedes OS writes. Only the signed recipient record proves a body arrived.
             delivery = "UNKNOWN"
+        if (ready := _read_record(self.recipient_ledger, "receiver_claim")) is not None:
+            source = _read_record(self.source_ledger, "source_claim")
+            offer = _verified(source, "synthetic_candidate_offer", self._peer.signing_key.public_key())
+            _exact(_verified(ready, "synthetic_candidate_ready", self._peer.peer_key), offer)
+            _require(offer["dispatch"] == dispatch and offer["fixture"] == self._scope["fixture"],
+                     "CANDIDATE_CUSTODY_READBACK_MISMATCH")
+            stage = "RECEIVER_READY"
         for purpose, kind, proof in (("receiver_body", "synthetic_candidate_body", "RECEIVER_BODY"),
                                      ("receiver_result", "synthetic_candidate_result", "RECEIVER_RESULT")):
             raw = _read_record(self.recipient_ledger, purpose)
@@ -845,13 +1026,15 @@ class SyntheticTreasuryHandoffV1:
                     stage = "SOURCE_CLAIM_UNKNOWN"
                     raise TreasuryTransportError("SOURCE_CLAIM_CUSTODY_UNKNOWN")
                 self._current_v1()
-                deadline = self._deadline_v1()
+                deadline = self._deadline_v1() if self._owner_action is None else self._owner_action.deadline_ns
+                self._current_transaction_v1(deadline)
             repository = Path(__file__).resolve().parents[3 if __name__.startswith("src.") else 2]
             launcher = ("import sys; from importlib import import_module; sys.path.insert(0, sys.argv[1]); "
                         "import_module(sys.argv[2])._serve_synthetic_candidate_v1(sys.argv[3])")
             process = _spawn((sys.executable, "-I", "-B", "-c", launcher, str(repository), __name__,
                               str(self.recipient_ledger.parent)))
-            channel = _SyntheticCandidateChannelV1(process, deadline, self._peer.peer_key, self._reply_limit)
+            channel = _SyntheticCandidateChannelV1(process, deadline, self._peer.peer_key, self._reply_limit,
+                                                   self._wait_reason_v1)
             os.set_blocking(process.stdin.fileno(), False)
             challenge = _verified(channel.read(), "synthetic_candidate_challenge", self._peer.peer_key)
             _exact(challenge, self._scope, ("receiver_nonce",))
@@ -861,6 +1044,7 @@ class SyntheticTreasuryHandoffV1:
                 self._current_transaction_v1(deadline)
                 lease_expires = min(self._binding["expires_ns"], time.time_ns() + (deadline - time.monotonic_ns()))
                 _current(lease_expires)
+                self._offer_expires_ns = lease_expires
                 offer = {**challenge, "dispatch": offered, "expires_ns": lease_expires,
                          "endorsement_fingerprint": fingerprint_v1(self._endorsement),
                          "execution_fingerprint": fingerprint_v1(self._execution)}
@@ -878,7 +1062,11 @@ class SyntheticTreasuryHandoffV1:
                 dispatch = offered
                 stage = "SOURCE_CLAIM"
             self._write_v1(channel, frame + b"\n")
-            _exact(_verified(channel.read(), "synthetic_candidate_ready", self._peer.peer_key), offer)
+            ready = channel.read()
+            _exact(_verified(ready, "synthetic_candidate_ready", self._peer.peer_key), offer)
+            channel.claims = frame, ready
+            with self._authority._lock, _hold_candidate_heads_v1(self.source_ledger, self.recipient_ledger):
+                self._read_claims_v1(channel)
             stage = "RECEIVER_READY"
             release = {**offer, "length": len(SYNTHETIC_CANDIDATE_REQUEST_V1),
                        "content_fingerprint": self._binding["input_fingerprint"]}
@@ -887,8 +1075,11 @@ class SyntheticTreasuryHandoffV1:
             facts = _verified(raw_result, "synthetic_candidate_result", self._peer.peer_key)
             _exact(facts, {**release, "response_length": len(response), "response_digest": fingerprint_v1(response),
                            "generated_tokens": 0, "model_loads": 0, "model_calls": 0})
-            channel.close()
-            channel = None
+            returning, channel = channel, None
+            try:
+                returning.close()
+            except (OSError, TreasuryTransportError, subprocess.TimeoutExpired) as exc:
+                raise TreasuryTransportError("SYNTHETIC_CLEANUP_UNVERIFIED") from exc
             with self._authority._lock:
                 number = self._current_transaction_v1(deadline)
                 _require(process.returncode == 0 and _read_record(self.recipient_ledger, "receiver_result") == raw_result,
@@ -918,7 +1109,9 @@ class SyntheticTreasuryHandoffV1:
             reason = str(exc) if type(exc) is TreasuryTransportError else "SYNTHETIC_CANDIDATE_REJECTED"
             blocked = dispatch is None or reason in {"SYNTHETIC_SOURCE_NOT_CURRENT", "SYNTHETIC_WITHDRAWAL",
                                                      "SYNTHETIC_NUMERIC_ORIGINAL_MISSING", "SYNTHETIC_NUMERIC_NOT_CURRENT",
-                                                     "SYNTHETIC_APPROVAL_NOT_CURRENT"}
+                                                     "SYNTHETIC_APPROVAL_NOT_CURRENT", "SYNTHETIC_HOST_NOT_CURRENT",
+                                                     "TREASURY_ACTION_CANCELLED", "CANDIDATE_CLAIM_READBACK_FAILED",
+                                                     "CANDIDATE_CUSTODY_MODE_CHANGED"}
             if channel is not None:
                 try:
                     channel.close()
@@ -947,10 +1140,71 @@ class SyntheticTreasuryHandoffV1:
 
 
 def _run_synthetic_candidate_v1(controller, handoff):
-    _require(type(handoff) is SyntheticTreasuryHandoffV1 and _CANDIDATE_HANDOFFS.get(id(handoff)) is handoff
+    _require(type(handoff) is SyntheticTreasuryHandoffV1 and _CANDIDATE_HANDOFFS.get(id(controller)) is handoff
              and handoff._controller is controller and handoff._authority is _synthetic_candidate_authority_v1(controller),
              "ENROLLED_SYNTHETIC_CANDIDATE_REQUIRED")
-    return handoff._run_v1()
+    with handoff._authority._lock:
+        _require(_CANDIDATE_HANDOFFS.get(id(controller)) is handoff, "ENROLLED_SYNTHETIC_CANDIDATE_REQUIRED")
+        _require(handoff._owner_action is None and not handoff._legacy_running, "SYNTHETIC_HANDOFF_ALREADY_RESERVED")
+        handoff._legacy_running = True
+    try:
+        return handoff._run_v1()
+    finally:
+        with handoff._authority._lock:
+            handoff._legacy_running = False
+            handoff._offer_expires_ns = None
+
+
+def _preview_synthetic_candidate_v1(controller, handoff):
+    _require(type(handoff) is SyntheticTreasuryHandoffV1 and _CANDIDATE_HANDOFFS.get(id(controller)) is handoff
+             and handoff._controller is controller and handoff._authority is _synthetic_candidate_authority_v1(controller),
+             "SYNTHETIC_HANDOFF_REQUIRED")
+    _require(not handoff._legacy_running, "SYNTHETIC_HANDOFF_ALREADY_RESERVED")
+    handoff._current_v1()
+    wall = time.time_ns()
+    remaining = handoff._remaining_v1(_WINDOW_NS)
+    _require(remaining > 0, "CANDIDATE_TIMEOUT")
+    return {**{key: handoff._scope[key] for key in ("assignment", "fixture", "recipient", "candidate")},
+            "mode": "OFFLINE_SYNTHETIC", "input_fingerprint": handoff._binding["input_fingerprint"],
+            "source_cutoff": handoff._binding["source_cutoff_tick"], "advisory_cutoff": handoff._advisory_tick,
+            "expires_ns": wall + remaining,
+            "limits": MappingProxyType({"request_body_bytes": len(SYNTHETIC_CANDIDATE_REQUEST_V1),
+                                        "reply_body_bytes": handoff._reply_limit,
+                                        "worker_seconds": _CANDIDATE_WORKER_SECONDS, "model_calls": 0,
+                                        "model_loads": 0, "generated_tokens": 0, "external_fees_usd": 0}),
+            "receipt_destination": f"QTT::L09::SYNTHETIC_CUSTODY::{handoff._scope['fixture']}",
+            "eligibility": "One local supplied-answer fixture with separate source and recipient ledgers."}
+
+
+def _bind_synthetic_owner_action_v1(controller, action):
+    handoff = action.handoff
+    try:
+        with _hold_candidate_heads_v1(handoff.source_ledger):
+            facts = _preview_synthetic_candidate_v1(controller, handoff)
+            _require(all(value == action.preview[key] for key, value in facts.items() if key != "expires_ns"),
+                     "TREASURY_PREVIEW_CHANGED")
+            _require(handoff._owner_action is action and _read_record(handoff.source_ledger, "source_claim") is None,
+                     "RECEIPT_ALREADY_EXISTS_OR_UNAVAILABLE")
+            started = time.monotonic_ns()
+            preview_remaining = action.preview["expires_ns"] - time.time_ns()
+            deadline = min(handoff._deadline_v1(), started + preview_remaining)
+            _require(time.monotonic_ns() < deadline, "CANDIDATE_TIMEOUT")
+            return deadline
+    except sqlite3.Error as exc:
+        raise TreasuryTransportError("SYNTHETIC_CUSTODY_UNVERIFIED") from exc
+
+
+def _read_synthetic_owner_annotation_v1(action):
+    if action is None or action.disposition != "GROUNDED":
+        return None
+    handoff, receipt = action.handoff, action.receipt
+    try:
+        with _hold_candidate_heads_v1(handoff.source_ledger, handoff.recipient_ledger):
+            handoff._read_prepared_release_v1(receipt.dispatch_ref, receipt.terminal_ref, receipt.claim)
+            handoff._current_transaction_v1(action.deadline_ns)
+            return receipt.claim
+    except (OSError, sqlite3.Error, TreasuryTransportError):
+        return None
 
 
 def _serve_commissioned_receiver():

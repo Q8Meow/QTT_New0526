@@ -1226,6 +1226,7 @@ def _display_text_v1(text):
 def _run_local_window_v1(root, controller):
     import json
     import time
+    from datetime import UTC, datetime
     from threading import Thread
 
     _require_native_root_v1(root)
@@ -1244,14 +1245,15 @@ def _run_local_window_v1(root, controller):
                     ("y", ctypes.c_int32), ("private", ctypes.c_uint32)]
 
     window = SimpleNamespace(root=root, user=user, hwnd=None, controls={}, closing=False, failed=False,
-                             completion=None, completion_error=None, result_procedure=None)
+                             completion=None, completion_error=None, result_procedure=None,
+                             treasury_preview_ref=None)
     root.window = window
 
     def set_text(control, text):
         _require(user.SetWindowTextW(window.controls[control], _display_text_v1(text)))
 
     def busy():
-        return root.operation is not None or root.completion_worker is not None
+        return root.operation is not None or root.completion_worker is not None or controller._treasury_busy_v1()
 
     def enable_inputs():
         enabled = not busy() and not window.closing and not controller._closed
@@ -1259,9 +1261,26 @@ def _run_local_window_v1(root, controller):
             user.EnableWindow(window.controls[control], enabled)
         user.EnableWindow(window.controls[12], enabled and controller._pending_ref is not None)
         user.EnableWindow(window.controls[16], enabled and controller._authority is None and controller._enrollment_stage is None)
+        treasury_enabled = enabled and controller._authority is not None and controller._pending_ref is None
+        user.EnableWindow(window.controls[20], treasury_enabled)
+        user.EnableWindow(window.controls[21], treasury_enabled and window.treasury_preview_ref is not None)
+
+    def treasury_status():
+        facts = controller.read_treasury_status_v1()
+        if facts["disposition"] == "IDLE":
+            return
+        lines = ["Treasury " + facts["disposition"]]
+        if facts["reason"] is not None:
+            lines[0] += " — " + facts["reason"]
+        if facts["dispatch_ref"] is not None:
+            lines.append("Dispatch " + facts["dispatch_ref"])
+        if facts["terminal_ref"] is not None:
+            lines.append("Terminal " + facts["terminal_ref"])
+        set_text(22, "\r\n".join(lines))
 
     def stop(closing):
         window.closing = window.closing or closing
+        window.treasury_preview_ref = None
         try:
             controller.stop_v1()
         except BaseException:
@@ -1316,6 +1335,7 @@ def _run_local_window_v1(root, controller):
                 except BaseException:
                     set_text(15, "RESULT_NOT_CURRENT; no new result display authorized")
         set_text(15, json.dumps(dict(controller.read_status_v1()), ensure_ascii=True))
+        treasury_status()
         enable_inputs()
         if window.closing and not busy():
             _require(user.DestroyWindow(window.hwnd))
@@ -1327,6 +1347,8 @@ def _run_local_window_v1(root, controller):
             stop(False)
         elif control == 19:
             controller.cancel_v1()
+            window.treasury_preview_ref = None
+            treasury_status()
             enable_inputs()
         elif control == 11:
             _require(not busy())
@@ -1337,6 +1359,7 @@ def _run_local_window_v1(root, controller):
             raw = buffer.value.encode("utf-8", errors="strict")
             _require(len(raw) <= 262144)
             _, preview = controller.prepare_action_v1(raw)
+            window.treasury_preview_ref = None
             set_text(13, preview)
             enable_inputs()
         elif control == 12:
@@ -1352,18 +1375,41 @@ def _run_local_window_v1(root, controller):
                 "QTT Owner Source Use", 0x24) == 6:
                 controller._begin_enrollment_v1()
                 enable_inputs()
+        elif control == 20:
+            _require(not busy())
+            preview = dict(controller.preview_treasury_action_v1())
+            window.treasury_preview_ref = preview.pop("preview_ref")
+            expires = preview.pop("expires_ns")
+            preview["expires_utc"] = (None if expires is None
+                                      else datetime.fromtimestamp(expires / 1_000_000_000, UTC).isoformat())
+            preview["limits"] = dict(preview["limits"])
+            set_text(13, json.dumps(preview, ensure_ascii=True, indent=2))
+            treasury_status()
+            enable_inputs()
+        elif control == 21:
+            reference = window.treasury_preview_ref
+            _require(not busy() and reference is not None)
+            if user.MessageBoxW(window.hwnd, "Confirm the Treasury action shown in the preview?",
+                                "QTT Treasury", 0x24) == 6:
+                controller.start_treasury_action_v1(reference)
+                window.treasury_preview_ref = None
+                treasury_status()
+                enable_inputs()
 
     @callback_type
     def procedure(hwnd, message, wparam, lparam):
         try:
             if message == 0x111:  # WM_COMMAND; no data-bearing custom messages.
-                if (wparam & 0xFFFF) == 10 and (wparam >> 16) == 0x300:  # EN_CHANGE
+                control = wparam & 0xFFFF
+                if control == 10 and (wparam >> 16) == 0x300:  # EN_CHANGE
                     if controller._pending_ref is not None:
                         controller.cancel_v1()
                         set_text(13, "Input changed; prepare and confirm the complete new action.")
                         enable_inputs()
                     return 0
-                command(wparam & 0xFFFF)
+                if control in (20, 21) and (wparam >> 16 != 0 or lparam != window.controls.get(control)):
+                    return 0
+                command(control)
                 return 0
             if message == 0x113:
                 timer()
@@ -1379,6 +1425,7 @@ def _run_local_window_v1(root, controller):
             window.failed = True
             try:
                 controller.cancel_v1()
+                window.treasury_preview_ref = None
                 if window.controls:
                     set_text(15, "LOCAL_ACTION_REJECTED")
                     enable_inputs()
@@ -1406,8 +1453,11 @@ def _run_local_window_v1(root, controller):
             (19, "BUTTON", "Cancel", 570, 180, 100, 30, 0),
             (18, "BUTTON", "Stop", 680, 180, 100, 30, 0),
             (17, "BUTTON", "Close", 790, 180, 100, 30, 0),
-            (13, "EDIT", "Review all displayed source facts, scope, times and financial inputs before confirmation.", 15, 220, 950, 245, 0x003018C4),
-            (14, "EDIT", "No observation result.", 15, 475, 950, 240, 0x003018C4),
+            (20, "BUTTON", "Preview Treasury", 15, 220, 145, 30, 0),
+            (21, "BUTTON", "Confirm Treasury action", 170, 220, 220, 30, 0),
+            (13, "EDIT", "Review all displayed source facts, scope, times and financial inputs before confirmation.", 15, 260, 950, 205, 0x003018C4),
+            (22, "STATIC", "Treasury idle", 15, 470, 950, 55, 0),
+            (14, "EDIT", "No observation result.", 15, 530, 950, 185, 0x003018C4),
             (15, "STATIC", "DENIED — no current source-use admission", 15, 725, 950, 60, 0),
         ):
             handle = user.CreateWindowExW(0, kind, title, 0x50000000 | extra, x, y, width, height,
