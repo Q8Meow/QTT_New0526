@@ -439,6 +439,7 @@ def _create_owner_source_use_controller_v1(root):
     controller._display_model = None
     controller._enrollment_pending = controller._enrollment_candidate = None
     controller._enrollment_stage = None
+    controller._enrollment_diagnostic = None
     controller._closed = False
     controller._enrollment_last_clock = None
     controller._enrollment_pending_deadline = None
@@ -604,6 +605,8 @@ class OwnerSourceUseControllerV1:
 
         if self._authority is not None:
             self._authority.cancel_pending_v1()
+        elif self._enrollment_diagnostic is not None:
+            self._enrollment_diagnostic.ignore_late_failures()
         self._pending_ref = self._preview = self._enrollment_pending = self._enrollment_pending_deadline = None
         _cancel_native_operation_v1(self._root)
 
@@ -612,6 +615,8 @@ class OwnerSourceUseControllerV1:
 
         if self._authority is None:
             self._closed = True
+            if self._enrollment_diagnostic is not None:
+                self._enrollment_diagnostic.ignore_late_failures()
         else:
             with self._authority._lock:
                 self._closed = True
@@ -623,9 +628,16 @@ class OwnerSourceUseControllerV1:
         from ..stage1_prediction_markets.qku_computation_control_plane.receipts import PublicDataSourceUseScopeV1
 
         if self._authority is None:
-            return MappingProxyType({"action": "ENROLLMENT", "disposition": "STOPPED" if self._closed else "ENROLLMENT_ONLY",
-                                     "request_ref": self._pending_ref, "generation": 0, "state": "DENIED", "expiry": None,
-                                     "already_started": False})
+            status = {
+                "action": "ENROLLMENT", "disposition": "STOPPED" if self._closed else "ENROLLMENT_ONLY",
+                "request_ref": self._pending_ref, "generation": 0, "state": "DENIED", "expiry": None,
+                "already_started": False,
+            }
+            diagnostic = self._enrollment_diagnostic
+            failure = None if diagnostic is None else diagnostic.failure()
+            if failure is not None:
+                status["enrollment_failure_stage"], status["enrollment_windows_hresult"] = failure
+            return MappingProxyType(status)
         authority = self._authority
         with authority._lock:
             if not authority._stopped:
@@ -694,19 +706,29 @@ class OwnerSourceUseControllerV1:
 
     def _begin_enrollment_v1(self):
         from uuid import uuid4
-        from .owner_source_use_windows import _start_native_operation_v1
+        from .owner_source_use_windows import _EnrollmentDiagnosticV1, _start_native_operation_v1
 
         _source_use_require_v1(not self._closed and self._authority is None and self._enrollment_stage is None
                                and self._root.enrollment.root_state == "ENROLLMENT_ONLY" and self._root.operation is None)
-        now, mono = self._enrollment_time_v1()
-        deadline = (min(self._deadline, mono + 120_000_000_000), min(self._enrollment_expires, now + timedelta(seconds=120)))
-        pending = _begin_source_use_authentication_v1(self._root.enrollment, operation="CREATE")
-        self._enrollment_time_v1(deadline)
-        self._enrollment_pending = pending
-        self._enrollment_pending_deadline = deadline
-        self._enrollment_stage = "CREATE"
-        self._pending_ref = uuid4().hex
-        _start_native_operation_v1(self._root, self._pending_ref, pending, deadline[0])
+        diagnostic = self._enrollment_diagnostic = _EnrollmentDiagnosticV1()
+        stage = "TIME_CHECK"
+        try:
+            now, mono = self._enrollment_time_v1()
+            deadline = (min(self._deadline, mono + 120_000_000_000), min(self._enrollment_expires, now + timedelta(seconds=120)))
+            stage = "PREPARATION"
+            pending = _begin_source_use_authentication_v1(self._root.enrollment, operation="CREATE")
+            stage = "TIME_CHECK"
+            self._enrollment_time_v1(deadline)
+            stage = "PREPARATION"
+            self._enrollment_pending = pending
+            self._enrollment_pending_deadline = deadline
+            self._enrollment_stage = "CREATE"
+            self._pending_ref = uuid4().hex
+            stage = "NATIVE_INITIALIZATION"
+            _start_native_operation_v1(self._root, self._pending_ref, pending, deadline[0], diagnostic=diagnostic)
+        except BaseException:
+            diagnostic.reject("CREATE", stage)
+            raise
 
     def _complete_enrollment_v1(self, pending_ref, raw):
         from dataclasses import replace
@@ -714,31 +736,45 @@ class OwnerSourceUseControllerV1:
         from .owner_source_use_windows import _require_completed_operation_v1, _start_native_operation_v1
         from ..stage1_prediction_markets.qku_computation_control_plane.serialization import deterministic_json
 
+        diagnostic = self._enrollment_diagnostic
+        phase = {"CREATE": "CREATE", "POSSESSION": "POSSESSION_GET"}.get(self._enrollment_stage)
+        stage = "COMPLETION"
         try:
             pending = self._enrollment_pending
             deadline = self._enrollment_pending_deadline
             self._enrollment_pending = self._enrollment_pending_deadline = None
             _source_use_require_v1(not self._closed and self._authority is None and pending is not None
                                    and deadline is not None and type(pending_ref) is str and pending_ref == self._pending_ref)
+            stage = "TIME_CHECK"
             now, _ = self._enrollment_time_v1(deadline)
+            stage = "COMPLETION"
             _require_completed_operation_v1(self._root, pending_ref, raw)
+            stage = "RESPONSE_VERIFICATION"
             verified = _verify_source_use_response_v1(pending, raw, verified_at_utc=now)
+            stage = "TIME_CHECK"
             now, mono = self._enrollment_time_v1(deadline)
             if self._enrollment_stage == "CREATE":
+                stage = "KEY_ACCEPTANCE"
                 key_data, backup = verified
                 key = _validate_public_key_v1(key_data)
                 temporary = replace(self._root.enrollment, root_state="ACTIVE", key_id_b64=_b64_v1(key.credential_id),
                     key_data_b64=_b64_v1(key_data), initial_counter=int.from_bytes(raw.authenticator_data[33:37], "big"),
                     key_backup_eligible=backup, registered_at_utc=now)
+                phase = "POSSESSION_GET"
+                stage = "PREPARATION"
                 pending = _begin_source_use_authentication_v1(temporary, operation="GET")
+                stage = "TIME_CHECK"
                 deadline = (min(self._deadline, mono + 120_000_000_000), min(self._enrollment_expires, now + timedelta(seconds=120)))
                 self._enrollment_time_v1(deadline)
+                stage = "PREPARATION"
                 self._enrollment_pending = pending
                 self._enrollment_pending_deadline = deadline
                 self._enrollment_stage = "POSSESSION"
                 self._pending_ref = uuid4().hex
-                _start_native_operation_v1(self._root, self._pending_ref, pending, deadline[0])
+                stage = "NATIVE_INITIALIZATION"
+                _start_native_operation_v1(self._root, self._pending_ref, pending, deadline[0], diagnostic=diagnostic)
                 return None
+            stage = "CANDIDATE"
             _source_use_require_v1(self._enrollment_stage == "POSSESSION")
             initial = pending.enrollment.initial_counter
             _source_use_require_v1((initial == verified.counter == 0) or verified.counter > initial)
@@ -748,6 +784,10 @@ class OwnerSourceUseControllerV1:
             self._enrollment_stage = "PUBLIC_CANDIDATE_ONLY"
             # The protected root remains ENROLLMENT_ONLY; this process cannot activate.
             return self._enrollment_candidate
+        except BaseException:
+            if diagnostic is not None and phase is not None:
+                diagnostic.reject(phase, stage, diagnostic.call_hresult(phase))
+            raise
         finally:
             with self._root.operation_lock:
                 if type(pending_ref) is str:
