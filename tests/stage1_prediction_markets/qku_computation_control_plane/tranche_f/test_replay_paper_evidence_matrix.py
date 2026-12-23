@@ -16231,7 +16231,13 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
         failed_operation, failed_handle, _source_original = next(iter(zero_state.preparations.values()))
         assert failed_handle is None and failed_operation.consumed["owner_queries"] == 0
         assert failed_operation.consumed["wall_ns"] > 0
-        def new_bootstrap_case(label, *, wall_limit_ns=None, read_limit_bytes=None, write_limit=None):
+        control_config = hosts[m.EvidenceStoreRoleV1.CONTROL].public_configuration
+        late_nonces = set()
+
+        def new_bootstrap_case(label, *, wall_limit_ns=None, read_limit_bytes=None, write_limit=None, authority=None):
+            case_config, case_envelope, case_message, case_keys, case_registry = (
+                (control_config, actual_envelope, actual_message, fixture_keys, source_registry)
+                if authority is None else authority)
             case_root = tmp_path / ("bootstrap_" + label)
             case_root.mkdir()
             case_file = case_root / "control.sqlite3"
@@ -16240,12 +16246,12 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
             case_binding = replace(bindings[0], resolved_root_identity=(root_info.st_dev, root_info.st_ino),
                                    database_file_identity=(file_info.st_dev, file_info.st_ino))
             case_bindings = (case_binding, *bindings[1:])
-            case_config = replace(hosts[m.EvidenceStoreRoleV1.CONTROL].public_configuration, store_bindings=case_bindings)
-            case_host = EvidenceHostBindingV1.for_software_conformance_v1(case_config, role_signing_key=fixture_keys["issuer"])
+            case_config = replace(case_config, store_bindings=case_bindings)
+            case_host = EvidenceHostBindingV1.for_software_conformance_v1(case_config, role_signing_key=case_keys["issuer"])
             case_adapter = SQLiteReferenceAdapterV1.open_evidence_store_v1(host_binding=case_host, store_binding=case_binding,
                 owned_role_root=case_root, busy_timeout_ms=0, max_transaction_attempts=1)
             adapters.append(case_adapter)
-            case_scope = actual_envelope.assembly_scope
+            case_scope = case_envelope.assembly_scope
             if wall_limit_ns is not None:
                 case_scope = replace(case_scope, preparation_limits=replace(case_scope.preparation_limits,
                                                                            max_wall_ns=wall_limit_ns))
@@ -16255,13 +16261,18 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
             if write_limit is not None:
                 case_scope = replace(case_scope, preparation_limits=replace(case_scope.preparation_limits,
                                                                           max_control_writes=write_limit))
-            case_envelope = replace(actual_envelope, store_bindings=case_bindings, assembly_scope=case_scope)
-            case_body = deterministic_json(replace(actual_message, payload=json.loads(deterministic_json(case_envelope))))
-            case_signed = m.EvidenceSignedMessageV1(case_body, fixture_keys["owner"].sign(
+            case_envelope = replace(case_envelope, store_bindings=case_bindings, assembly_scope=case_scope)
+            nonce = case_message.nonce
+            if authority is not None:
+                nonce = os.urandom(32).hex()
+                assert nonce != actual_message.nonce and nonce not in late_nonces
+                late_nonces.add(nonce)
+            case_body = deterministic_json(replace(case_message, nonce=nonce, payload=json.loads(deterministic_json(case_envelope))))
+            case_signed = m.EvidenceSignedMessageV1(case_body, case_keys["owner"].sign(
                 b"QTT-LP03-EVIDENCE-AUTH-V1\0" + case_body.encode("utf-8")).hex())
             case_issuer = AgentOrchService()
             case_context = case_issuer.bind_evidence_authority_v1(case_host, control_store=case_adapter,
-                original_owner_envelopes=(case_signed,), original_source_registries=(source_registry,))
+                original_owner_envelopes=(case_signed,), original_source_registries=(case_registry,))
             return case_issuer, case_context, case_adapter
 
         def bind_case_reader(case_issuer, case_context):
@@ -16393,10 +16404,52 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
             seal_snapshot(tmp_path, fixture_keys, actual_envelope, actual_message,
                 hosts, bindings, original_parameters, adapters, seal_cut=cut)
 
+        # Give the late bootstrap controls their own finite signed window and
+        # original synthetic source rights after the seal series has finished.
+        import time
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        late_keys = {name: Ed25519PrivateKey.generate() for name in fixture_keys}
+        late_now = time.time_ns()
+        wall_offset = late_now - actual_message.valid_from_wall_ns
+        assert wall_offset > 0
+        late_config = replace(control_config, verification_keys=tuple(replace(key,
+            public_key_hex=late_keys[key.key_id.removeprefix("LP03-KEY::")].public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+            valid_from_wall_ns=key.valid_from_wall_ns + wall_offset,
+            exclusive_expiry_wall_ns=key.exclusive_expiry_wall_ns + wall_offset,
+        ) for key in control_config.verification_keys))
+        original_scope = actual_envelope.assembly_scope
+        inline_plan = original_scope.scenario_plan_body_or_existing_ref
+        late_scope = replace(original_scope,
+            scenario_plan_body_or_existing_ref=m.EvidenceInlinePlanV1(replace(inline_plan.plan,
+                created_wall_ns=inline_plan.plan.created_wall_ns + wall_offset)),
+            source_selections=tuple(replace(selection,
+                effective_from_wall_ns=selection.effective_from_wall_ns + wall_offset,
+                effective_until_wall_ns=selection.effective_until_wall_ns + wall_offset,
+                known_from_wall_ns=selection.known_from_wall_ns + wall_offset,
+                known_until_wall_ns=selection.known_until_wall_ns + wall_offset,
+            ) for selection in original_scope.source_selections),
+            snapshot_decision_wall_ns=original_scope.snapshot_decision_wall_ns + wall_offset,
+            snapshot_pit_cutoff_wall_ns=original_scope.snapshot_pit_cutoff_wall_ns + wall_offset,
+            exclusive_expiry_wall_ns=original_scope.exclusive_expiry_wall_ns + wall_offset,
+        )
+        late_envelope = replace(actual_envelope, assembly_scope=late_scope,
+            exclusive_expiry_wall_ns=actual_envelope.exclusive_expiry_wall_ns + wall_offset)
+        late_message = replace(actual_message, valid_from_wall_ns=late_now,
+            exclusive_expiry_wall_ns=actual_message.exclusive_expiry_wall_ns + wall_offset,
+            payload=json.loads(deterministic_json(late_envelope)))
+        assert late_message.exclusive_expiry_wall_ns - late_now == (
+            actual_message.exclusive_expiry_wall_ns - actual_message.valid_from_wall_ns)
+        late_host = EvidenceHostBindingV1.for_software_conformance_v1(late_config, role_signing_key=late_keys["issuer"])
+        late_registry = _assert_lp03_original_source_metadata_contract(late_host, late_scope)
+        new_late_bootstrap_case = partial(new_bootstrap_case,
+            authority=(late_config, late_envelope, late_message, late_keys, late_registry))
+
         # Unanchored history, including an ID in another ledger table, cannot
         # be reinterpreted as a virgin CONTROL store by a fresh owner.
-        collision_issuer, collision_context, collision_store = new_bootstrap_case("collision")
-        plan_id = actual_envelope.assembly_scope.scenario_plan_body_or_existing_ref.plan.record_id
+        collision_issuer, collision_context, collision_store = new_late_bootstrap_case("collision")
+        plan_id = late_scope.scenario_plan_body_or_existing_ref.plan.record_id
         collision_store._connection.execute("INSERT INTO idempotency_claims VALUES(?,?,?,?,?,?,?)",
             (plan_id, None, "LP03-TEST::preexisting-other-table", "{}", None, datetime.now(UTC).isoformat(), "{}"))
         with pytest.raises(ComputationControlPlaneError, match="LP03_CONTROL_UNANCHORED_HISTORY_REQUIRES_RECOVERY"):
@@ -16408,7 +16461,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
         # virgin-history gate: an actual conflicting insert during the open
         # bootstrap transaction must be observed and rolled back with it.
         from src.qtt.stage1_prediction_markets.qku_computation_control_plane import receipts as receipt_owner
-        late_issuer, late_context, late_store = new_bootstrap_case("late_cross_table_collision")
+        late_issuer, late_context, late_store = new_late_bootstrap_case("late_cross_table_collision")
         late_state = late_context._state_for_owner_v1(late_issuer)
         original_spine = receipt_owner._lp03_spine_for_record_v1
         inserted = []
@@ -16431,7 +16484,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
 
         # Actual COMMIT precedes a deliberately failed independent readback;
         # no usable handle or fresh-key retry may escape that partial outcome.
-        failed_issuer, failed_context, failed_store = new_bootstrap_case("readback_failure")
+        failed_issuer, failed_context, failed_store = new_late_bootstrap_case("readback_failure")
         with pytest.MonkeyPatch.context() as patch:
             def failed_readback(*args):
                 raise RuntimeError("LP03_TEST_READBACK_FAILURE")
@@ -16449,13 +16502,13 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
             with pytest.raises(ComputationControlPlaneError, match="LP03_CONTROL_LIFECYCLE_RECOVERY_REQUIRED"):
                 failed_issuer.issue_evidence_assembly_grant_v1(actual_envelope.envelope_ref,
                     assembly_request=replace(request, idempotency_key=key), issuer_context=failed_context)
-        _assert_lp03_fresh_control_owner_denied("bootstrap_readback_failure", failed_state, fixture_keys)
+        _assert_lp03_fresh_control_owner_denied("bootstrap_readback_failure", failed_state, late_keys)
 
         # Original native observations occur, then the selected interruption or
         # one-field substitution happens before the capability can be published.
         for cut in ("entry_identity", "bootstrap_identity", "commit_witness", "readback_witness", "root_rows",
                     "commit_observation_failure", "final_return_failure"):
-            cut_issuer, cut_context, cut_store = new_bootstrap_case("bootstrap_" + cut)
+            cut_issuer, cut_context, cut_store = new_late_bootstrap_case("bootstrap_" + cut)
             cut_state = cut_context._state_for_owner_v1(cut_issuer)
             reached = []
             original_observe = _EvidenceLocalClockV1.observe_v1
@@ -16528,7 +16581,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
                         cut_issuer.issue_evidence_assembly_grant_v1(actual_envelope.envelope_ref,
                             assembly_request=replace(request, idempotency_key=key), issuer_context=cut_context)
                 if cut in ("commit_observation_failure", "final_return_failure"):
-                    _assert_lp03_fresh_control_owner_denied("bootstrap_" + cut, cut_state, fixture_keys)
+                    _assert_lp03_fresh_control_owner_denied("bootstrap_" + cut, cut_state, late_keys)
             print("LP03_BOOTSTRAP_BOUNDARY_QUALIFICATION=" + deterministic_json(dict(case=cut, expected=expected,
                 table_counts=counts, phase=None if active is None else active.commit_state,
                 mirror_commit=None if active is None else active.bootstrap_commit_observation,
@@ -16546,7 +16599,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
         for cut, limit in (("write_one", 1), ("write_two_delayed_rollback", 2),
                            ("rollback_denied", 2), ("failure_clock", 2),
                            ("closed_connection", 2), ("secondary_capture_failure", 2)):
-            accounting_issuer, accounting_context, accounting_store = new_bootstrap_case("accounting_" + cut,
+            accounting_issuer, accounting_context, accounting_store = new_late_bootstrap_case("accounting_" + cut,
                                                                                         write_limit=limit)
             accounting_state = accounting_context._state_for_owner_v1(accounting_issuer)
             native_rollback, clock_faults, injected_roots = [], [], []
@@ -16662,7 +16715,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
 
         # Even exact old bootstrap rows without their lifecycle root are history,
         # not a virgin store. This is a separate copied-history denial fixture.
-        omitted_issuer, omitted_context, omitted_store = new_bootstrap_case("omitted_root_history")
+        omitted_issuer, omitted_context, omitted_store = new_late_bootstrap_case("omitted_root_history")
         original_rows = pending.bootstrap_original[1]
         for row in original_rows[:3]:
             omitted_store._connection.execute("INSERT INTO receipt_records VALUES(?,?,?,?,?)", row)
@@ -16676,7 +16729,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
 
         # The OR lookup can match all three distinct unique owners. Its reserve
         # covers the actual three acquired rows before any recovery denial.
-        three_issuer, three_context, three_store = new_bootstrap_case("three_root_matches")
+        three_issuer, three_context, three_store = new_late_bootstrap_case("three_root_matches")
         root_key = "LP03-CONTROL-LIFECYCLE:ROOT"
         for identity, key in (("LP03-TEST::root-key-owner", root_key), (root_key, "LP03-TEST::other-key"),
                               (root_key + "::RESULT", "LP03-TEST::third-key")):
@@ -16709,7 +16762,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
 
         # Delay the last native object observation until after the real local
         # deadline. The original native COMMIT must never be invoked afterward.
-        expired_issuer, expired_context, expired_store = new_bootstrap_case("commit_expiry", wall_limit_ns=1_000_000_000)
+        expired_issuer, expired_context, expired_store = new_late_bootstrap_case("commit_expiry", wall_limit_ns=1_000_000_000)
         expired_state = expired_context._state_for_owner_v1(expired_issuer)
         delayed = []
         with pytest.MonkeyPatch.context() as patch:
@@ -16731,7 +16784,7 @@ def _assert_lp03_role_store_binding_contract(tmp_path: Path, config, fixture_key
         assert expired_operation.consumed["wall_ns"] >= 1_000_000_000
         assert expired_store._connection.execute("SELECT COUNT(*) FROM receipt_records").fetchone() == (0,)
 
-        native_closed_issuer, native_closed_context, native_closed_store = new_bootstrap_case("native_connection_closed")
+        native_closed_issuer, native_closed_context, native_closed_store = new_late_bootstrap_case("native_connection_closed")
         native_closed_store._connection.close()
         with pytest.raises(ComputationControlPlaneError, match="LP03_STORE_NATIVE_CONNECTION_UNAVAILABLE"):
             native_closed_context._state_for_owner_v1(native_closed_issuer)
