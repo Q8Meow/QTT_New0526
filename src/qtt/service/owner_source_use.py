@@ -8,12 +8,14 @@ Native qualification is a separate, explicitly launched Windows operation.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import json
 import logging
 import re
+import secrets
+from threading import Event, Thread
 from types import MappingProxyType
 
 from ..stage1_prediction_markets.qku_computation_control_plane.receipts import (
@@ -437,6 +439,8 @@ def _create_owner_source_use_controller_v1(root):
     controller._authority = _create_source_use_authority_v1(root) if root.enrollment.root_state == "ACTIVE" else None
     controller._pending_ref = controller._preview = controller._result = None
     controller._display_model = None
+    controller._treasury_action = None
+    controller._source_preparation = None
     controller._enrollment_pending = controller._enrollment_candidate = None
     controller._enrollment_stage = None
     controller._closed = False
@@ -446,6 +450,18 @@ def _create_owner_source_use_controller_v1(root):
     controller._deadline = mono + 900_000_000_000
     controller._enrollment_expires = now + timedelta(seconds=900)
     return controller
+
+
+@dataclass(slots=True)
+class _TreasuryOwnerActionV1:
+    preview: MappingProxyType
+    handoff: object
+    cancelled: Event = field(default_factory=Event)
+    worker: Thread | None = None
+    deadline_ns: int = 0
+    disposition: str = "PREVIEWED"
+    receipt: object = None
+    reason: str | None = None
 
 
 class OwnerSourceUseControllerV1:
@@ -477,10 +493,143 @@ class OwnerSourceUseControllerV1:
         return now, mono
 
     def prepare_action_v1(self, raw_proposal: bytes):
-        _source_use_require_v1(not self._closed and self._authority is not None and self._root.operation is None)
-        request, preview = self._authority.prepare_action_v1(raw_proposal)
-        self._pending_ref, self._preview = request, preview
-        return request, preview
+        authority = self._authority
+        _source_use_require_v1(authority is not None)
+        with authority._lock:
+            _source_use_require_v1(not self._closed and self._root.operation is None
+                                   and self._source_preparation is None and not self._treasury_busy_v1())
+            if self._treasury_action is not None and self._treasury_action.disposition == "PREVIEWED":
+                self._cancel_treasury_v1("TREASURY_PREVIEW_SUPERSEDED")
+            preparation = self._source_preparation = Event()
+        try:
+            request, preview = authority.prepare_action_v1(raw_proposal)
+            with authority._lock:
+                if preparation.is_set():
+                    if authority._pending is not None and authority._pending.request_ref == request:
+                        authority.cancel_pending_v1()
+                    _source_use_require_v1(False)
+                self._pending_ref, self._preview = request, preview
+                return request, preview
+        finally:
+            with authority._lock:
+                self._source_preparation = None
+
+    def _treasury_busy_v1(self):
+        action = self._treasury_action
+        return action is not None and action.worker is not None and action.worker.is_alive()
+
+    def _require_treasury_idle_v1(self):
+        _source_use_require_v1(not self._closed and not self._treasury_busy_v1()
+                               and self._source_preparation is None
+                               and self._root.operation is None and self._root.completion_worker is None
+                               and self._pending_ref is None and self._authority._pending is None
+                               and self._authority._completion_pending is None)
+        self._authority._live_v1()
+
+    def preview_treasury_action_v1(self, handoff=None):
+        """Freeze the displayed decision, with synthetic custody admitted only in tests."""
+        from . import treasury_receiver as receiver
+        from .owner_source_use_windows import _require_native_root_v1
+
+        _require_native_root_v1(self._root)
+        _source_use_require_v1(self._authority is not None)
+        with self._authority._lock:
+            self._require_treasury_idle_v1()
+            if handoff is None:
+                handoff = receiver._CANDIDATE_HANDOFFS.get(id(self))
+            facts = (receiver._inactive_owner_preview_v1() if handoff is None
+                     else receiver._preview_synthetic_candidate_v1(self, handoff))
+            if handoff is not None and handoff._owner_action is not None:
+                prior = handoff._owner_action
+                receiver._require(prior is self._treasury_action and prior.disposition == "PREVIEWED",
+                                  "SYNTHETIC_HANDOFF_ALREADY_RESERVED")
+                return prior.preview
+            preview = MappingProxyType({**facts, "preview_ref": secrets.token_hex(32)})
+            self._treasury_action = _TreasuryOwnerActionV1(preview, handoff)
+            if handoff is not None:
+                handoff._owner_action = self._treasury_action
+            return preview
+
+    def start_treasury_action_v1(self, preview_ref):
+        """Accept an explicit decision and start at most one bounded local worker."""
+        from . import treasury_receiver as receiver
+        from .owner_source_use_windows import _require_native_root_v1
+
+        _require_native_root_v1(self._root)
+        _source_use_require_v1(self._authority is not None)
+        with self._authority._lock:
+            self._require_treasury_idle_v1()
+            action = self._treasury_action
+            _source_use_require_v1(type(preview_ref) is str and action is not None
+                                   and action.disposition == "PREVIEWED" and preview_ref == action.preview["preview_ref"])
+            action.disposition = "BLOCKED"
+            if action.handoff is None:
+                action.reason = "PUBLIC_TREASURY_EXECUTION_NOT_QUALIFIED"
+            else:
+                try:
+                    action.deadline_ns = receiver._bind_synthetic_owner_action_v1(self, action)
+                except (OSError, receiver.TreasuryTransportError) as exc:
+                    action.reason = (str(exc) if type(exc) is receiver.TreasuryTransportError
+                                     else "SYNTHETIC_CUSTODY_UNVERIFIED")
+                else:
+                    action.disposition = "RUNNING"
+                    action.worker = Thread(target=self._run_treasury_action_v1, args=(action,),
+                                           name="QTT-treasury-owner-action")
+                    try:
+                        action.worker.start()
+                    except RuntimeError:
+                        action.worker = None
+                        action.disposition, action.reason = "FAIL", "TREASURY_WORKER_UNAVAILABLE"
+            return self.read_treasury_status_v1()
+
+    def _run_treasury_action_v1(self, action):
+        # The handoff assigns a grounded receipt while it still holds the current custody fence.
+        try:
+            receipt = action.handoff._run_v1()
+        except Exception:
+            with self._authority._lock:
+                action.disposition, action.reason = "FAIL", "TREASURY_WORKER_REJECTED"
+            return
+        with self._authority._lock:
+            if receipt.disposition != "GROUNDED":
+                action.receipt = receipt
+                action.disposition, action.reason = receipt.disposition, receipt.reason
+            elif action.receipt is not receipt:
+                action.disposition, action.reason = "FAIL", "TREASURY_RELEASE_UNVERIFIED"
+
+    def _cancel_treasury_v1(self, reason):
+        action = self._treasury_action
+        if action is not None:
+            action.cancelled.set()
+            if action.disposition == "PREVIEWED":
+                action.disposition, action.reason = "BLOCKED", reason
+
+    def read_treasury_status_v1(self):
+        def status(action):
+            receipt = None if action is None else action.receipt
+            return MappingProxyType({
+                "mode": None if action is None else action.preview["mode"],
+                "preview_ref": None if action is None else action.preview["preview_ref"],
+                "disposition": "IDLE" if action is None else action.disposition,
+                "reason": None if action is None else action.reason,
+                "dispatch_ref": None if receipt is None else receipt.dispatch_ref,
+                "terminal_ref": None if receipt is None else receipt.terminal_ref,
+                "last_proved_stage": "NO_NEW_CLAIM" if receipt is None else receipt.last_proved_stage,
+                "delivery": "NOT_ATTEMPTED" if receipt is None else receipt.delivery,
+            })
+
+        if self._authority is None:
+            return status(None)
+        with self._authority._lock:
+            return status(self._treasury_action)
+
+    def read_treasury_annotation_v1(self):
+        """Read the synthetic reviewer handoff inside the same release fence."""
+        from .treasury_receiver import _read_synthetic_owner_annotation_v1
+
+        if self._authority is not None:
+            with self._authority._lock:
+                return _read_synthetic_owner_annotation_v1(self._treasury_action)
 
     def run_treasury_synthetic_handoff_v1(self, handoff):
         from .treasury_receiver import _run_synthetic_candidate_v1
@@ -603,7 +752,11 @@ class OwnerSourceUseControllerV1:
         from .owner_source_use_windows import _cancel_native_operation_v1
 
         if self._authority is not None:
-            self._authority.cancel_pending_v1()
+            with self._authority._lock:
+                if self._source_preparation is not None:
+                    self._source_preparation.set()
+                self._cancel_treasury_v1("TREASURY_ACTION_CANCELLED")
+                self._authority.cancel_pending_v1()
         self._pending_ref = self._preview = self._enrollment_pending = self._enrollment_pending_deadline = None
         _cancel_native_operation_v1(self._root)
 
@@ -614,6 +767,9 @@ class OwnerSourceUseControllerV1:
             self._closed = True
         else:
             with self._authority._lock:
+                if self._source_preparation is not None:
+                    self._source_preparation.set()
+                self._cancel_treasury_v1("TREASURY_ACTION_STOPPED")
                 self._closed = True
                 self._authority.stop_v1()
         self._pending_ref = self._preview = self._enrollment_pending = self._enrollment_pending_deadline = None

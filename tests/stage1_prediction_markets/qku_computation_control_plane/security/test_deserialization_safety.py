@@ -827,9 +827,11 @@ def _assert_source_use_native_extended(monkeypatch):
 
 def _assert_source_use_local_ui(monkeypatch):
     import ctypes
+    from contextlib import ExitStack
     from datetime import UTC, datetime, timedelta
+    from threading import Event, Thread
     from types import SimpleNamespace
-    from src.qtt.service import owner_source_use as service, owner_source_use_windows as native
+    from src.qtt.service import owner_source_use as service, owner_source_use_windows as native, treasury_receiver
     from tests.stage1_prediction_markets.qku_computation_control_plane.accounting.test_contract_matrix import _source_use_action_proposals
 
     with _synthetic_source_use_root() as h, monkeypatch.context() as patch:
@@ -920,7 +922,83 @@ def _assert_source_use_local_ui(monkeypatch):
         for message in (0x300, 0x301, 0x7B):
             assert h.root.window.callbacks[1](114, message, 0, 0) == 0
 
-    from threading import Event, Thread
+    for eligible in (False, True):
+        with _synthetic_source_use_root() as h, monkeypatch.context() as patch, ExitStack() as fixture:
+            user = User()
+            user.messages = [(0x111, 20), (0x111, 21), (0x111, 21), (0x113, 0), (0x10, 0)]
+            answers = iter((7, 6))  # Decline, then explicitly confirm.
+            dialogs, dispositions, transports, display, terminal_status = [], [], [], [], []
+            reached_body, continue_send = Event(), Event()
+            spawn, set_text = treasury_receiver._spawn, user.SetWindowTextW
+
+            def observe_spawn(argv):
+                transports.append(argv)
+                assert eligible, "inactive public Treasury action started transport"
+                return spawn(argv)
+
+            if eligible:
+                handoff = fixture.enter_context(treasury_receiver.SyntheticTreasuryHandoffV1(h.controller))
+                send = handoff._send_body_v1
+
+                def hold_before_body(channel, frame):
+                    reached_body.set()
+                    assert continue_send.wait(5)
+                    send(channel, frame)
+
+                patch.setattr(handoff, "_send_body_v1", hold_before_body)
+
+            def confirm(window, text, title, flags):
+                dialogs.append(text)
+                return next(answers)
+
+            def capture_text(control, text):
+                display.append(text)
+                return set_text(control, text)
+
+            def dispatch(pointer):
+                message = pointer._obj
+                control = message.wparam & 0xFFFF
+                result = user.callback(7, message.message, message.wparam, h.root.window.controls.get(control, 0))
+                if message.message == 0x111:
+                    status = h.controller.read_treasury_status_v1()
+                    dispositions.append(status["disposition"])
+                    assert h.controller.read_treasury_annotation_v1() is None
+                    if status["disposition"] == "RUNNING":
+                        try:
+                            assert reached_body.wait(5)
+                            assert h.controller.read_treasury_annotation_v1() is None
+                        finally:
+                            continue_send.set()
+                            worker = h.controller._treasury_action.worker
+                            worker.join(timeout=10)
+                            assert not worker.is_alive()
+                        terminal_status.append(h.controller.read_treasury_status_v1())
+                return result
+
+            user.DispatchMessageW = dispatch
+            user.MessageBoxW = confirm
+            user.SetWindowTextW = capture_text
+            patch.setattr(native, "_user_table_v1", lambda: user)
+            patch.setattr(treasury_receiver, "_spawn", observe_spawn)
+            patch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+            assert native._run_local_window_v1(h.root, h.controller) == 0
+            assert {20, 21, 22}.issubset(h.root.window.controls)
+            assert len(dialogs) == 2
+            shown = "\n".join([*display, *dialogs])
+            if eligible:
+                assert dispositions == ["PREVIEWED", "PREVIEWED", "RUNNING"] and len(transports) == 1
+                status, = terminal_status
+                terminal = treasury_receiver._read_record(handoff.source_ledger, "source_terminal")
+                assert status["disposition"] == "GROUNDED"
+                assert status["terminal_ref"] == treasury_receiver.fingerprint_v1(terminal)
+                assert "OFFLINE_SYNTHETIC" in shown and status["terminal_ref"] in shown
+            else:
+                assert dispositions == ["PREVIEWED", "PREVIEWED", "BLOCKED"] and not transports
+                assert "PUBLIC_INACTIVE" in shown and "PUBLIC_TREASURY_EXECUTION_NOT_QUALIFIED" in shown
+            assert "Fixture rate 7.250%" not in shown and "synthetic-response.bin" not in shown
+            assert h.root.enrollment.key_id_b64 not in shown
+            assert h.authority._stopped and h.controller._closed and not user.alive
+
     from tests.stage1_prediction_markets.qku_computation_control_plane.accounting.test_contract_matrix import _synthetic_kalshi_observation
     for winner in ("withdrawal", "display_model"):
         with _synthetic_kalshi_observation() as observation, monkeypatch.context() as patch:
