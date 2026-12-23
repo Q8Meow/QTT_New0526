@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from fnmatch import fnmatchcase
+from types import MappingProxyType
 
 from tools.ci_branch_context import (
     F13_PRIVATE_CLOCK_STORAGE_REPLAY_BRANCH,
@@ -17,6 +18,9 @@ from tools.ci_branch_context import (
     L09_OWNER_ENROLLMENT_DIAGNOSTIC_BRANCH,
     L09_OWNER_ENROLLMENT_DIAGNOSTIC_GOVERNANCE_BRANCH,
     L09_OWNER_ENROLLMENT_DIAGNOSTIC_GOVERNANCE_PATHS,
+    L09_TREASURY_OWNER_ACTION_923_BRANCH,
+    L09_TREASURY_OWNER_ACTION_924_GOVERNANCE_BRANCH,
+    L09_TREASURY_OWNER_ACTION_924_GOVERNANCE_PATHS,
     L09_TREASURY_OWNER_ACTION_BRANCH,
     L09_TREASURY_OWNER_ACTION_GOVERNANCE_BRANCH,
     L09_TREASURY_OWNER_ACTION_GOVERNANCE_PATHS,
@@ -145,6 +149,27 @@ L09_MAIN_VALIDATION_FIXTURE_REPAIR_919_POSTIMAGES = {
     ),
 }
 
+L09_TREASURY_OWNER_ACTION_923_POSTIMAGES = MappingProxyType({
+    "src/qtt/service/owner_source_use.py": (
+        "M", "04962499272d56291392a0de3e98882ef83f77a1",
+    ),
+    "src/qtt/service/owner_source_use_windows.py": (
+        "M", "a2098d1afa439e3a800a05c55e6632f790d4ac3b",
+    ),
+    "src/qtt/service/treasury_receiver.py": (
+        "M", "71d15faa6b49796b8dc16c530af0e5e31cdb1067",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/security/test_deserialization_safety.py": (
+        "M", "1266b5ddc825252f0ff7de1a6c9dbceac9b0a92b",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
+        "M", "a2c887fb916ed40c5aa2ec4635c92eb51f0ef3a5",
+    ),
+    "tools/validate_no_runtime_artifacts.py": (
+        "M", "cfde7349cba1ee527b6af6bf96e43fa75c9cb49a",
+    ),
+})
+
 _L09_PAIRED_SCOPES = {
     L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_BRANCH: (
         "L09-MAIN-VALIDATION-FIXTURE-REPAIR-921", L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_PATHS,
@@ -160,6 +185,12 @@ _L09_PAIRED_SCOPES = {
     ),
     L09_OWNER_ENROLLMENT_DIAGNOSTIC_GOVERNANCE_BRANCH: (
         "L09-OWNER-ENROLLMENT-DIAGNOSTIC-GOVERNANCE", L09_OWNER_ENROLLMENT_DIAGNOSTIC_GOVERNANCE_PATHS,
+    ),
+    L09_TREASURY_OWNER_ACTION_923_BRANCH: (
+        "L09-TREASURY-OWNER-ACTION-923", L09_TREASURY_OWNER_ACTION_923_POSTIMAGES,
+    ),
+    L09_TREASURY_OWNER_ACTION_924_GOVERNANCE_BRANCH: (
+        "L09-TREASURY-OWNER-ACTION-924-GOVERNANCE", L09_TREASURY_OWNER_ACTION_924_GOVERNANCE_PATHS,
     ),
     L09_TREASURY_OWNER_ACTION_BRANCH: (
         "L09-TREASURY-OWNER-ACTION", L09_TREASURY_OWNER_ACTION_POSTIMAGES,
