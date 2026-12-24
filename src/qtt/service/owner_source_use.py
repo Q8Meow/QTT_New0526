@@ -624,12 +624,11 @@ class OwnerSourceUseControllerV1:
             return status(self._treasury_action)
 
     def read_treasury_annotation_v1(self):
-        """Read the synthetic reviewer handoff inside the same release fence."""
+        """Read the synthetic reviewer handoff with fresh receiver evidence."""
         from .treasury_receiver import _read_synthetic_owner_annotation_v1
 
         if self._authority is not None:
-            with self._authority._lock:
-                return _read_synthetic_owner_annotation_v1(self._treasury_action)
+            return _read_synthetic_owner_annotation_v1(self)
 
     def run_treasury_synthetic_handoff_v1(self, handoff):
         from .treasury_receiver import _run_synthetic_candidate_v1
