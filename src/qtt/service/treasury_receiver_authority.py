@@ -172,6 +172,110 @@ def _ssh_argv(path, windows_root):
         "qtt-l09-receiver@bottomA", "qtt-l09-receiver")
 
 
+class _StationRehearsalArgvV1(tuple):
+    """The fixed command and the protected file bytes it may use."""
+
+    def __new__(cls, argv, root, path, pins):
+        command = super().__new__(cls, argv)
+        command.root, command.path, command.pins = root, path, pins
+        return command
+
+    @contextmanager
+    def hold_v1(self):
+        from .owner_source_use_windows import (
+            _object_state_v1, _open_control_object_v1, _read_control_bytes_v1, _require_native_root_v1,
+        )
+
+        root, path = self.root, self.path
+        _require_native_root_v1(root)
+        retained = []
+        try:
+            _open_control_object_v1(root.api, path, True, root.sid, retained)
+            for name, expected in self.pins:
+                member = path / name
+                handle, state = _open_control_object_v1(root.api, member, False, root.sid, retained)
+                raw = _read_control_bytes_v1(root.api, handle, state[3], 8192)
+                wire._require(wire.fingerprint_v1(raw) == expected and
+                              _object_state_v1(root.api, handle, member, False) == state,
+                              "STATION_REHEARSAL_TRANSPORT_CHANGED")
+            yield
+        finally:
+            all_closed = True
+            for handle in reversed(retained):
+                all_closed = bool(root.api.kernel.CloseHandle(handle)) and all_closed
+            wire._require(all_closed, "STATION_REHEARSAL_CUSTODY_UNVERIFIED")
+
+
+@contextmanager
+def _station_rehearsal_custody_v1(root):
+    """Read and pin the separate Windows rehearsal enrollment and assignment ledger."""
+    from .owner_source_use_windows import (
+        _check_principal_v1, _check_public_data_acl_v1, _object_state_v1, _observe_acl_v1,
+        _observe_principal_v1, _open_control_object_v1, _open_retained_public_data_object_v1,
+        _read_control_bytes_v1, _require_native_root_v1,
+    )
+
+    _require_native_root_v1(root)
+    path = root.control_path / "l09-station-rehearsal"
+    if not path.exists() and not path.is_symlink():
+        yield None
+        return
+
+    api, sid = root.api, root.sid
+    wire._require(_check_principal_v1(_observe_principal_v1(api)) == sid, "STATION_REHEARSAL_PRINCIPAL_CHANGED")
+    retained = []
+    try:
+        _open_control_object_v1(api, path, True, sid, retained)
+
+        def read(name, maximum):
+            member = path / name
+            handle, state = _open_control_object_v1(api, member, False, sid, retained)
+            raw = _read_control_bytes_v1(api, handle, state[3], maximum)
+            wire._require(_object_state_v1(api, handle, member, False) == state, "STATION_REHEARSAL_CUSTODY_CHANGED")
+            return raw
+
+        raw = read("station.json", wire.FRAME_LIMIT)
+        enabled = wire._station_rehearsal_manifest_v1(raw)
+        if enabled is None:
+            yield None
+            return
+        settings, _ = enabled
+        wire._require((settings["enrollment_ref"], settings["owner_ref"], settings["approval_sid"])
+                      == (root.enrollment.enrollment_ref, root.enrollment.owner_ref, sid),
+                      "STATION_REHEARSAL_ENROLLMENT_MISMATCH")
+        source_key = read("source.ed25519", 32)
+        wire._require(len(source_key) == 32 and
+                      Ed25519PrivateKey.from_private_bytes(source_key).public_key().public_bytes_raw().hex()
+                      == settings["source_key"], "STATION_REHEARSAL_KEY_MISMATCH")
+        pins = tuple((name, wire.fingerprint_v1(read(name, 8192))) for name in ("known_hosts", "ssh-identity"))
+        public_argv = _ssh_argv(path, os.environ.get("SystemRoot"))
+        argv = _StationRehearsalArgvV1(
+            (*public_argv[:-2], "qtt-l09-rehearsal@bottomA", "qtt-l09-station-rehearsal"), root, path, pins)
+        custody = path / "custody"
+        _open_control_object_v1(api, custody, True, sid, retained)
+        directory = custody / settings["fixture"]
+        ledger = directory / "rehearsal.sqlite"
+        directory_handle, directory_state = _open_retained_public_data_object_v1(
+            root, directory, True, retained, pin_rename=True)
+        ledger_handle, ledger_state = _open_retained_public_data_object_v1(
+            root, ledger, False, retained, pin_rename=True)
+        yield raw, source_key, ledger, argv
+        _require_native_root_v1(root)
+        wire._require(_check_principal_v1(_observe_principal_v1(api)) == sid, "STATION_REHEARSAL_PRINCIPAL_CHANGED")
+        for member, handle, state, directory_flag in (
+            (directory, directory_handle, directory_state, True), (ledger, ledger_handle, ledger_state, False),
+        ):
+            current = _object_state_v1(api, handle, member, directory_flag)
+            wire._require(current[:2] == state[:2] and current[4:] == state[4:]
+                          and (current[2] & ~0x20) == (state[2] & ~0x20), "STATION_REHEARSAL_CUSTODY_CHANGED")
+            _check_public_data_acl_v1(_observe_acl_v1(api, handle), sid, directory_flag)
+    finally:
+        all_closed = True
+        for handle in reversed(retained):
+            all_closed = bool(api.kernel.CloseHandle(handle)) and all_closed
+        wire._require(all_closed, "STATION_REHEARSAL_CUSTODY_UNVERIFIED")
+
+
 def run_public_preflight(*, authority, binding, endorsement_ref, preflight_ref, snapshots):
     from .owner_source_use_windows import _treasury_ledger_custody_v1
 
