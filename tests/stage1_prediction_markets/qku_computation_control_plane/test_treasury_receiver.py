@@ -1,5 +1,5 @@
-from contextlib import closing, contextmanager
-from dataclasses import asdict
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import asdict, replace
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -146,22 +146,28 @@ def test_corrupt_signed_return_is_withheld_without_retry(setup_transport):
         receiver.qualify_synthetic_treasury_transport_v1(gate, _argv(receiver_ledger))
 
 
-def test_public_gateway_blocks_uncommissioned_source_before_any_transport(monkeypatch, synthetic_handoff_controller):
+def test_public_gateway_blocks_uncommissioned_source_before_any_transport(
+    monkeypatch, synthetic_handoff_controller, tmp_path,
+):
+    from src.qtt.service import owner_source_use_windows, treasury_receiver_authority
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError, ReasonCode
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.llm_gateway import (
         preflight_treasury_local_receiver_v1,
     )
 
-    def unexpected_transport(_):
-        pytest.fail("uncommissioned public path started the receiver")
+    def unexpected_public_access(*args, **kwargs):
+        pytest.fail("uncommissioned public path opened custody or started the receiver")
 
-    monkeypatch.setattr(receiver, "_spawn", unexpected_transport)
+    monkeypatch.setattr(treasury_receiver_authority, "_native_station", unexpected_public_access)
+    monkeypatch.setattr(treasury_receiver_authority, "run_public_preflight", unexpected_public_access)
+    monkeypatch.setattr(owner_source_use_windows, "_treasury_ledger_custody_v1", unexpected_public_access)
+    monkeypatch.setattr(receiver, "_spawn", unexpected_public_access)
     with pytest.raises(ComputationControlPlaneError) as blocked:
         preflight_treasury_local_receiver_v1(
             authority=None, binding=None, endorsement_ref=None, preflight_ref=None,
         )
     assert blocked.value.reason_code is ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED
-    monkeypatch.setattr(receiver, "_spawn_candidate_control_v1", unexpected_transport)
+    monkeypatch.setattr(receiver, "_spawn_candidate_control_v1", unexpected_public_access)
     controller = synthetic_handoff_controller
     preview = controller.preview_treasury_action_v1()
     assert preview["mode"] == "PUBLIC_INACTIVE" and preview["assignment"] == receiver.ASSIGNMENT
@@ -170,6 +176,8 @@ def test_public_gateway_blocks_uncommissioned_source_before_any_transport(monkey
         "BLOCKED", "PUBLIC_TREASURY_EXECUTION_NOT_QUALIFIED", None,
     )
     assert controller.read_treasury_annotation_v1() is None
+    with _enrolled_station_rehearsal(monkeypatch, tmp_path / "station", verify_native_custody=True) as station:
+        _assert_station_scope_denials(station)
 
 
 def test_read_only_operational_custody_requires_current_independent_originals():
@@ -405,7 +413,37 @@ trace('started', sys.argv[3], None)
 """
 
 
-def _observe_candidate_pipe(monkeypatch, tmp_path):
+_STATION_CHILD = """
+directory = Path(STATION_DIRECTORY)
+
+if STATION_DROP_BINDING:
+    import sqlite3
+    from contextlib import closing
+    traced_record = wire._record
+
+    def remove_binding_after_claim(ledger, purpose, value):
+        traced_record(ledger, purpose, value)
+        if purpose == "receiver_claim":
+            with closing(sqlite3.connect(ledger)) as database, database:
+                database.execute("DELETE FROM receipt WHERE purpose = 'station_binding'")
+            trace('removed', 'station_binding', None)
+
+    wire._record = remove_binding_after_claim
+
+def private_read(name, maximum):
+    assert name in {"station.json", "recipient.ed25519"}
+    with (directory / name).open("rb") as stream:
+        return stream.read(maximum + 1)
+
+def private_ledger(fixture):
+    assert fixture == sys.argv[4]
+    return directory / "rehearsal.sqlite"
+
+wire._serve_rehearsal_receiver_streams_v1(private_read, private_ledger, sys.stdin.buffer, sys.stdout.buffer)
+"""
+
+
+def _observe_candidate_pipe(monkeypatch, tmp_path, station=None):
     # The trace is appended inside the same receiver subprocess that owns the ledger.
     # The source process sees signed bytes and test observations only.
     trace_path = tmp_path / "receiver-trace.jsonl"
@@ -431,6 +469,12 @@ def _observe_candidate_pipe(monkeypatch, tmp_path):
 
     def observe_spawn(spawn, register):
         def observed(argv):
+            if station is not None:
+                assert argv == station.argv, "station attempted a command outside the local stdio fixture"
+                argv = receiver._candidate_receiver_argv_v1("exchange", station.fixture, station.source_pub)
+                launcher = (f"STATION_DIRECTORY = {str(station.directory)!r}\n"
+                            f"STATION_DROP_BINDING = {station.drop_binding!r}\n{_STATION_CHILD}")
+                argv = (*argv[:5], launcher, *argv[6:])
             executable = sys._base_executable if os.name == "nt" else sys.executable
             assert argv[:5] == (executable, "-I", "-B", "-S", "-c")
             role, fixture, public_key = argv[8:11]
@@ -536,7 +580,323 @@ def _wait_for_treasury_action(controller):
     return SimpleNamespace(**status)
 
 
+@contextmanager
+def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=False, drop_binding=False):
+    import ctypes
+
+    from src.qtt.service import owner_source_use, owner_source_use_windows as native, treasury_receiver_authority
+    from tests.stage1_prediction_markets.qku_computation_control_plane.security.test_deserialization_safety import (
+        _source_use_signed_response, _source_use_synthetic_key, _synthetic_source_use_root,
+    )
+
+    tmp_path.mkdir()
+    private, enrollment = _source_use_synthetic_key()
+    enrollment = replace(enrollment, enrollment_ref="TEST::L09::ENROLLED_STATION", owner_ref="TEST::L09::OWNER")
+    source_key, receiver_key = (Ed25519PrivateKey.generate() for _ in range(2))
+    source_pub = source_key.public_key().public_bytes_raw().hex()
+    recipient_pub = receiver_key.public_key().public_bytes_raw().hex()
+    fixture = receiver.fingerprint_v1(source_key.public_key().public_bytes_raw())
+    station = SimpleNamespace(fixture=fixture, source_pub=source_pub, drop_binding=drop_binding,
+                              directory=tmp_path / "qtt-l09-rehearsal-receiver-station")
+    source_directory = tmp_path / "l09-station-rehearsal" / "custody" / fixture
+    source_directory.parent.mkdir(parents=True)
+    source_ledger = _new_ledger(source_directory, "rehearsal.sqlite")
+    recipient_ledger = _new_ledger(station.directory, "rehearsal.sqlite")
+    now = time.time_ns()
+    manifest = {
+        "schema_version": "QTT_TREASURY_STATION_REHEARSAL_V1", "enabled": True, "fixture": fixture,
+        "enrollment_ref": enrollment.enrollment_ref, "owner_ref": enrollment.owner_ref,
+        "approval_sid": enrollment.approval_sid, "source_key": source_pub, "recipient_key": recipient_pub,
+        "issued_ns": now - 1_000_000_000, "expires_ns": now + 40_000_000_000,
+    }
+    settings = SimpleNamespace(raw=receiver._canonical(manifest), reject_assertion=False, outer_exit=None, depth=0)
+    _, scope = receiver._station_rehearsal_manifest_v1(settings.raw)
+    (station.directory / "station.json").write_bytes(settings.raw)
+    (station.directory / "recipient.ed25519").write_bytes(receiver_key.private_bytes_raw())
+    (station.directory / "recipient.ed25519").chmod(0o600)
+    (station.directory / "station.json").chmod(0o600)
+    for role, ledger, key in (("source", source_ledger, source_key), ("receiver", recipient_ledger, receiver_key)):
+        receiver._record(ledger, "station_binding", receiver._signed(
+            "station_rehearsal_ledger", {**scope, "role": role}, key,
+        ))
+
+    class Guid(ctypes.Structure):
+        _fields_ = [("bytes", ctypes.c_ubyte * 16)]
+
+    with _synthetic_source_use_root(enrollment=enrollment, private=private) as protected:
+        if verify_native_custody:
+            with monkeypatch.context() as boundary:
+                _assert_station_native_custody(boundary, protected.root, tmp_path, manifest, source_key)
+        argv_type = treasury_receiver_authority._StationRehearsalArgvV1
+        station.argv = argv_type(
+            ("test-station-stdio",), protected.root, source_directory.parent.parent,
+            (("known_hosts", "a" * 64), ("ssh-identity", "b" * 64)),
+        )
+        hold_argv = argv_type.hold_v1
+        monkeypatch.setattr(argv_type, "hold_v1", lambda argv: nullcontext() if argv is station.argv else hold_argv(argv))
+
+        @contextmanager
+        def station_custody(root):
+            assert root is protected.root
+            settings.depth += 1
+            try:
+                if settings.raw is None:
+                    yield None
+                else:
+                    yield settings.raw, source_key.private_bytes_raw(), source_ledger, station.argv
+                if settings.depth == 1 and settings.outer_exit is not None:
+                    settings.outer_exit()
+            finally:
+                settings.depth -= 1
+
+        def deny_public_access(*args, **kwargs):
+            pytest.fail("station rehearsal tried to open public custody")
+
+        def acquire(root, operation):
+            assert root is protected.root and operation.authentication.operation == "GET"
+            protected.counter[0] += 1
+            raw = _source_use_signed_response(private, operation.authentication, counter=protected.counter[0])
+            if settings.reject_assertion:
+                raw = replace(raw, signature=b"invalid fixture signature")
+            return raw, root.sid, root.sid
+
+        def start(preview, controller=protected.controller):
+            status = controller.start_treasury_action_v1(preview["preview_ref"])
+            assert status["disposition"] == "AUTHENTICATING"
+            assert receiver._read_record(source_ledger, "source_claim") is None
+            operation = protected.root.operation
+            operation.worker.join(4)
+            assert not operation.worker.is_alive()
+            reference, raw, error = native._take_native_completion_v1(protected.root)
+            assert error is None
+            return controller.complete_action_v1(reference, raw)
+
+        monkeypatch.setattr(treasury_receiver_authority, "_station_rehearsal_custody_v1", station_custody)
+        monkeypatch.setattr(treasury_receiver_authority, "_native_station", deny_public_access)
+        monkeypatch.setattr(treasury_receiver_authority, "run_public_preflight", deny_public_access)
+        monkeypatch.setattr(native, "_treasury_ledger_custody_v1", deny_public_access)
+        monkeypatch.setattr(native, "_webauthn_table_v1", lambda root: (
+            SimpleNamespace(WebAuthNGetCancellationId=lambda guid: 0, WebAuthNCancelCurrentOperation=lambda guid: 0),
+            SimpleNamespace(GUID=Guid),
+        ))
+        monkeypatch.setattr(native, "_acquire_native_response_v1", acquire)
+        recipient_access = _guard_candidate_recipient_files(monkeypatch)
+        pipe = _observe_candidate_pipe(monkeypatch, tmp_path, station=station)
+        yield SimpleNamespace(controller=protected.controller, start=start, pipe=pipe, settings=settings,
+                              manifest=manifest, source_key=source_key.public_key(),
+                              receiver_key=receiver_key.public_key(), ledger=source_ledger, scope=scope,
+                              reopen=lambda: owner_source_use._create_owner_source_use_controller_v1(protected.root))
+        assert not recipient_access
+
+
+def _assert_station_native_custody(monkeypatch, root, directory, manifest, source_key):
+    from src.qtt.service import owner_source_use, owner_source_use_windows as native, treasury_receiver_authority as authority
+
+    path = directory / "l09-station-rehearsal"
+    windows = directory / "windows"
+    system = windows / "System32"
+    ssh = system / "OpenSSH" / "ssh.exe"
+    ssh.parent.mkdir(parents=True)
+    ssh.touch()  # A path witness used only by the argument builder.
+    ledger = path / "custody" / manifest["fixture"] / "rehearsal.sqlite"
+    raw_key = source_key.private_bytes_raw()
+    files = {path / "station.json": receiver._canonical(manifest), path / "source.ed25519": raw_key,
+             path / "known_hosts": b"synthetic host pin", path / "ssh-identity": b"synthetic login identity"}
+    directories = {path, path / "custody", ledger.parent}
+    held, closed = [], []
+
+    def state(api, handle, member, is_directory):
+        assert api is root.api and held[handle - 1] == member and is_directory == (member in directories)
+        return (123, handle.to_bytes(16, "little"), 16 if is_directory else 32,
+                len(files.get(member, b"")), 1, is_directory)
+
+    def hold(api, member, is_directory, sid, retained):
+        assert sid == root.sid and (member.is_relative_to(path) and member in (*files, *directories, ledger))
+        held.append(member)
+        handle = len(held)
+        retained.append(handle)
+        return handle, state(api, handle, member, is_directory)
+
+    def hold_ledger(actual_root, member, is_directory, retained, *, pin_rename):
+        assert actual_root is root and pin_rename and member in (ledger.parent, ledger)
+        return hold(root.api, member, is_directory, root.sid, retained)
+
+    monkeypatch.setattr(root, "control_path", directory)
+    monkeypatch.setattr(root.api.kernel, "CloseHandle", lambda handle: closed.append(handle) or 1)
+    monkeypatch.setattr(native, "_open_control_object_v1", hold)
+    monkeypatch.setattr(native, "_open_retained_public_data_object_v1", hold_ledger)
+    monkeypatch.setattr(native, "_object_state_v1", state)
+    monkeypatch.setattr(native, "_read_control_bytes_v1", lambda api, handle, size, maximum: files[held[handle - 1]])
+    monkeypatch.setattr(native, "_check_public_data_acl_v1", lambda *args: None)
+    monkeypatch.setattr(native, "_treasury_system_directories_v1", lambda: (windows, system))
+    monkeypatch.setattr(authority, "os", SimpleNamespace(
+        name="nt", environ={"SystemRoot": str(windows), "WINDIR": str(windows)},
+    ))
+    with authority._station_rehearsal_custody_v1(root) as (raw, key, output_ledger, argv):
+        assert raw == files[path / "station.json"] and key == raw_key and output_ledger == ledger
+        assert argv[:6] == (str(ssh), "-F", "NUL", "-T", "-b", "10.250.0.1")
+        assert argv[-4:] == ("-i", str(path / "ssh-identity"), "qtt-l09-rehearsal@bottomA", "qtt-l09-station-rehearsal")
+        assert {f"UserKnownHostsFile={path / 'known_hosts'}", "GlobalKnownHostsFile=NUL", "IdentitiesOnly=yes",
+                "StrictHostKeyChecking=yes", "IdentityAgent=none", "ClearAllForwardings=yes",
+                "ConnectionAttempts=1"} <= set(argv)
+    assert closed == list(range(len(held), 0, -1))
+
+    for member in (path / "known_hosts", path / "ssh-identity"):
+        controller = owner_source_use._create_owner_source_use_controller_v1(root)
+        preview = controller.preview_treasury_action_v1()
+        assert preview["mode"] == "STATION_REHEARSAL"
+        original = files[member]
+        files[member] = b"x" * len(original)
+        status = controller.start_treasury_action_v1(preview["preview_ref"])
+        assert (status["disposition"], status["reason"], status["dispatch_ref"]) == (
+            "BLOCKED", "STATION_REHEARSAL_CUSTODY_CHANGED", None,
+        )
+        assert root.operation is None and controller.read_treasury_annotation_v1() is None
+        assert receiver._read_record(ledger, "source_confirmation") is None
+        assert receiver._read_record(ledger, "source_claim") is None
+        files[member] = original
+
+    files[path / "station.json"] = receiver._canonical({**manifest, "enabled": False})
+    before = len(held)
+    with authority._station_rehearsal_custody_v1(root) as disabled:
+        assert disabled is None
+    assert held[before:] == [path, path / "station.json"]
+
+
+def _assert_station_scope_denials(station):
+    controller, pipe = station.controller, station.pipe
+    with pytest.raises(receiver.TreasuryTransportError, match="^SYNTHETIC_ENROLLMENT_REQUIRED$"):
+        receiver.SyntheticTreasuryHandoffV1(controller)
+
+    station.settings.raw = None
+    preview = controller.preview_treasury_action_v1()
+    assert preview["mode"] == "PUBLIC_INACTIVE"
+    status = controller.start_treasury_action_v1(preview["preview_ref"])
+    assert (status["disposition"], status["reason"]) == ("BLOCKED", "PUBLIC_TREASURY_EXECUTION_NOT_QUALIFIED")
+    for changes in (
+        {"enabled": False}, {"scope": receiver._PUBLIC_SCOPE},
+        {"schema_version": "UNRECOGNIZED"}, {"enrollment_ref": "TEST::OTHER::ENROLLMENT"},
+        {"recipient_key": station.manifest["source_key"]},
+    ):
+        station.settings.raw = receiver._canonical({**station.manifest, **changes})
+        try:
+            preview = controller.preview_treasury_action_v1()
+        except receiver.TreasuryTransportError:
+            pass
+        else:
+            assert preview["mode"] == "PUBLIC_INACTIVE"
+            assert controller.start_treasury_action_v1(preview["preview_ref"])["disposition"] == "BLOCKED"
+        assert pipe.read(station.ledger, "source_claim") is None
+        assert controller.read_treasury_annotation_v1() is None
+        assert not pipe.children and not pipe.controls and not pipe.traces()
+
+    station.settings.raw = receiver._canonical(station.manifest)
+    station.settings.reject_assertion = True
+    preview = controller.preview_treasury_action_v1()
+    status = station.start(preview)
+    assert (status["disposition"], status["reason"], status["dispatch_ref"]) == (
+        "BLOCKED", "STATION_REHEARSAL_AUTHENTICATION_REJECTED", None,
+    )
+    assert pipe.read(station.ledger, "source_confirmation") is None
+    assert pipe.read(station.ledger, "source_claim") is None
+    assert controller.read_treasury_annotation_v1() is None
+    assert not pipe.children and not pipe.controls and not pipe.traces()
+
+
+def _assert_station_success(station, monkeypatch):
+    controller, pipe, ledger = station.controller, station.pipe, station.ledger
+    preview = controller.preview_treasury_action_v1()
+    handoff = controller._treasury_action.handoff
+    assert preview["mode"] == "STATION_REHEARSAL"
+    assert (preview["assignment"], preview["recipient"]) == (station.scope["assignment"], station.scope["recipient"])
+    assert preview["assignment"] != receiver.ASSIGNMENT and preview["recipient"] != receiver.RECIPIENT
+    assert not pipe.children and pipe.read(ledger, "source_claim") is None
+    assert station.source_key.public_bytes_raw() != station.receiver_key.public_bytes_raw()
+    with pytest.raises(receiver.TreasuryTransportError):
+        controller.run_treasury_synthetic_handoff_v1(handoff)
+
+    status = handoff._status_v1
+
+    def status_outside_owner_lock(*args, **kwargs):
+        assert not handoff._authority._lock._is_owned()
+        return status(*args, **kwargs)
+
+    monkeypatch.setattr(handoff, "_status_v1", status_outside_owner_lock)
+    station.start(preview)
+    finished = _wait_for_treasury_action(controller)
+    assert (finished.disposition, finished.last_proved_stage, finished.delivery) == ("GROUNDED", "PUBLISHED", "RECEIVED")
+    assert finished.dispatch_ref and finished.terminal_ref and not hasattr(finished, "claim")
+    exchange, = pipe.children
+    offer = pipe.read(ledger, "source_claim")
+    ready = pipe.retained("receiver_claim")
+    release = pipe.read(ledger, "source_release")
+    assert receiver._verified(offer, "synthetic_candidate_offer", station.source_key) == receiver._verified(
+        ready, "synthetic_candidate_ready", station.receiver_key,
+    )
+    traffic = pipe.sent(exchange)
+    assert receiver.SYNTHETIC_CANDIDATE_REPLY_V1 not in traffic
+    assert pipe.retained("receiver_response") == receiver.SYNTHETIC_CANDIDATE_REPLY_V1
+    assert release + b"\n" + receiver.SYNTHETIC_CANDIDATE_REQUEST_V1 in traffic
+    released = traffic.index(release + b"\n")
+    for pid, data, reads, proofs in pipe.writes:
+        assert pid == exchange.pid
+        released -= len(data)
+        if released < 0:
+            assert ("source_claim", offer) in reads and ("source_ready", ready) in reads
+            assert any(facts["purpose"] == "ready" and facts["claim_fingerprint"] == receiver.fingerprint_v1(ready)
+                       for _, facts in proofs)
+    signed_result = pipe.retained("receiver_result")
+    assert pipe.read(ledger, "source_result") == signed_result
+    assert finished.terminal_ref == receiver.fingerprint_v1(pipe.read(ledger, "source_terminal"))
+    assert pipe.read(ledger, "source_publication_prepared") is not None
+
+    claim = controller.read_treasury_annotation_v1()
+    assert claim is not None and claim.numeric_quote == "7.250"
+    assert controller.read_treasury_annotation_v1() == claim
+    audits = {facts["challenge"] for _, facts in pipe.statuses if facts["purpose"] == "annotation"}
+    assert len(audits) == 2
+    first, second = pipe.children[-2:]
+    assert len({exchange.pid, first.pid, second.pid}) == 3
+    assert all((child.pid, "reread", "receiver_result", signed_result) in pipe.traces() for child in (first, second))
+    verify = receiver._verified
+    stale = next(wire for wire, facts in pipe.statuses if facts["purpose"] == "annotation")
+
+    def replay_proof(wire, kind, key):
+        if kind == "synthetic_candidate_status" and json.loads(wire)["facts"]["purpose"] == "annotation":
+            wire = stale
+        return verify(wire, kind, key)
+
+    monkeypatch.setattr(receiver, "_verified", replay_proof)
+    assert controller.read_treasury_annotation_v1() is None
+    _assert_candidate_children_reaped(pipe)
+
+
+def _assert_station_publication_exit_failure(station):
+    controller, pipe, ledger = station.controller, station.pipe, station.ledger
+    observed = []
+
+    def fail_after_durable_preparation():
+        if pipe.read(ledger, "source_publication_prepared") is not None:
+            station.settings.outer_exit = None
+            observed.append(controller.read_treasury_status_v1()["disposition"])
+            raise OSError("fixture custody close failed")
+
+    station.settings.outer_exit = fail_after_durable_preparation
+    station.start(controller.preview_treasury_action_v1())
+    result = _wait_for_treasury_action(controller)
+    assert observed == ["RUNNING"]
+    assert result.disposition in {"BLOCKED", "FAIL"} and result.terminal_ref
+    assert pipe.read(ledger, "source_publication_prepared") is not None
+    assert pipe.retained("receiver_result") is not None
+    assert controller.read_treasury_annotation_v1() is None
+    _assert_candidate_children_reaped(pipe)
+
+
 def test_synthetic_handoff_accepts_only_the_signed_grounded_fixture(synthetic_handoff_controller, monkeypatch, tmp_path):
+    with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station") as station:
+        _assert_station_success(station, patch)
+    with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station-custody-exit") as station:
+        _assert_station_publication_exit_failure(station)
     controller = synthetic_handoff_controller
     attempts = _guard_candidate_recipient_files(monkeypatch)
     pipe = _observe_candidate_pipe(monkeypatch, tmp_path)
@@ -1021,6 +1381,75 @@ def test_synthetic_handoff_withdrawal_after_ready_sends_no_body(monkeypatch, tmp
                 withheld.dispatch_ref, "NOT_ATTEMPTED", None,
             )
 
+    for event in ("withdrawal", "stop", "expiry", "receiver-binding"):
+        directory = tmp_path / f"station-{event}"
+        with (monkeypatch.context() as patch, _enrolled_station_rehearsal(
+            patch, directory, drop_binding=event == "receiver-binding",
+        ) as station):
+            _assert_station_zero_release(station, patch, event)
+
+
+def _assert_station_zero_release(station, monkeypatch, event):
+    controller, pipe, ledger = station.controller, station.pipe, station.ledger
+    preview = controller.preview_treasury_action_v1()
+    handoff = controller._treasury_action.handoff
+    ready, resume = Event(), Event()
+    status = handoff._status_v1
+
+    def pause_after_ready(channel, offer, purpose):
+        proof = status(channel, offer, purpose)
+        if purpose == "ready":
+            ready.set()
+            assert resume.wait(5)
+        return proof
+
+    if event == "receiver-binding":
+        station.start(preview)
+        withheld = _wait_for_treasury_action(controller)
+        assert any(op == "removed" and purpose == "station_binding" for _, op, purpose, _ in pipe.traces())
+        assert withheld.disposition in {"BLOCKED", "FAIL"}
+        _assert_station_no_release(station, withheld, proved_ready=False)
+        return
+
+    monkeypatch.setattr(handoff, "_status_v1", pause_after_ready)
+    try:
+        station.start(preview)
+        assert ready.wait(5)
+        assert pipe.read(ledger, "source_claim") is not None
+        assert pipe.retained("receiver_claim") is not None
+        if event == "stop":
+            controller.stop_v1()
+        elif event == "withdrawal":
+            station.settings.raw = None
+        else:
+            monkeypatch.setattr(receiver, "time", SimpleNamespace(
+                monotonic_ns=time.monotonic_ns, time_ns=lambda: station.manifest["expires_ns"], sleep=time.sleep,
+            ))
+    finally:
+        resume.set()
+        withheld = _wait_for_treasury_action(controller)
+    assert (withheld.disposition, withheld.last_proved_stage, withheld.delivery) == (
+        "BLOCKED", "RECEIVER_READY", "NOT_ATTEMPTED",
+    ), (event, withheld.reason)
+    _assert_station_no_release(station, withheld, proved_ready=True)
+
+
+def _assert_station_no_release(station, withheld, *, proved_ready):
+    pipe, ledger = station.pipe, station.ledger
+    assert withheld.dispatch_ref and withheld.terminal_ref is None and withheld.delivery == "NOT_ATTEMPTED"
+    assert station.controller.read_treasury_annotation_v1() is None
+    exchanged = pipe.sent(pipe.children[0])
+    offer = pipe.read(ledger, "source_claim")
+    tail = exchanged.split(offer + b"\n", 1)[1]
+    frame, newline, remainder = tail.partition(b"\n")
+    if tail or proved_ready:
+        assert newline and not remainder
+        assert receiver._verified(frame, "synthetic_candidate_status_request", station.source_key)["purpose"] == "ready"
+    assert pipe.read(ledger, "source_release") is None
+    assert pipe.retained("receiver_body") is None
+    assert pipe.retained("receiver_result") is None
+    _assert_candidate_children_reaped(pipe)
+
 
 def test_synthetic_handoff_offer_wall_expiry_after_ready_sends_no_body(synthetic_handoff_controller, monkeypatch, tmp_path):
     controller = synthetic_handoff_controller
@@ -1209,6 +1638,8 @@ def test_synthetic_handoff_interrupted_claim_never_sends_offer(
 def test_synthetic_handoff_uncertain_return_cannot_replay_after_child_restart(
     synthetic_handoff_controller, monkeypatch, tmp_path,
 ):
+    with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station") as station:
+        _assert_station_interrupted_return(station, patch)
     controller = synthetic_handoff_controller
     attempts = _guard_candidate_recipient_files(monkeypatch)
     pipe = _observe_candidate_pipe(monkeypatch, tmp_path)
@@ -1270,6 +1701,61 @@ def test_synthetic_handoff_uncertain_return_cannot_replay_after_child_restart(
         assert receiver._read_record(handoff.source_ledger, "source_terminal") is None
         assert receiver._read_record(handoff.source_ledger, "source_publication_prepared") is None
     assert not attempts
+    _assert_candidate_children_reaped(pipe)
+
+
+def _assert_station_interrupted_return(station, monkeypatch):
+    controller, pipe, ledger = station.controller, station.pipe, station.ledger
+    preview = controller.preview_treasury_action_v1()
+    handoff = controller._treasury_action.handoff
+    send = handoff._send_body_v1
+
+    def interrupt_after_receiver_result(channel, frame):
+        send(channel, frame)
+        assert channel.read() == pipe.retained("receiver_result")
+        raise receiver.TreasuryTransportError("FIXTURE_UNCERTAIN_RETURN")
+
+    monkeypatch.setattr(handoff, "_send_body_v1", interrupt_after_receiver_result)
+    station.start(preview)
+    lost = _wait_for_treasury_action(controller)
+    assert (lost.disposition, lost.reason, lost.last_proved_stage, lost.delivery) == (
+        "FAIL", "FIXTURE_UNCERTAIN_RETURN", "RECEIVER_RESULT", "RECEIVED",
+    )
+    assert lost.dispatch_ref and lost.terminal_ref is None
+    assert controller.read_treasury_annotation_v1() is None
+    assert all(pipe.retained(purpose) for purpose in ("receiver_claim", "receiver_body", "receiver_result"))
+    offer = pipe.read(ledger, "source_claim")
+    before_restart = tuple(event for event in pipe.traces() if event[1] == "committed")
+    controller.stop_v1()
+    reopened = station.reopen()
+    reopened_handoff = receiver._station_rehearsal_handoff_v1(reopened)
+    before_audit = len(pipe.children)
+
+    def no_commit(*args, **kwargs):
+        pytest.fail("reconciliation attempted to change custody")
+
+    with monkeypatch.context() as audit_only:
+        audit_only.setattr(receiver, "_record", no_commit)
+        audit = reopened_handoff._reconcile_v1()
+    assert dict(audit) == {"dispatch_ref": lost.dispatch_ref, "last_proved_stage": "RECEIVER_RESULT", "delivery": "RECEIVED"}
+    restarted, = pipe.children[before_audit:]
+    assert restarted.pid != pipe.children[0].pid
+    assert (restarted.pid, "reread", "receiver_result", pipe.retained("receiver_result")) in pipe.traces()
+    before_retry = len(pipe.children)
+    try:
+        preview = reopened.preview_treasury_action_v1()
+    except receiver.TreasuryTransportError:
+        pass
+    else:
+        retry = reopened.start_treasury_action_v1(preview["preview_ref"])
+        assert retry["disposition"] == "BLOCKED" and retry["dispatch_ref"] is None
+    assert len(pipe.children) == before_retry
+    assert reopened.read_treasury_annotation_v1() is None
+    assert tuple(event for event in pipe.traces() if event[1] == "committed") == before_restart
+    assert pipe.read(ledger, "source_claim") == offer
+    assert all(pipe.read(ledger, purpose) is None for purpose in (
+        "source_result", "source_terminal", "source_publication_prepared",
+    ))
     _assert_candidate_children_reaped(pipe)
 
 

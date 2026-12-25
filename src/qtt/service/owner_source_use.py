@@ -462,6 +462,7 @@ class _TreasuryOwnerActionV1:
     disposition: str = "PREVIEWED"
     receipt: object = None
     reason: str | None = None
+    authentication: _SourceUseAuthenticationV1 | None = None
 
 
 class OwnerSourceUseControllerV1:
@@ -516,7 +517,8 @@ class OwnerSourceUseControllerV1:
 
     def _treasury_busy_v1(self):
         action = self._treasury_action
-        return action is not None and action.worker is not None and action.worker.is_alive()
+        return action is not None and (action.disposition == "AUTHENTICATING" or
+                                       action.worker is not None and action.worker.is_alive())
 
     def _require_treasury_idle_v1(self):
         _source_use_require_v1(not self._closed and not self._treasury_busy_v1()
@@ -527,7 +529,7 @@ class OwnerSourceUseControllerV1:
         self._authority._live_v1()
 
     def preview_treasury_action_v1(self, handoff=None):
-        """Freeze the displayed decision, with synthetic custody admitted only in tests."""
+        """Freeze the protected station decision or the inactive public preview."""
         from . import treasury_receiver as receiver
         from .owner_source_use_windows import _require_native_root_v1
 
@@ -535,10 +537,20 @@ class OwnerSourceUseControllerV1:
         _source_use_require_v1(self._authority is not None)
         with self._authority._lock:
             self._require_treasury_idle_v1()
+            receiver._require(type(handoff) is not receiver._StationTreasuryHandoffV1,
+                              "STATION_REHEARSAL_REQUIRES_PROTECTED_CONFIGURATION")
             if handoff is None:
                 handoff = receiver._CANDIDATE_HANDOFFS.get(id(self))
-            facts = (receiver._inactive_owner_preview_v1() if handoff is None
-                     else receiver._preview_synthetic_candidate_v1(self, handoff))
+                if handoff is None:
+                    handoff = receiver._station_rehearsal_handoff_v1(self)
+                    if handoff is not None:
+                        facts = handoff.preview_v1()
+            if handoff is None:
+                facts = receiver._inactive_owner_preview_v1()
+            elif type(handoff) is not receiver._StationTreasuryHandoffV1:
+                facts = receiver._preview_synthetic_candidate_v1(self, handoff)
+            else:
+                receiver._require(handoff._controller is self, "STATION_REHEARSAL_SOURCE_NOT_CURRENT")
             if handoff is not None and handoff._owner_action is not None:
                 prior = handoff._owner_action
                 receiver._require(prior is self._treasury_action and prior.disposition == "PREVIEWED",
@@ -555,6 +567,8 @@ class OwnerSourceUseControllerV1:
         from . import treasury_receiver as receiver
         from .owner_source_use_windows import _require_native_root_v1
 
+        import time
+
         _require_native_root_v1(self._root)
         _source_use_require_v1(self._authority is not None)
         with self._authority._lock:
@@ -563,24 +577,42 @@ class OwnerSourceUseControllerV1:
             _source_use_require_v1(type(preview_ref) is str and action is not None
                                    and action.disposition == "PREVIEWED" and preview_ref == action.preview["preview_ref"])
             action.disposition = "BLOCKED"
+            station = type(action.handoff) is receiver._StationTreasuryHandoffV1
             if action.handoff is None:
                 action.reason = "PUBLIC_TREASURY_EXECUTION_NOT_QUALIFIED"
             else:
                 try:
-                    action.deadline_ns = receiver._bind_synthetic_owner_action_v1(self, action)
+                    if station:
+                        action.handoff.require_unconsumed_v1(action)
+                        authority = self._authority
+                        remaining = action.handoff._remaining_v1(action.preview["expires_ns"] - time.time_ns())
+                        action.deadline_ns = min(authority._deadline, time.monotonic_ns() + remaining)
+                        receiver._require(action.deadline_ns - time.monotonic_ns() >= 1_000_000,
+                                          "STATION_REHEARSAL_EXPIRED")
+                        action.authentication = _begin_source_use_authentication_v1(self._root.enrollment, operation="GET")
+                        action.disposition = "AUTHENTICATING"
+                    else:
+                        action.deadline_ns = receiver._bind_synthetic_owner_action_v1(self, action)
+                        self._start_treasury_worker_v1(action)
                 except (OSError, receiver.TreasuryTransportError) as exc:
                     action.reason = (str(exc) if type(exc) is receiver.TreasuryTransportError
-                                     else "SYNTHETIC_CUSTODY_UNVERIFIED")
-                else:
-                    action.disposition = "RUNNING"
-                    action.worker = Thread(target=self._run_treasury_action_v1, args=(action,),
-                                           name="QTT-treasury-owner-action")
-                    try:
-                        action.worker.start()
-                    except RuntimeError:
-                        action.worker = None
-                        action.disposition, action.reason = "FAIL", "TREASURY_WORKER_UNAVAILABLE"
-            return self.read_treasury_status_v1()
+                                     else "TREASURY_CUSTODY_UNVERIFIED" if station else "SYNTHETIC_CUSTODY_UNVERIFIED")
+        if action.disposition == "AUTHENTICATING":
+            try:
+                self._confirm_prepared_v1()
+            except Exception:
+                with self._authority._lock:
+                    self._cancel_treasury_v1("STATION_REHEARSAL_AUTHENTICATION_REJECTED")
+        return self.read_treasury_status_v1()
+
+    def _start_treasury_worker_v1(self, action):
+        action.disposition = "RUNNING"
+        action.worker = Thread(target=self._run_treasury_action_v1, args=(action,), name="QTT-treasury-owner-action")
+        try:
+            action.worker.start()
+        except RuntimeError:
+            action.worker = None
+            action.disposition, action.reason = "FAIL", "TREASURY_WORKER_UNAVAILABLE"
 
     def _run_treasury_action_v1(self, action):
         # The handoff assigns a grounded receipt while it still holds the current custody fence.
@@ -601,7 +633,8 @@ class OwnerSourceUseControllerV1:
         action = self._treasury_action
         if action is not None:
             action.cancelled.set()
-            if action.disposition == "PREVIEWED":
+            if action.disposition in {"PREVIEWED", "AUTHENTICATING"}:
+                action.authentication = None
                 action.disposition, action.reason = "BLOCKED", reason
 
     def read_treasury_status_v1(self):
@@ -624,7 +657,7 @@ class OwnerSourceUseControllerV1:
             return status(self._treasury_action)
 
     def read_treasury_annotation_v1(self):
-        """Read the synthetic reviewer handoff with fresh receiver evidence."""
+        """Read the authorized rehearsal annotation with fresh receiver evidence."""
         from .treasury_receiver import _read_synthetic_owner_annotation_v1
 
         if self._authority is not None:
@@ -641,11 +674,46 @@ class OwnerSourceUseControllerV1:
         _source_use_require_v1(not self._closed and self._authority is not None)
         with self._authority._lock:
             _, mono = self._authority._live_v1()
-            pending = self._authority._pending
-            _source_use_require_v1(pending is not None and pending.request_ref == self._pending_ref
-                                   and mono < pending.deadline_monotonic_ns)
-            authentication, deadline, reference = pending.authentication, pending.deadline_monotonic_ns, pending.request_ref
+            treasury = self._treasury_action
+            if treasury is not None and treasury.disposition == "AUTHENTICATING":
+                _source_use_require_v1(treasury.authentication is not None and not treasury.cancelled.is_set()
+                                       and self._pending_ref is None and self._authority._pending is None
+                                       and mono < treasury.deadline_ns)
+                authentication, deadline, reference = treasury.authentication, treasury.deadline_ns, treasury.preview["preview_ref"]
+            else:
+                pending = self._authority._pending
+                _source_use_require_v1(pending is not None and pending.request_ref == self._pending_ref
+                                       and mono < pending.deadline_monotonic_ns)
+                authentication, deadline, reference = pending.authentication, pending.deadline_monotonic_ns, pending.request_ref
         _start_native_operation_v1(self._root, reference, authentication, deadline)
+
+    def _complete_station_treasury_v1(self, action, reference, raw):
+        from .owner_source_use_windows import _require_completed_operation_v1
+
+        authority = self._authority
+        try:
+            with authority._lock:
+                authentication, action.authentication = action.authentication, None
+                now, mono = authority._live_v1()
+                _source_use_require_v1(self._treasury_action is action and action.disposition == "AUTHENTICATING"
+                                       and authentication is not None and mono < action.deadline_ns)
+            _require_completed_operation_v1(self._root, reference, raw)
+            proof = _verify_source_use_response_v1(authentication, raw, verified_at_utc=now)
+            with authority._lock:
+                if (authority._counter != 0 or proof.counter != 0) and proof.counter <= authority._counter:
+                    authority.stop_v1()
+                    _source_use_require_v1(False)
+                authority._counter = proof.counter
+                _, mono = authority._live_v1()
+                _source_use_require_v1(self._treasury_action is action and action.disposition == "AUTHENTICATING"
+                                       and not action.cancelled.is_set() and mono < action.deadline_ns)
+                action.deadline_ns = action.handoff.confirm_v1(action, proof)
+                self._start_treasury_worker_v1(action)
+        except Exception:
+            with authority._lock:
+                if self._treasury_action is action and action.disposition == "AUTHENTICATING":
+                    self._cancel_treasury_v1("STATION_REHEARSAL_AUTHENTICATION_REJECTED")
+        return self.read_treasury_status_v1()
 
     def complete_action_v1(self, pending_ref, raw_response):
         from ..pretrade.pr169_pretrade1_resolvers import KalshiFeeScenarioSessionV1
@@ -658,6 +726,12 @@ class OwnerSourceUseControllerV1:
 
         try:
             _source_use_require_v1(not self._closed and self._authority is not None)
+            with self._authority._lock:
+                treasury = self._treasury_action
+                station = (treasury is not None and treasury.preview["mode"] == "STATION_REHEARSAL"
+                           and type(pending_ref) is str and pending_ref == treasury.preview["preview_ref"])
+            if station:
+                return self._complete_station_treasury_v1(treasury, pending_ref, raw_response)
             self._pending_ref = self._preview = None
             result = self._authority.complete_action_v1(pending_ref, raw_response)
         finally:
