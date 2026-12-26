@@ -9,7 +9,7 @@ import json
 import os
 import sqlite3
 import sys
-from threading import Event, Thread
+from threading import Event, Thread, get_ident
 import time
 from types import SimpleNamespace
 
@@ -416,6 +416,10 @@ trace('started', sys.argv[3], None)
 _STATION_CHILD = """
 directory = Path(STATION_DIRECTORY)
 
+if STATION_WALL_NS is not None:
+    from types import SimpleNamespace
+    wire.time = SimpleNamespace(time_ns=lambda: STATION_WALL_NS, monotonic_ns=wire.time.monotonic_ns, sleep=wire.time.sleep)
+
 if STATION_DROP_BINDING:
     import sqlite3
     from contextlib import closing
@@ -473,6 +477,7 @@ def _observe_candidate_pipe(monkeypatch, tmp_path, station=None):
                 assert argv == station.argv, "station attempted a command outside the local stdio fixture"
                 argv = receiver._candidate_receiver_argv_v1("exchange", station.fixture, station.source_pub)
                 launcher = (f"STATION_DIRECTORY = {str(station.directory)!r}\n"
+                            f"STATION_WALL_NS = {station.settings.receiver_wall_ns!r}\n"
                             f"STATION_DROP_BINDING = {station.drop_binding!r}\n{_STATION_CHILD}")
                 argv = (*argv[:5], launcher, *argv[6:])
             executable = sys._base_executable if os.name == "nt" else sys.executable
@@ -609,7 +614,9 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
         "approval_sid": enrollment.approval_sid, "source_key": source_pub, "recipient_key": recipient_pub,
         "issued_ns": now - 1_000_000_000, "expires_ns": now + 40_000_000_000,
     }
-    settings = SimpleNamespace(raw=receiver._canonical(manifest), reject_assertion=False, outer_exit=None, depth=0)
+    settings = SimpleNamespace(raw=receiver._canonical(manifest), reject_assertion=False, outer_exit=None, depth=0,
+                               receiver_wall_ns=None)
+    station.settings = settings
     _, scope = receiver._station_rehearsal_manifest_v1(settings.raw)
     (station.directory / "station.json").write_bytes(settings.raw)
     (station.directory / "recipient.ed25519").write_bytes(receiver_key.private_bytes_raw())
@@ -803,6 +810,111 @@ def _assert_station_scope_denials(station):
     assert not pipe.children and not pipe.controls and not pipe.traces()
 
 
+def _set_receiver_test_wall(monkeypatch, time_ns):
+    clock = receiver.time
+    monkeypatch.setattr(receiver, "time", SimpleNamespace(time_ns=time_ns, monotonic_ns=clock.monotonic_ns,
+                                                        sleep=clock.sleep))
+
+
+def _assert_status_lifetime(monkeypatch, status, channel, offer, purpose, lifetime_ns):
+    clock, issuer = receiver.time, get_ident()
+    issue_ns = None
+
+    def observe_issue():
+        nonlocal issue_ns
+        now = clock.time_ns()
+        if issue_ns is None and get_ident() == issuer:
+            issue_ns = now
+        return now
+
+    with monkeypatch.context() as observe:
+        _set_receiver_test_wall(observe, observe_issue)
+        proof = status(channel, offer, purpose)
+    assert issue_ns is not None
+    expiry = issue_ns + lifetime_ns
+    if purpose != "audit":
+        expiry = min(expiry, json.loads(offer)["facts"]["expires_ns"])
+    assert proof.facts["proof_expires_ns"] == expiry
+    return proof
+
+
+def _assert_station_status_clock_edge(monkeypatch, directory, offer_left, skew, elapsed, expire_after_signing, error):
+    issued, mono = 10_000_000_000, 1_000_000_000
+    wall = issued
+    channel_deadline = mono + (3_000_000_000 if skew < 0 else 50_000_000)
+    proof_deadline = min(channel_deadline, mono + 2_000_000_000)
+    expected_expiry = issued + min(1_900_000_000, offer_left)
+    monkeypatch.setattr(receiver, "time", SimpleNamespace(time_ns=lambda: wall, monotonic_ns=lambda: mono))
+    source, target = (Ed25519PrivateKey.generate() for _ in range(2))
+    scope = {"assignment": "TEST::L09::STATUS"}
+    offer = receiver._signed("synthetic_candidate_offer", {
+        **scope, "receiver_nonce": "1" * 64, "dispatch": "2" * 64, "expires_ns": issued + offer_left,
+        "endorsement_fingerprint": "3" * 64, "execution_fingerprint": "4" * 64,
+    }, source)
+    directory.mkdir()
+    target_peer = receiver._Peer(target, source.public_key(), _new_ledger(directory / "receiver"))
+    handoff = object.__new__(receiver._StationTreasuryHandoffV1)
+    handoff._peer = receiver._Peer(source, target.public_key(), _new_ledger(directory / "source"))
+    handoff._binding = {"input_fingerprint": receiver.fingerprint_v1(receiver.SYNTHETIC_CANDIDATE_REQUEST_V1)}
+    outgoing = io.BytesIO()
+    channel = SimpleNamespace(deadline_ns=channel_deadline, read=lambda: outgoing.getvalue().removesuffix(b"\n"))
+
+    def after_signing():
+        nonlocal wall
+        if expire_after_signing:
+            wall = expected_expiry
+
+    def send_status(active_channel, data, expiry, purpose):
+        nonlocal wall
+        facts = receiver._verified(data.removesuffix(b"\n"), "synthetic_candidate_status_request", source.public_key())
+        assert facts["proof_expires_ns"] == expiry == expected_expiry
+        assert active_channel is channel and channel.deadline_ns == proof_deadline
+        receiver._current(expiry)
+        wall = issued + skew + elapsed
+        try:
+            receiver._serve_candidate_status_v1(target_peer, scope, io.BytesIO(data), outgoing, (purpose,),
+                                                current=after_signing)
+        finally:
+            wall = issued
+
+    handoff._send_control_v1 = send_status
+    if error is not None:
+        with pytest.raises(receiver.TreasuryTransportError, match=f"^{error}$"):
+            handoff._status_v1(channel, offer, "ready")
+        assert outgoing.getvalue() == b""
+    else:
+        proof = handoff._status_v1(channel, offer, "ready")
+        assert proof.facts["proof_expires_ns"] == expected_expiry and proof.deadline_ns == proof_deadline
+        wall, mono = issued - 1, proof_deadline - 1
+        proof.current_v1()
+        mono = proof_deadline
+        with pytest.raises(receiver.TreasuryTransportError, match="^CANDIDATE_STATUS_STALE$"):
+            proof.current_v1()
+    assert channel.deadline_ns == channel_deadline
+
+
+def _assert_station_status_clock_edges(monkeypatch, tmp_path):
+    stale = "CANDIDATE_STATUS_STALE"
+    cases = (
+        ("lag-future", 10_000_000_000, -100_000_001, 0, False, stale),
+        ("lag-limit", 10_000_000_000, -100_000_000, 0, False, None),
+        ("lead-current", 10_000_000_000, 87_479_398, 1_812_520_601, False, None),
+        ("lead-expired", 10_000_000_000, 87_479_398, 1_812_520_602, False, stale),
+        ("offer-current", 5_000_000, 1_000_000, 3_999_999, False, None),
+        ("offer-expired", 5_000_000, 1_000_000, 4_000_000, False, stale),
+        ("one-nanosecond-offer", 1, 0, 0, False, None),
+        ("closed-offer", 0, 0, 0, False, "WINDOW_CLOSED"),
+        ("expired-before-reply", 10_000_000_000, 0, 0, True, stale),
+    )
+    for label, *case in cases:
+        with monkeypatch.context() as clock:
+            try:
+                _assert_station_status_clock_edge(clock, tmp_path / label, *case)
+            except (Exception, pytest.fail.Exception) as error:
+                error.add_note(f"Station status clock edge: {label}")
+                raise
+
+
 def _assert_station_success(station, monkeypatch):
     controller, pipe, ledger = station.controller, station.pipe, station.ledger
     preview = controller.preview_treasury_action_v1()
@@ -817,9 +929,9 @@ def _assert_station_success(station, monkeypatch):
 
     status = handoff._status_v1
 
-    def status_outside_owner_lock(*args, **kwargs):
+    def status_outside_owner_lock(channel, offer, purpose):
         assert not handoff._authority._lock._is_owned()
-        return status(*args, **kwargs)
+        return _assert_status_lifetime(monkeypatch, status, channel, offer, purpose, 1_900_000_000)
 
     monkeypatch.setattr(handoff, "_status_v1", status_outside_owner_lock)
     station.start(preview)
@@ -868,6 +980,21 @@ def _assert_station_success(station, monkeypatch):
 
     monkeypatch.setattr(receiver, "_verified", replay_proof)
     assert controller.read_treasury_annotation_v1() is None
+    with monkeypatch.context() as stale_annotation:
+        stale_annotation.setattr(receiver, "_verified", verify)
+        expired = []
+
+        def expire_annotation(channel, offer, purpose):
+            proof = status(channel, offer, purpose)
+            assert purpose == "annotation"
+            expiry = proof.facts["proof_expires_ns"]
+            expired.append(expiry)
+            _set_receiver_test_wall(stale_annotation, lambda: expiry)
+            return proof
+
+        stale_annotation.setattr(handoff, "_status_v1", expire_annotation)
+        assert controller.read_treasury_annotation_v1() is None
+        assert len(expired) == 1
     _assert_candidate_children_reaped(pipe)
 
 
@@ -892,11 +1019,43 @@ def _assert_station_publication_exit_failure(station):
     _assert_candidate_children_reaped(pipe)
 
 
+def _assert_station_stale_release(station, monkeypatch):
+    controller, pipe, ledger = station.controller, station.pipe, station.ledger
+    preview = controller.preview_treasury_action_v1()
+    handoff = controller._treasury_action.handoff
+    status = handoff._status_v1
+
+    def expire_release(channel, offer, purpose):
+        proof = status(channel, offer, purpose)
+        if purpose == "release":
+            expiry = proof.facts["proof_expires_ns"]
+            assert expiry < json.loads(offer)["facts"]["expires_ns"]
+            monkeypatch.setattr(station.settings, "receiver_wall_ns", expiry)
+            _set_receiver_test_wall(monkeypatch, lambda: expiry)
+        return proof
+
+    monkeypatch.setattr(handoff, "_status_v1", expire_release)
+    station.start(preview)
+    withheld = _wait_for_treasury_action(controller)
+    assert (withheld.disposition, withheld.reason, withheld.last_proved_stage, withheld.delivery) == (
+        "FAIL", "CANDIDATE_STATUS_STALE", "RECEIVER_RESULT", "RECEIVED",
+    )
+    assert withheld.dispatch_ref and withheld.terminal_ref is None
+    assert pipe.read(ledger, "source_release") is not None
+    assert all(pipe.retained(name) is not None for name in ("receiver_claim", "receiver_body", "receiver_result"))
+    assert all(pipe.read(ledger, name) is None for name in ("source_terminal", "source_publication_prepared"))
+    assert controller.read_treasury_annotation_v1() is None
+    _assert_candidate_children_reaped(pipe)
+
+
 def test_synthetic_handoff_accepts_only_the_signed_grounded_fixture(synthetic_handoff_controller, monkeypatch, tmp_path):
+    _assert_station_status_clock_edges(monkeypatch, tmp_path)
     with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station") as station:
         _assert_station_success(station, patch)
     with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station-custody-exit") as station:
         _assert_station_publication_exit_failure(station)
+    with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station-stale-release") as station:
+        _assert_station_stale_release(station, patch)
     controller = synthetic_handoff_controller
     attempts = _guard_candidate_recipient_files(monkeypatch)
     pipe = _observe_candidate_pipe(monkeypatch, tmp_path)
@@ -943,9 +1102,9 @@ def test_synthetic_handoff_accepts_only_the_signed_grounded_fixture(synthetic_ha
             assert resume.wait(5)
             return publish(dispatch, terminal, claim, deadline_ns=deadline_ns)
 
-        def status_outside_owner_lock(*args, **kwargs):
+        def status_outside_owner_lock(channel, offer, purpose):
             assert not handoff._authority._lock._is_owned()
-            return status(*args, **kwargs)
+            return _assert_status_lifetime(monkeypatch, status, channel, offer, purpose, 2_000_000_000)
 
         monkeypatch.setattr(handoff, "_publish_v1", wait_before_publication)
         monkeypatch.setattr(handoff, "_status_v1", status_outside_owner_lock)
@@ -1381,7 +1540,7 @@ def test_synthetic_handoff_withdrawal_after_ready_sends_no_body(monkeypatch, tmp
                 withheld.dispatch_ref, "NOT_ATTEMPTED", None,
             )
 
-    for event in ("withdrawal", "stop", "expiry", "receiver-binding"):
+    for event in ("withdrawal", "stop", "expiry", "receiver-binding", "stale-ready"):
         directory = tmp_path / f"station-{event}"
         with (monkeypatch.context() as patch, _enrolled_station_rehearsal(
             patch, directory, drop_binding=event == "receiver-binding",
@@ -1395,10 +1554,13 @@ def _assert_station_zero_release(station, monkeypatch, event):
     handoff = controller._treasury_action.handoff
     ready, resume = Event(), Event()
     status = handoff._status_v1
+    proof_expiry = None
 
     def pause_after_ready(channel, offer, purpose):
+        nonlocal proof_expiry
         proof = status(channel, offer, purpose)
         if purpose == "ready":
+            proof_expiry = proof.facts["proof_expires_ns"]
             ready.set()
             assert resume.wait(5)
         return proof
@@ -1421,6 +1583,11 @@ def _assert_station_zero_release(station, monkeypatch, event):
             controller.stop_v1()
         elif event == "withdrawal":
             station.settings.raw = None
+        elif event == "stale-ready":
+            offer = pipe.read(ledger, "source_claim")
+            assert proof_expiry < json.loads(offer)["facts"]["expires_ns"]
+            monkeypatch.setattr(station.settings, "receiver_wall_ns", proof_expiry)
+            _set_receiver_test_wall(monkeypatch, lambda: proof_expiry)
         else:
             monkeypatch.setattr(receiver, "time", SimpleNamespace(
                 monotonic_ns=time.monotonic_ns, time_ns=lambda: station.manifest["expires_ns"], sleep=time.sleep,
@@ -1429,8 +1596,10 @@ def _assert_station_zero_release(station, monkeypatch, event):
         resume.set()
         withheld = _wait_for_treasury_action(controller)
     assert (withheld.disposition, withheld.last_proved_stage, withheld.delivery) == (
-        "BLOCKED", "RECEIVER_READY", "NOT_ATTEMPTED",
+        "FAIL" if event == "stale-ready" else "BLOCKED", "RECEIVER_READY", "NOT_ATTEMPTED",
     ), (event, withheld.reason)
+    if event == "stale-ready":
+        assert withheld.reason == "CANDIDATE_STATUS_STALE"
     _assert_station_no_release(station, withheld, proved_ready=True)
 
 
@@ -1734,13 +1903,33 @@ def _assert_station_interrupted_return(station, monkeypatch):
     def no_commit(*args, **kwargs):
         pytest.fail("reconciliation attempted to change custody")
 
+    offer_expiry = json.loads(offer)["facts"]["expires_ns"]
+    audit_issue_ns = offer_expiry + 1
+    audit_wall_ns = audit_issue_ns
+    status = reopened_handoff._status_v1
+
+    def expire_audit_after_readback(channel, raw_offer, purpose):
+        nonlocal audit_wall_ns
+        proof = status(channel, raw_offer, purpose)
+        audit_wall_ns = proof.facts["proof_expires_ns"]
+        return proof
+
     with monkeypatch.context() as audit_only:
         audit_only.setattr(receiver, "_record", no_commit)
+        audit_only.setattr(station.settings, "receiver_wall_ns", audit_issue_ns)
+        _set_receiver_test_wall(audit_only, lambda: audit_wall_ns)
+        before_proofs = len(pipe.statuses)
         audit = reopened_handoff._reconcile_v1()
+        audit_only.setattr(reopened_handoff, "_status_v1", expire_audit_after_readback)
+        assert reopened_handoff._reconcile_v1() is None
     assert dict(audit) == {"dispatch_ref": lost.dispatch_ref, "last_proved_stage": "RECEIVER_RESULT", "delivery": "RECEIVED"}
-    restarted, = pipe.children[before_audit:]
-    assert restarted.pid != pipe.children[0].pid
-    assert (restarted.pid, "reread", "receiver_result", pipe.retained("receiver_result")) in pipe.traces()
+    first, stale = (facts for _, facts in pipe.statuses[before_proofs:] if facts["purpose"] == "audit")
+    assert first["challenge"] != stale["challenge"]
+    assert first["proof_expires_ns"] == stale["proof_expires_ns"] == audit_issue_ns + 1_900_000_000 == audit_wall_ns
+    restarted, stale_child = pipe.children[before_audit:]
+    assert len({restarted.pid, stale_child.pid, pipe.children[0].pid}) == 3
+    assert all((child.pid, "reread", "receiver_result", pipe.retained("receiver_result")) in pipe.traces()
+               for child in (restarted, stale_child))
     before_retry = len(pipe.children)
     try:
         preview = reopened.preview_treasury_action_v1()
