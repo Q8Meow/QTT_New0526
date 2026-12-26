@@ -891,6 +891,8 @@ class SyntheticTreasuryHandoffReceiptV1:
 class SyntheticTreasuryHandoffV1:
     """Disposable, signed fixture for the original controller and a real local child."""
 
+    _signed_status_lifetime_ns = _CANDIDATE_STATUS_NS
+
     def __init__(self, controller, *, supplied_response=SYNTHETIC_CANDIDATE_REPLY_V1,
                  reply_byte_limit=_CANDIDATE_REPLY_MAX):
         from decimal import Decimal
@@ -1110,7 +1112,7 @@ class SyntheticTreasuryHandoffV1:
     def _status_v1(self, channel, offer_wire, purpose):
         offer = _verified(offer_wire, "synthetic_candidate_offer", self._peer.signing_key.public_key())
         requested = time.monotonic_ns()
-        expires = time.time_ns() + _CANDIDATE_STATUS_NS
+        expires = time.time_ns() + self._signed_status_lifetime_ns
         if purpose != "audit":
             expires = min(expires, offer["expires_ns"])
         deadline = channel.deadline_ns
@@ -1710,6 +1712,8 @@ def _serve_rehearsal_receiver_streams_v1(read, ledger_resolver, incoming, outgoi
 
 class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
     """The fixed candidate exchange with enrolled station custody and no supplied reply."""
+
+    _signed_status_lifetime_ns = 1_900_000_000
 
     def __init__(self, controller, custody):
         from .treasury_receiver_authority import _StationRehearsalArgvV1
