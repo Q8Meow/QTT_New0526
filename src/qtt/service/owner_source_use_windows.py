@@ -1246,7 +1246,7 @@ def _run_local_window_v1(root, controller):
 
     window = SimpleNamespace(root=root, user=user, hwnd=None, controls={}, closing=False, failed=False,
                              completion=None, completion_error=None, result_procedure=None,
-                             treasury_preview_ref=None)
+                             treasury_preview_ref=None, audit_offer=None)
     root.window = window
 
     def set_text(control, text):
@@ -1256,27 +1256,45 @@ def _run_local_window_v1(root, controller):
         return root.operation is not None or root.completion_worker is not None or controller._treasury_busy_v1()
 
     def enable_inputs():
-        enabled = not busy() and not window.closing and not controller._closed
-        for control in (10, 11, 12, 16):
+        idle = not busy() and not window.closing and not controller._closed
+        treasury_enabled = idle and controller._authority is not None and controller._pending_ref is None
+        # The timer refreshes controls every 100 ms. Probe the prior session
+        # once. The explicit audit still reopens and verifies current custody.
+        if treasury_enabled and window.audit_offer is None:
+            window.audit_offer = controller.treasury_audit_available_v1()
+        audit_enabled = treasury_enabled and window.audit_offer
+        for control, enabled in ((10, idle), (11, idle), (12, idle), (16, idle),
+                                 (23, audit_enabled), (24, treasury_enabled)):
             user.EnableWindow(window.controls[control], enabled)
+        enabled = idle
         user.EnableWindow(window.controls[12], enabled and controller._pending_ref is not None)
         user.EnableWindow(window.controls[16], enabled and controller._authority is None and controller._enrollment_stage is None)
-        treasury_enabled = enabled and controller._authority is not None and controller._pending_ref is None
         user.EnableWindow(window.controls[20], treasury_enabled)
         user.EnableWindow(window.controls[21], treasury_enabled and window.treasury_preview_ref is not None)
 
     def treasury_status():
         facts = controller.read_treasury_status_v1()
-        if facts["disposition"] == "IDLE":
-            return
-        lines = ["Treasury " + facts["disposition"]]
-        if facts["reason"] is not None:
-            lines[0] += " — " + facts["reason"]
-        if facts["dispatch_ref"] is not None:
-            lines.append("Dispatch " + facts["dispatch_ref"])
-        if facts["terminal_ref"] is not None:
-            lines.append("Terminal " + facts["terminal_ref"])
-        set_text(22, "\r\n".join(lines))
+        audit = controller.read_treasury_audit_status_v1()
+        lines = []
+        if facts["disposition"] != "IDLE":
+            lines.append("Treasury " + facts["disposition"])
+            if facts["reason"] is not None:
+                lines[0] += " — " + facts["reason"]
+            if facts["mode"] == "STATION_REHEARSAL":
+                lines[0] += " / " + facts["last_proved_stage"] + " / " + facts["delivery"]
+            if facts["dispatch_ref"] is not None:
+                lines.append("Dispatch " + facts["dispatch_ref"])
+            if facts["terminal_ref"] is not None:
+                lines.append("Terminal " + facts["terminal_ref"])
+        if audit["disposition"] != "IDLE":
+            lines.append("Rehearsal audit record " + audit["disposition"])
+            if audit["reason"] is not None:
+                lines[-1] += " — " + audit["reason"]
+            if audit["dispatch_ref"] is not None:
+                lines[-1] += " / " + audit["last_proved_stage"] + " / " + audit["delivery"]
+                lines.extend(("Audited dispatch " + audit["dispatch_ref"], "Audit proof " + audit["proof_fingerprint"]))
+        if lines:
+            set_text(22, "\r\n".join(lines))
 
     def stop(closing):
         window.closing = window.closing or closing
@@ -1382,6 +1400,12 @@ def _run_local_window_v1(root, controller):
             expires = preview.pop("expires_ns")
             preview["expires_utc"] = (None if expires is None
                                       else datetime.fromtimestamp(expires / 1_000_000_000, UTC).isoformat())
+            if preview["mode"] == "STATION_REHEARSAL":
+                preview["expires_ns"] = expires
+                preview["commissioning_behavior"] = {
+                    "STOP_AFTER_READY": "Stop after authenticated receiver readiness and before either payload write.",
+                    "OBSERVE_SUCCESS": "Dispatch the fixed synthetic request and verify the receiver result.",
+                }[preview["commissioning_intent"]]
             preview["limits"] = dict(preview["limits"])
             set_text(13, json.dumps(preview, ensure_ascii=True, indent=2))
             treasury_status()
@@ -1395,6 +1419,20 @@ def _run_local_window_v1(root, controller):
                 window.treasury_preview_ref = None
                 treasury_status()
                 enable_inputs()
+        elif control == 23:
+            _require(not busy() and window.audit_offer is True)
+            window.audit_offer = False
+            controller.start_treasury_audit_v1()
+            window.treasury_preview_ref = None
+            treasury_status()
+            enable_inputs()
+        elif control == 24:
+            _require(not busy())
+            proof = controller.read_treasury_commissioning_proof_v1()
+            window.treasury_preview_ref = None
+            set_text(13, "Rehearsal evidence unavailable" if proof is None else
+                     json.dumps(dict(proof), ensure_ascii=True, indent=2))
+            enable_inputs()
 
     @callback_type
     def procedure(hwnd, message, wparam, lparam):
@@ -1407,7 +1445,7 @@ def _run_local_window_v1(root, controller):
                         set_text(13, "Input changed; prepare and confirm the complete new action.")
                         enable_inputs()
                     return 0
-                if control in (20, 21) and (wparam >> 16 != 0 or lparam != window.controls.get(control)):
+                if control in (20, 21, 23, 24) and (wparam >> 16 != 0 or lparam != window.controls.get(control)):
                     return 0
                 command(control)
                 return 0
@@ -1455,9 +1493,11 @@ def _run_local_window_v1(root, controller):
             (17, "BUTTON", "Close", 790, 180, 100, 30, 0),
             (20, "BUTTON", "Preview Treasury", 15, 220, 145, 30, 0),
             (21, "BUTTON", "Confirm Treasury action", 170, 220, 220, 30, 0),
+            (23, "BUTTON", "Audit consumed Treasury rehearsal", 400, 220, 275, 30, 0),
+            (24, "BUTTON", "Read rehearsal evidence", 685, 220, 230, 30, 0),
             (13, "EDIT", "Review all displayed source facts, scope, times and financial inputs before confirmation.", 15, 260, 950, 205, 0x003018C4),
-            (22, "STATIC", "Treasury idle", 15, 470, 950, 55, 0),
-            (14, "EDIT", "No observation result.", 15, 530, 950, 185, 0x003018C4),
+            (22, "STATIC", "Treasury idle", 15, 470, 950, 105, 0),
+            (14, "EDIT", "No observation result.", 15, 580, 950, 135, 0x003018C4),
             (15, "STATIC", "DENIED — no current source-use admission", 15, 725, 950, 60, 0),
         ):
             handle = user.CreateWindowExW(0, kind, title, 0x50000000 | extra, x, y, width, height,

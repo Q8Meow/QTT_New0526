@@ -175,15 +175,18 @@ def _ssh_argv(path, windows_root):
 class _StationRehearsalArgvV1(tuple):
     """The fixed command and the protected file bytes it may use."""
 
-    def __new__(cls, argv, root, path, pins):
+    def __new__(cls, argv, root, path, pins, intent_identity, intent_fingerprint):
         command = super().__new__(cls, argv)
         command.root, command.path, command.pins = root, path, pins
+        command.commissioning_intent_identity = intent_identity
+        command.commissioning_intent_fingerprint = intent_fingerprint
         return command
 
     @contextmanager
     def hold_v1(self):
         from .owner_source_use_windows import (
-            _object_state_v1, _open_control_object_v1, _read_control_bytes_v1, _require_native_root_v1,
+            _check_acl_v1, _object_state_v1, _observe_acl_v1, _open_control_object_v1,
+            _read_control_bytes_v1, _require_native_root_v1,
         )
 
         root, path = self.root, self.path
@@ -198,7 +201,17 @@ class _StationRehearsalArgvV1(tuple):
                 wire._require(wire.fingerprint_v1(raw) == expected and
                               _object_state_v1(root.api, handle, member, False) == state,
                               "STATION_REHEARSAL_TRANSPORT_CHANGED")
+            member = path / "commissioning-intent.json"
+            handle, state = _open_control_object_v1(root.api, member, False, root.sid, retained)
+            intent = _read_control_bytes_v1(root.api, handle, state[3], wire.FRAME_LIMIT)
+            wire._require(state[:2] == self.commissioning_intent_identity and
+                          wire.fingerprint_v1(intent) == self.commissioning_intent_fingerprint and
+                          _object_state_v1(root.api, handle, member, False) == state,
+                          "STATION_REHEARSAL_INTENT_CHANGED")
             yield
+            _check_acl_v1(_observe_acl_v1(root.api, handle), root.sid, False)
+            wire._require(_object_state_v1(root.api, handle, member, False) == state,
+                          "STATION_REHEARSAL_INTENT_CHANGED")
         finally:
             all_closed = True
             for handle in reversed(retained):
@@ -206,16 +219,57 @@ class _StationRehearsalArgvV1(tuple):
             wire._require(all_closed, "STATION_REHEARSAL_CUSTODY_UNVERIFIED")
 
 
+def prepare_station_source_v1(root):
+    """Prepare one protected, disabled source. Return only a signed intent and binding digest."""
+    from .owner_source_use_windows import _require_native_root_v1
+
+    _require_native_root_v1(root)
+    with root.operation_lock:
+        with _station_rehearsal_custody_v1(root, prepare_disabled=True) as prepared:
+            wire._require(prepared is not None, "STATION_PREPARATION_DISABLED_REQUIRED")
+    return prepared
+
+
+def _prepare_source_binding_v1(raw, scope, private, ledger, directory_state, ledger_state, request):
+    # The administrator attests which fresh objects the ordinary owner may initialize.
+    try:
+        plan = json.loads(request)
+    except (ValueError, RecursionError):
+        raise wire.TreasuryTransportError("STATION_PREPARATION_INVALID") from None
+    wire._require(type(plan) is dict and wire._canonical(plan) == request and ledger_state[3] == 0,
+                  "STATION_PREPARATION_INVALID")
+    wire._exact(plan, {"schema_id": "L09-SYNTHETIC-COMMISSIONING-PREPARE/1",
+                       "configuration_fingerprint": scope["configuration_fingerprint"],
+                       "volume": ledger_state[0], "ledger_id": ledger_state[1].hex(),
+                       "directory_id": directory_state[1].hex()}, ("intent",))
+    wire._require(directory_state[0] == ledger_state[0] and type(plan["intent"]) is str
+                  and plan["intent"] in wire._COMMISSIONING_INTENTS, "STATION_PREPARATION_INVALID")
+    signer = Ed25519PrivateKey.from_private_bytes(private)
+    intent = wire._signed("station_commissioning_intent", {
+        "schema_id": wire._COMMISSIONING_INTENT_SCHEMA, "role": "source",
+        "assignment": scope["assignment"], "configuration_fingerprint": scope["configuration_fingerprint"],
+        "intent": plan["intent"],
+    }, signer)
+    wire._station_commissioning_intent_v1(intent, signer.public_key(), scope)
+    binding = wire._initialize_station_binding_v1(ledger, raw, signer, "source")
+    return intent, binding
+
+
 @contextmanager
-def _station_rehearsal_custody_v1(root):
+def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
     """Read and pin the separate Windows rehearsal enrollment and assignment ledger."""
     from .owner_source_use_windows import (
-        _check_principal_v1, _check_public_data_acl_v1, _object_state_v1, _observe_acl_v1,
+        _check_acl_v1, _check_principal_v1, _check_public_data_acl_v1, _object_state_v1, _observe_acl_v1,
         _observe_principal_v1, _open_control_object_v1, _open_retained_public_data_object_v1,
         _read_control_bytes_v1, _require_native_root_v1,
     )
 
     _require_native_root_v1(root)
+    wire._require(type(prepare_disabled) is bool, "STATION_PREPARATION_INVALID")
+    if prepare_disabled:
+        wire._require(root.enrollment.root_state == "ACTIVE" and root.enrollment.approval_sid == root.sid
+                      and root.operation is None and root.completion_worker is None,
+                      "STATION_PREPARATION_NOT_IDLE")
     path = root.control_path / "l09-station-rehearsal"
     if not path.exists() and not path.is_symlink():
         yield None
@@ -235,22 +289,35 @@ def _station_rehearsal_custody_v1(root):
             return raw
 
         raw = read("station.json", wire.FRAME_LIMIT)
-        enabled = wire._station_rehearsal_manifest_v1(raw)
+        if prepare_disabled:
+            pending = read("pending-station.json", wire.FRAME_LIMIT)
+            enabled = wire._pending_station_v1(raw, pending)
+            raw = pending
+        else:
+            enabled = wire._station_rehearsal_manifest_v1(raw)
         if enabled is None:
             yield None
             return
-        settings, _ = enabled
+        settings, scope = enabled
         wire._require((settings["enrollment_ref"], settings["owner_ref"], settings["approval_sid"])
                       == (root.enrollment.enrollment_ref, root.enrollment.owner_ref, sid),
                       "STATION_REHEARSAL_ENROLLMENT_MISMATCH")
         source_key = read("source.ed25519", 32)
-        wire._require(len(source_key) == 32 and
-                      Ed25519PrivateKey.from_private_bytes(source_key).public_key().public_bytes_raw().hex()
-                      == settings["source_key"], "STATION_REHEARSAL_KEY_MISMATCH")
-        pins = tuple((name, wire.fingerprint_v1(read(name, 8192))) for name in ("known_hosts", "ssh-identity"))
-        public_argv = _ssh_argv(path, os.environ.get("SystemRoot"))
-        argv = _StationRehearsalArgvV1(
-            (*public_argv[:-2], "qtt-l09-rehearsal@bottomA", "qtt-l09-station-rehearsal"), root, path, pins)
+        wire._require(len(source_key) == 32, "STATION_REHEARSAL_KEY_MISMATCH")
+        source = Ed25519PrivateKey.from_private_bytes(source_key).public_key()
+        wire._require(source.public_bytes_raw().hex() == settings["source_key"], "STATION_REHEARSAL_KEY_MISMATCH")
+        intent_path = path / ("pending-intent.json" if prepare_disabled else "commissioning-intent.json")
+        intent_handle, intent_state = _open_control_object_v1(api, intent_path, False, sid, retained)
+        intent = _read_control_bytes_v1(api, intent_handle, intent_state[3], wire.FRAME_LIMIT)
+        wire._require(_object_state_v1(api, intent_handle, intent_path, False) == intent_state,
+                      "STATION_REHEARSAL_INTENT_CHANGED")
+        if not prepare_disabled:
+            wire._station_commissioning_intent_v1(intent, source, scope)
+            pins = tuple((name, wire.fingerprint_v1(read(name, 8192))) for name in ("known_hosts", "ssh-identity"))
+            public_argv = _ssh_argv(path, os.environ.get("SystemRoot"))
+            argv = _StationRehearsalArgvV1(
+                (*public_argv[:-2], "qtt-l09-rehearsal@bottomA", "qtt-l09-station-rehearsal"), root, path, pins,
+                intent_state[:2], wire.fingerprint_v1(intent))
         custody = path / "custody"
         _open_control_object_v1(api, custody, True, sid, retained)
         directory = custody / settings["fixture"]
@@ -259,9 +326,16 @@ def _station_rehearsal_custody_v1(root):
             root, directory, True, retained, pin_rename=True)
         ledger_handle, ledger_state = _open_retained_public_data_object_v1(
             root, ledger, False, retained, pin_rename=True)
-        yield raw, source_key, ledger, argv
+        if prepare_disabled:
+            yield _prepare_source_binding_v1(raw, scope, source_key, ledger, directory_state, ledger_state, intent)
+        else:
+            argv.source_custody_identity = (directory_state[:2], ledger_state[:2])
+            yield raw, source_key, ledger, argv, intent
         _require_native_root_v1(root)
         wire._require(_check_principal_v1(_observe_principal_v1(api)) == sid, "STATION_REHEARSAL_PRINCIPAL_CHANGED")
+        _check_acl_v1(_observe_acl_v1(api, intent_handle), sid, False)
+        wire._require(_object_state_v1(api, intent_handle, intent_path, False) == intent_state,
+                      "STATION_REHEARSAL_INTENT_CHANGED")
         for member, handle, state, directory_flag in (
             (directory, directory_handle, directory_state, True), (ledger, ledger_handle, ledger_state, False),
         ):
