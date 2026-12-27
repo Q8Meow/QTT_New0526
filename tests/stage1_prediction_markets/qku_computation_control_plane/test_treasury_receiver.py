@@ -735,17 +735,43 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
         monkeypatch.setattr(native, "_acquire_native_response_v1", acquire)
         recipient_access = _guard_candidate_recipient_files(monkeypatch)
         pipe = _observe_candidate_pipe(monkeypatch, tmp_path, station=station)
+        restart_slot = SimpleNamespace(present=True, raw=b"", readback_failed=False, opens=[], writes=[])
+
+        @contextmanager
+        def station_evidence(root, fixture, name):
+            assert root is protected.root and fixture == station.fixture and name == "restart-audit.json"
+            restart_slot.opens.append(len(pipe.children))
+            if not restart_slot.present or restart_slot.raw:
+                raise receiver.TreasuryTransportError("FIXTURE_HANDOFF_UNAVAILABLE")
+
+            def write(raw):
+                assert type(raw) is bytes and raw and not restart_slot.raw
+                assert root.operation is None and root.completion_worker is None
+                assert settings.depth > 0
+                assert pipe.children and pipe.children[-1].poll() is not None
+                restart_slot.raw = raw
+                restart_slot.writes.append(raw)
+                if restart_slot.readback_failed:
+                    raise OSError("fixture retained the write but lost exact readback")
+                return restart_slot.raw
+
+            yield write
+
+        monkeypatch.setattr(native, "_station_evidence_handoff_v1", station_evidence)
         yield SimpleNamespace(controller=protected.controller, start=start, pipe=pipe, settings=settings,
                               manifest=manifest, source_key=source_key.public_key(),
                               receiver_key=receiver_key.public_key(), ledger=source_ledger, scope=scope,
                               sign_intent=lambda intent, **changes: _signed_station_intent(scope, source_key, intent, **changes),
-                              root=protected.root, argv=station.argv,
+                              root=protected.root, argv=station.argv, restart_slot=restart_slot,
                               reopen=lambda: owner_source_use._create_owner_source_use_controller_v1(protected.root))
         assert not recipient_access
 
 
 def _assert_station_native_custody(monkeypatch, root, directory, manifest, source_key, intent):
+    import ctypes
+
     from src.qtt.service import owner_source_use, owner_source_use_windows as native, treasury_receiver_authority as authority
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import ContractValidationError
 
     path = directory / "l09-station-rehearsal"
     windows = directory / "windows"
@@ -760,12 +786,19 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
              path / "known_hosts": b"synthetic host pin", path / "ssh-identity": b"synthetic login identity"}
     directories = {path, path / "custody", ledger.parent}
     held, closed = [], []
+    identities = {}
+    handoff_directory = path / "handoff"
+    slot_events = []
+    slot_mask = 0x120083
+    corrupt_readback = False
+
+    def file_identity(member):
+        return identities.setdefault(member, len(identities) + 1).to_bytes(16, "little")
 
     def state(api, handle, member, is_directory):
         assert api is root.api and held[handle - 1] == member and is_directory == (member in directories)
-        identity = tuple((*files, *directories, ledger)).index(member) + 1
-        return (123, identity.to_bytes(16, "little"), 16 if is_directory else 32,
-                len(files.get(member, b"")), 1, is_directory)
+        size = member.stat().st_size if member == ledger else len(files.get(member, b""))
+        return (123, file_identity(member), 16 if is_directory else 32, size, 1, is_directory)
 
     def hold(api, member, is_directory, sid, retained):
         assert sid == root.sid and (member.is_relative_to(path) and member in (*files, *directories, ledger))
@@ -778,12 +811,65 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
         assert actual_root is root and pin_rename and member in (ledger.parent, ledger)
         return hold(root.api, member, is_directory, root.sid, retained)
 
+    def open_slot(name, access, sharing, security, creation, flags, template):
+        member = Path(name)
+        assert member == handoff_directory / ledger.parent.name / "source-preparation.json"
+        assert (access, sharing, security, creation, flags, template) == (0x120083, 0, None, 3, 0x200000, None)
+        slot_events.append(("open", member))
+        if member not in files:
+            return ctypes.c_void_p(-1).value
+        held.append(member)
+        return len(held)
+
+    def write_slot(handle, buffer, size, returned, overlapped):
+        member = held[handle - 1]
+        assert member.is_relative_to(handoff_directory) and not files[member] and overlapped is None
+        files[member] = ctypes.string_at(buffer, size)
+        ctypes.cast(returned, ctypes.POINTER(ctypes.c_uint32)).contents.value = size
+        slot_events.append(("write", member))
+        return 1
+
+    def flush_slot(handle):
+        slot_events.append(("flush", held[handle - 1]))
+        return 1
+
+    def seek_slot(handle, offset, returned, origin):
+        assert getattr(offset, "value", offset) == origin == 0
+        if returned is not None:
+            ctypes.cast(returned, ctypes.POINTER(ctypes.c_int64)).contents.value = 0
+        slot_events.append(("seek", held[handle - 1]))
+        return 1
+
+    def read_bytes(api, handle, size, maximum):
+        member = held[handle - 1]
+        raw = files[member]
+        assert api is root.api and len(raw) == size <= maximum
+        if member.is_relative_to(handoff_directory):
+            slot_events.append(("read", member))
+            if corrupt_readback:
+                return b"x" + raw[1:]
+        return raw
+
+    observe_acl = native._observe_acl_v1
+
+    def acl(api, handle):
+        original = observe_acl(api, handle)
+        if held[handle - 1].is_relative_to(handoff_directory) and held[handle - 1].suffix == ".json":
+            original["aces"] = tuple((sid, slot_mask if sid == root.sid else mask, flags, kind)
+                                     for sid, mask, flags, kind in original["aces"])
+        return original
+
     monkeypatch.setattr(root, "control_path", directory)
     monkeypatch.setattr(root.api.kernel, "CloseHandle", lambda handle: closed.append(handle) or 1)
+    monkeypatch.setattr(root.api.kernel, "CreateFileW", open_slot)
+    monkeypatch.setattr(root.api.kernel, "WriteFile", write_slot, raising=False)
+    monkeypatch.setattr(root.api.kernel, "FlushFileBuffers", flush_slot, raising=False)
+    monkeypatch.setattr(root.api.kernel, "SetFilePointerEx", seek_slot, raising=False)
     monkeypatch.setattr(native, "_open_control_object_v1", hold)
     monkeypatch.setattr(native, "_open_retained_public_data_object_v1", hold_ledger)
     monkeypatch.setattr(native, "_object_state_v1", state)
-    monkeypatch.setattr(native, "_read_control_bytes_v1", lambda api, handle, size, maximum: files[held[handle - 1]])
+    monkeypatch.setattr(native, "_observe_acl_v1", acl)
+    monkeypatch.setattr(native, "_read_control_bytes_v1", read_bytes)
     monkeypatch.setattr(native, "_check_public_data_acl_v1", lambda *args: None)
     monkeypatch.setattr(native, "_treasury_system_directories_v1", lambda: (windows, system))
     monkeypatch.setattr(authority, "os", SimpleNamespace(
@@ -831,21 +917,54 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
         authority.prepare_station_source_v1(root)
     disabled = receiver._canonical({"schema_version": manifest["schema_version"], "enabled": False})
     files[path / "station.json"] = disabled
-    _, scope = receiver._pending_station_v1(disabled, pending)
-    ledger = path / "custody" / scope["fixture"] / "rehearsal.sqlite"
-    ledger.parent.mkdir(mode=0o700)
-    ledger.touch(mode=0o600)
-    directories.add(ledger.parent)
     request = path / "pending-intent.json"
-    files[request] = b""
 
-    def file_id(member):
-        index = tuple((*files, *directories, ledger)).index(member) + 1
-        return index.to_bytes(16, "little").hex()
+    def reserve_fixture(raw):
+        nonlocal ledger
+        files[path / "pending-station.json"] = raw
+        _, scope = receiver._pending_station_v1(disabled, raw)
+        ledger = path / "custody" / scope["fixture"] / "rehearsal.sqlite"
+        ledger.parent.mkdir(mode=0o700)
+        ledger.touch(mode=0o600)
+        handoff = handoff_directory / scope["fixture"]
+        directories.update((ledger.parent, handoff_directory, handoff))
+        setup = {"schema_id": "L09-SYNTHETIC-COMMISSIONING-PREPARE/1", "volume": 123,
+                 "ledger_id": file_identity(ledger).hex(), "directory_id": file_identity(ledger.parent).hex(),
+                 "configuration_fingerprint": scope["configuration_fingerprint"], "intent": "STOP_AFTER_READY"}
+        files[request] = receiver._canonical(setup)
+        return scope, setup, handoff / "source-preparation.json"
 
-    setup = {"schema_id": "L09-SYNTHETIC-COMMISSIONING-PREPARE/1", "volume": 123,
-             "ledger_id": file_id(ledger), "directory_id": file_id(ledger.parent),
-             "configuration_fingerprint": scope["configuration_fingerprint"], "intent": "STOP_AFTER_READY"}
+    scope, setup, slot = reserve_fixture(pending)
+    with pytest.raises((receiver.TreasuryTransportError, RuntimeError)):
+        authority.prepare_station_source_v1(root)
+    assert ledger.stat().st_size == 0 and slot not in files
+    files[slot] = b""
+    slot_mask |= 0x4
+    with pytest.raises((receiver.TreasuryTransportError, RuntimeError)):
+        authority.prepare_station_source_v1(root)
+    assert ledger.stat().st_size == 0 and files[slot] == b""
+    slot_mask = 0x120083
+
+    controller = owner_source_use._create_owner_source_use_controller_v1(root)
+    with monkeypatch.context() as denied:
+        denied.setattr(root, "completion_worker", object())
+        with pytest.raises(ContractValidationError):
+            controller.prepare_treasury_station_source_v1()
+    with monkeypatch.context() as denied:
+        denied.setattr(controller, "_authority", None)
+        with pytest.raises(ContractValidationError):
+            controller.prepare_treasury_station_source_v1()
+    assert ledger.stat().st_size == 0 and files[slot] == b""
+
+    files[path / "pending-station.json"] = receiver._canonical({**json.loads(pending),
+        "source_key": manifest["recipient_key"], "recipient_key": manifest["source_key"]})
+    with pytest.raises(receiver.TreasuryTransportError, match="STATION_REHEARSAL_KEY_MISMATCH"):
+        authority.prepare_station_source_v1(root)
+    files[path / "pending-station.json"] = receiver._canonical({**json.loads(pending),
+        "issued_ns": manifest["issued_ns"] - 2_000_000_000, "expires_ns": manifest["issued_ns"]})
+    with pytest.raises(receiver.TreasuryTransportError, match="STATION_PREPARATION_INVALID"):
+        authority.prepare_station_source_v1(root)
+    files[path / "pending-station.json"] = pending
     for bad in ({"ledger_id": "f" * 32}, {"intent": "PUBLIC"}, {"configuration_fingerprint": "d" * 64}):
         files[request] = receiver._canonical({**setup, **bad})
         with pytest.raises(receiver.TreasuryTransportError):
@@ -853,12 +972,24 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
         assert ledger.stat().st_size == 0
     files[request] = receiver._canonical(setup)
     before = len(held)
-    signed_intent, source_binding = authority.prepare_station_source_v1(root)
+    slot_events.clear()
+    displayed = _run_station_preparation_ui(monkeypatch, root, controller, slot_events)
     assert path / "ssh-identity" not in held[before:] and path / "known_hosts" not in held[before:]
-    assert signed_intent == _signed_station_intent(scope, source_key, "STOP_AFTER_READY")
+    assert slot_events == [(operation, slot) for operation in ("open", "write", "flush", "seek", "read")]
+    signed_intent = _signed_station_intent(scope, source_key, "STOP_AFTER_READY")
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as store:
+        [(binding,)] = store.execute("SELECT signed_text FROM receipt WHERE purpose = 'station_binding'").fetchall()
+    source_binding = receiver.fingerprint_v1(binding)
+    exact = receiver._canonical({"schema_id": "L09-SYNTHETIC-COMMISSIONING-SOURCE-PREPARATION/1",
+        "assignment": scope["assignment"], "configuration_fingerprint": scope["configuration_fingerprint"],
+        "intent": signed_intent.decode("ascii"), "binding_fingerprint": source_binding})
+    assert files[slot] == exact
+    assert source_binding in displayed and receiver.fingerprint_v1(signed_intent) in displayed
+    assert all(value not in displayed for value in (str(slot), json.loads(signed_intent)["signature"], raw_key.hex()))
     assert files[path / "station.json"] == disabled
     with pytest.raises(receiver.TreasuryTransportError, match="STATION_FRESH_STORAGE_REQUIRED"):
         authority.prepare_station_source_v1(root)
+    assert files[slot] == exact
 
     peer_store = directory / "standalone" / "custody" / scope["fixture"] / "rehearsal.sqlite"
     peer_store.parent.mkdir(parents=True, mode=0o700)
@@ -880,6 +1011,83 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
         assert purpose == "station_binding" and receiver.fingerprint_v1(signed) == digest
         assert receiver._verified(signed, "station_rehearsal_ledger", signer.public_key()) == {**scope, "role": role}
     _assert_receiver_preparation(monkeypatch, directory / "receiver-package", disabled, pending, peer_key, peer_binding)
+
+    _, _, uncertain = reserve_fixture(receiver._canonical({**manifest, "fixture": "d" * 64}))
+    files[uncertain] = b""
+    corrupt_readback = True
+    with pytest.raises((receiver.TreasuryTransportError, RuntimeError)):
+        controller.prepare_treasury_station_source_v1()
+    before_retry, exact_retained = ledger.read_bytes(), files[uncertain]
+    assert before_retry and exact_retained
+    corrupt_readback = False
+    with pytest.raises(receiver.TreasuryTransportError, match="STATION_FRESH_STORAGE_REQUIRED"):
+        controller.prepare_treasury_station_source_v1()
+    assert ledger.read_bytes() == before_retry and files[uncertain] == exact_retained
+    assert files[path / "station.json"] == disabled
+
+
+def _run_station_preparation_ui(monkeypatch, root, controller, slot_events):
+    import ctypes
+
+    from src.qtt.service import owner_source_use_windows as native
+
+    window = SimpleNamespace(callback=None, alive=True, text={}, writes=[], controls={}, enabled={})
+
+    def register(pointer):
+        window.callback = pointer._obj.procedure
+        return 1
+
+    def create(*args):
+        parent, control = args[8:10]
+        if parent is None:
+            return 7
+        assert parent == 7
+        window.controls[control] = args[2]
+        return 100 + control
+
+    def update(handle):
+        assert window.enabled[125]
+        for wparam, lparam in ((25, 0), ((1 << 16) | 25, 125), (25, 125)):
+            window.callback(handle, 0x111, wparam, lparam)
+            window.writes.append(sum(event == "write" for event, _ in slot_events))
+        return 1
+
+    def destroy(handle):
+        assert handle == 7 and window.alive
+        window.alive = False
+        window.callback(handle, 2, 0, 0)
+        return 1
+
+    def process_id(handle, pointer):
+        assert handle == 7
+        ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint32)).contents.value = 501
+        return 601
+
+    def display(handle, text):
+        assert not controller._authority._lock._is_owned()
+        window.text[handle] = text
+        return 1
+
+    def enable(handle, on):
+        window.enabled[handle] = on
+        return 1
+
+    def ok(*args):
+        return 1
+
+    user = SimpleNamespace(RegisterClassExW=register, UnregisterClassW=ok, CreateWindowExW=create,
+        IsWindow=lambda handle: handle == 7 and window.alive, DestroyWindow=destroy,
+        GetWindowThreadProcessId=process_id, SetWindowTextW=display, EnableWindow=enable,
+        SendMessageW=ok, SetWindowLongPtrW=ok, SetTimer=ok, ShowWindow=ok, UpdateWindow=update,
+        GetMessageW=lambda *args: 0, KillTimer=ok,
+        PostQuitMessage=ok, DefWindowProcW=ok, MessageBoxW=lambda *args: 6)
+    with monkeypatch.context() as local:
+        local.setattr(root, "window", root.window)
+        local.setattr(native, "_user_table_v1", lambda: user)
+        local.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+        assert native._run_local_window_v1(root, controller) == 0
+    assert "Prepare" in window.controls[25] and window.writes == [0, 0, 1] and not window.alive
+    return "\n".join(window.text.values())
 
 
 def _assert_receiver_preparation(monkeypatch, directory, disabled, pending, peer_key, expected):
@@ -1285,7 +1493,9 @@ def _assert_station_success(station, monkeypatch):
 
 def _assert_grounded_station_restart(station, finished):
     controller, pipe, ledger = station.controller, station.pipe, station.ledger
+    slot = station.restart_slot
     assert not controller.treasury_audit_available_v1()
+    assert not slot.opens and not slot.writes
     source_before = ledger.read_bytes()
     receiver_before = tuple(event for event in pipe.traces() if event[1] == "committed")
     children_before = len(pipe.children)
@@ -1301,6 +1511,10 @@ def _assert_grounded_station_restart(station, finished):
     report = reopened.read_treasury_commissioning_proof_v1()
     assert report["exchange"]["known_exposure"] is True and report["exchange"]["owner_disposition"] == "GROUNDED"
     assert report["restart"]["proof_fingerprint"] == audit["proof_fingerprint"]
+    assert slot.opens == [children_before] and slot.writes == [slot.raw]
+    signed = receiver._verified(slot.raw, "station_commissioning_proof", station.source_key)
+    assert receiver.fingerprint_v1(slot.raw) == audit["proof_fingerprint"]
+    assert signed["report"]["restart"]["dispatch_ref"] == finished.dispatch_ref
     assert reopened.read_treasury_annotation_v1() is None
     assert len(pipe.children) == children_before + 1
     assert ledger.read_bytes() == source_before
@@ -1512,6 +1726,26 @@ def _assert_station_publication_exit_failure(station):
     assert pipe.retained("receiver_result") is not None
     assert controller.read_treasury_annotation_v1() is None
     assert _assert_station_report(station, preview)["exchange"]["known_exposure"] is not True
+    source_before = ledger.read_bytes()
+    receiver_before = tuple(event for event in pipe.traces() if event[1] == "committed")
+    children_before = len(pipe.children)
+    controller.stop_v1()
+    reopened = station.reopen()
+    station.restart_slot.readback_failed = True
+    audit = _run_station_audit(reopened)
+    assert audit["disposition"] == "BLOCKED" and audit["proof_fingerprint"] is None
+    assert audit["dispatch_ref"] is None and reopened.read_treasury_annotation_v1() is None
+    assert reopened.read_treasury_commissioning_proof_v1()["restart"] is None
+    retained = station.restart_slot.raw
+    assert station.restart_slot.writes == [retained]
+    signed = receiver._verified(retained, "station_commissioning_proof", station.source_key)
+    assert signed["report"]["restart"]["dispatch_ref"] == result.dispatch_ref
+    retry = _run_station_audit(reopened)
+    assert retry["disposition"] == "BLOCKED" and retry["proof_fingerprint"] is None
+    assert station.restart_slot.raw == retained and station.restart_slot.writes == [retained]
+    assert len(pipe.children) == children_before + 1
+    assert ledger.read_bytes() == source_before
+    assert tuple(event for event in pipe.traces() if event[1] == "committed") == receiver_before
     _assert_candidate_children_reaped(pipe)
 
 
@@ -2443,6 +2677,7 @@ def _run_station_audit(controller):
 
 def _assert_station_interrupted_return(station, monkeypatch):
     controller, pipe, ledger = station.controller, station.pipe, station.ledger
+    slot = station.restart_slot
     preview = controller.preview_treasury_action_v1()
     handoff = controller._treasury_action.handoff
     send = handoff._send_body_v1
@@ -2472,12 +2707,18 @@ def _assert_station_interrupted_return(station, monkeypatch):
     reopened = station.reopen()
     assert reopened.treasury_audit_available_v1()
     before_audit = len(pipe.children)
+    slot.present = False
+    missing = _run_station_audit(reopened)
+    assert missing["disposition"] == "BLOCKED" and missing["proof_fingerprint"] is None
+    assert not slot.writes and len(pipe.children) == before_audit
+    slot.present = True
 
     def no_commit(*args, **kwargs):
         pytest.fail("reconciliation attempted to change custody")
 
     offer_expiry = json.loads(offer)["facts"]["expires_ns"]
-    audit_issue_ns = offer_expiry + 1
+    assignment_expiry = station.manifest["expires_ns"]
+    audit_issue_ns = max(offer_expiry, assignment_expiry) + 1
     audit_wall_ns = audit_issue_ns
     status = receiver._StationTreasuryHandoffV1._status_v1
 
@@ -2492,9 +2733,17 @@ def _assert_station_interrupted_return(station, monkeypatch):
         audit_only.setattr(station.settings, "receiver_wall_ns", audit_issue_ns)
         _set_receiver_test_wall(audit_only, lambda: audit_wall_ns)
         before_proofs = len(pipe.statuses)
+        with audit_only.context() as stale_proof:
+            stale_proof.setattr(receiver._StationTreasuryHandoffV1, "_status_v1", expire_audit_after_readback)
+            stale_audit = _run_station_audit(reopened)
+            assert stale_audit["disposition"] == "BLOCKED" and stale_audit["proof_fingerprint"] is None
+            assert not slot.writes and not slot.raw
+        stale_expiry = audit_wall_ns
+        audit_wall_ns = audit_issue_ns
         audit = _run_station_audit(reopened)
         audit_handoff = reopened._treasury_audit.handoff
-        signed_restart = audit_handoff._restart_audit
+        signed_restart = slot.raw
+        assert signed_restart == audit_handoff._restart_audit and slot.writes == [signed_restart]
         assert receiver.fingerprint_v1(signed_restart) == audit["proof_fingerprint"]
         restart_witness = receiver._verified(signed_restart, "station_commissioning_proof", station.source_key)
         restart = restart_witness["report"]["restart"]
@@ -2515,19 +2764,21 @@ def _assert_station_interrupted_return(station, monkeypatch):
         proof = receiver._verified(bytes.fromhex(material["proof"]), "synthetic_candidate_status", station.receiver_key)
         assert request["purpose"] == proof["purpose"] == "audit" and request["challenge"] == proof["challenge"]
         assert proof["dispatch"] == restart["dispatch_ref"]
-        audit_only.setattr(receiver._StationTreasuryHandoffV1, "_status_v1", expire_audit_after_readback)
-        stale_audit = _run_station_audit(reopened)
-        assert stale_audit["disposition"] == "BLOCKED" and stale_audit["proof_fingerprint"] is None
+        replay = _run_station_audit(reopened)
+        assert replay["disposition"] == "BLOCKED" and replay["proof_fingerprint"] is None
+        assert slot.raw == signed_restart and slot.writes == [signed_restart]
     assert tuple(audit[key] for key in ("disposition", "dispatch_ref", "last_proved_stage", "delivery")) == (
         "VERIFIED", lost.dispatch_ref, "RECEIVER_RESULT", "RECEIVED",
     )
     assert audit["proof_fingerprint"] and audit["proof_fingerprint"] != failure_audit
+    assert offer_expiry < audit_issue_ns and assignment_expiry < audit_issue_ns
+    assert station.manifest["enabled"] and station.settings.raw == receiver._canonical(station.manifest)
     fresh_audits = {wire: facts for wire, facts in pipe.statuses[before_proofs:]
                     if facts["purpose"] == "audit" and receiver.fingerprint_v1(wire) != failure_audit}
-    first, stale = fresh_audits.values()
+    stale, first = fresh_audits.values()
     assert first["challenge"] != stale["challenge"]
-    assert first["proof_expires_ns"] == stale["proof_expires_ns"] == audit_issue_ns + 1_900_000_000 == audit_wall_ns
-    restarted, stale_child = pipe.children[before_audit:]
+    assert first["proof_expires_ns"] == stale["proof_expires_ns"] == audit_issue_ns + 1_900_000_000 == stale_expiry
+    stale_child, restarted = pipe.children[before_audit:]
     assert len({restarted.pid, stale_child.pid, pipe.children[0].pid}) == 3
     assert all((child.pid, "reread", "receiver_result", pipe.retained("receiver_result")) in pipe.traces()
                for child in (restarted, stale_child))

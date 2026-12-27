@@ -543,6 +543,23 @@ class OwnerSourceUseControllerV1:
                                and self._authority._completion_pending is None)
         self._authority._live_v1()
 
+    def prepare_treasury_station_source_v1(self):
+        """Initialize the pending disabled assignment from the protected owner window."""
+        from .treasury_receiver import fingerprint_v1
+        from .treasury_receiver_authority import prepare_station_source_v1
+
+        authority = self._authority
+        _source_use_require_v1(authority is not None)
+        with authority._lock:
+            self._require_treasury_idle_v1()
+            _source_use_require_v1(self._treasury_action is None or self._treasury_action.disposition != "PREVIEWED")
+            signed_intent, binding = prepare_station_source_v1(self._root)
+            self._require_treasury_idle_v1()
+            intent = json.loads(signed_intent)["facts"]
+            return MappingProxyType({"assignment": intent["assignment"],
+                "configuration_fingerprint": intent["configuration_fingerprint"], "intent": intent["intent"],
+                "intent_fingerprint": fingerprint_v1(signed_intent), "binding_fingerprint": binding})
+
     def preview_treasury_action_v1(self, handoff=None):
         """Freeze the protected station decision or the inactive public preview."""
         from . import treasury_receiver as receiver
@@ -714,15 +731,24 @@ class OwnerSourceUseControllerV1:
         return self.read_treasury_audit_status_v1()
 
     def _run_treasury_audit_v1(self, audit):
+        import time
+
+        from .treasury_receiver_authority import _retain_station_restart_audit_v1
+
         try:
-            audit.handoff.audit_consumed_v1()
-            verified = audit.receipt is not None
-        except BaseException:
-            verified = False
-        with self._authority._lock:
-            if verified and not audit.cancelled.is_set():
+            proof = _retain_station_restart_audit_v1(self._root, audit)
+            with self._authority._lock:
+                _source_use_require_v1(self._treasury_audit is audit and audit.disposition == "RUNNING"
+                                       and not audit.cancelled.is_set() and time.monotonic_ns() < audit.deadline_ns
+                                       and self._root.operation is None and self._root.completion_worker is None
+                                       and self._pending_ref is None)
+                audit.handoff._current_owner_v1()
+                proof.current_v1()
                 audit.disposition = "VERIFIED"
-            else:
+                return
+        except BaseException:
+            with self._authority._lock:
+                audit.handoff._restart_audit = None
                 audit.receipt = None
                 audit.disposition = "BLOCKED"
                 audit.reason = ("TREASURY_ACTION_CANCELLED" if audit.cancelled.is_set()
