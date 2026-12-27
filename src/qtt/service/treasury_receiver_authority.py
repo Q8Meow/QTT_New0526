@@ -255,13 +255,53 @@ def _prepare_source_binding_v1(raw, scope, private, ledger, directory_state, led
     return intent, binding
 
 
+def _retain_station_restart_audit_v1(root, audit):
+    """Use one protected handoff for the existing read-only restart audit."""
+    from .owner_source_use_windows import _station_evidence_handoff_v1
+
+    handoff = audit.handoff
+    reason = "STATION_COMMISSIONING_AUDIT_UNVERIFIED"
+    with (_station_evidence_handoff_v1(root, handoff._scope["fixture"], "restart-audit.json") as retain,
+          handoff._write_custody_v1(), wire._hold_candidate_heads_v1(handoff.source_ledger)):
+        handoff.audit_consumed_v1()
+        with handoff._authority._lock:
+            witness, proof = handoff._restart_audit, handoff._reconciled_proof
+            wire._require(type(witness) is bytes and type(proof) is wire._CandidateStatusV1
+                          and audit.receipt is not None and not audit.cancelled.is_set(), reason)
+            handoff._current_owner_v1()
+            # An enabled assignment remains auditable after its exchange window.
+            dispatch = handoff.require_audit_consumed_v1()
+            source = handoff._peer.signing_key.public_key()
+            offer = wire._read_record(handoff.source_ledger, "source_claim")
+            request = wire._verified(proof.request, "synthetic_candidate_status_request", source)
+            response = wire._verified(proof.wire, "synthetic_candidate_status", handoff._peer.peer_key)
+            wire._exact(request, {"purpose": "audit", "offer": offer.hex(), "challenge": response["challenge"],
+                                  "proof_expires_ns": response["proof_expires_ns"]})
+            wire._exact(response, dict(proof.facts))
+            restart = dict(audit.receipt)
+            evidence = handoff._status_observation_v1(proof)
+            wire._require(restart.pop("proof_fingerprint") == wire.fingerprint_v1(witness)
+                          and restart["dispatch_ref"] == response["dispatch"] == dispatch
+                          and response["purpose"] == "audit" and response["offer_fingerprint"] == wire.fingerprint_v1(offer)
+                          and restart["restart_audit_proof_fingerprint"] == evidence["proof_fingerprint"]
+                          and restart["restart_challenge_fingerprint"] == evidence["challenge_fingerprint"]
+                          and restart["restart_audit_expiry"] == evidence["expiry"], reason)
+            verified = {"report": handoff._proof_report_v1(restart=restart),
+                        "originals": handoff._proof_material_v1(restart_audit=proof)}
+            wire._exact(wire._verified(witness, "station_commissioning_proof", source), verified)
+            proof.current_v1()
+            wire._require(retain(witness) == witness, reason)
+            proof.current_v1()
+    return proof
+
+
 @contextmanager
 def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
     """Read and pin the separate Windows rehearsal enrollment and assignment ledger."""
     from .owner_source_use_windows import (
         _check_acl_v1, _check_principal_v1, _check_public_data_acl_v1, _object_state_v1, _observe_acl_v1,
         _observe_principal_v1, _open_control_object_v1, _open_retained_public_data_object_v1,
-        _read_control_bytes_v1, _require_native_root_v1,
+        _read_control_bytes_v1, _require_native_root_v1, _station_evidence_handoff_v1,
     )
 
     _require_native_root_v1(root)
@@ -290,8 +330,9 @@ def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
 
         raw = read("station.json", wire.FRAME_LIMIT)
         if prepare_disabled:
+            disabled = raw
             pending = read("pending-station.json", wire.FRAME_LIMIT)
-            enabled = wire._pending_station_v1(raw, pending)
+            enabled = wire._pending_station_v1(disabled, pending)
             raw = pending
         else:
             enabled = wire._station_rehearsal_manifest_v1(raw)
@@ -327,7 +368,22 @@ def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
         ledger_handle, ledger_state = _open_retained_public_data_object_v1(
             root, ledger, False, retained, pin_rename=True)
         if prepare_disabled:
-            yield _prepare_source_binding_v1(raw, scope, source_key, ledger, directory_state, ledger_state, intent)
+            wire._require(ledger_state[3] == 0, "STATION_FRESH_STORAGE_REQUIRED")
+            with _station_evidence_handoff_v1(root, scope["fixture"], "source-preparation.json") as retain:
+                signed_intent, binding = _prepare_source_binding_v1(
+                    raw, scope, source_key, ledger, directory_state, ledger_state, intent)
+                with wire._hold_candidate_heads_v1(ledger):
+                    signed_binding = wire._read_record(ledger, "station_binding")
+                    wire._exact(wire._verified(signed_binding, "station_rehearsal_ledger", source),
+                                {**scope, "role": "source"})
+                    wire._require(wire.fingerprint_v1(signed_binding) == binding, "STATION_BINDING_READBACK_FAILED")
+                    handoff = wire._canonical({"schema_id": "L09-SYNTHETIC-COMMISSIONING-SOURCE-PREPARATION/1",
+                        "assignment": scope["assignment"], "configuration_fingerprint": scope["configuration_fingerprint"],
+                        "intent": signed_intent.decode("ascii"), "binding_fingerprint": binding})
+                    wire._pending_station_v1(disabled, raw)
+                    wire._require(retain(handoff) == handoff, "STATION_PREPARATION_HANDOFF_UNVERIFIED")
+                    wire._pending_station_v1(disabled, raw)
+                    yield signed_intent, binding
         else:
             argv.source_custody_identity = (directory_state[:2], ledger_state[:2])
             yield raw, source_key, ledger, argv, intent

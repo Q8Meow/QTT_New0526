@@ -72,6 +72,10 @@ def _native_system_v1():
     k.GetVolumeInformationW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, d, p, p, p, ctypes.c_wchar_p, d]
     k.GetVolumeInformationW.restype = b
     k.ReadFile.argtypes, k.ReadFile.restype = [h, p, d, ctypes.POINTER(d), p], b
+    k.WriteFile.argtypes, k.WriteFile.restype = [h, p, d, ctypes.POINTER(d), p], b
+    k.FlushFileBuffers.argtypes, k.FlushFileBuffers.restype = [h], b
+    offset = ctypes.c_int64
+    k.SetFilePointerEx.argtypes, k.SetFilePointerEx.restype = [h, offset, ctypes.POINTER(offset), d], b
     a.OpenProcessToken.argtypes, a.OpenProcessToken.restype = [h, d, ctypes.POINTER(h)], b
     a.OpenThreadToken.argtypes, a.OpenThreadToken.restype = [h, d, b, ctypes.POINTER(h)], b
     a.GetTokenInformation.argtypes, a.GetTokenInformation.restype = [h, ctypes.c_int32, p, d, ctypes.POINTER(d)], b
@@ -328,12 +332,21 @@ def _observe_acl_v1(api, handle):
 
 
 def _check_acl_v1(acl, sid, directory):
+    _check_protected_acl_v1(acl, sid, directory, 0x1200A9)
+
+
+def _check_station_evidence_acl_v1(acl, sid):
+    # Only the pre-provisioned evidence file grants the owner FILE_WRITE_DATA.
+    _check_protected_acl_v1(acl, sid, False, 0x120083)
+
+
+def _check_protected_acl_v1(acl, sid, directory, owner_access):
     _require(type(acl) is dict and set(acl) == {"owner", "protected", "present", "defaulted", "aces"}
              and acl["owner"] in {"S-1-5-18", "S-1-5-32-544"} and acl["protected"] is True
              and type(acl["present"]) is int and acl["present"] == 1
              and type(acl["defaulted"]) is int and acl["defaulted"] == 0
              and type(acl["aces"]) is tuple and len(acl["aces"]) == 3)
-    expected = {"S-1-5-18": 0x1F01FF, "S-1-5-32-544": 0x1F01FF, sid: 0x1200A9}
+    expected = {"S-1-5-18": 0x1F01FF, "S-1-5-32-544": 0x1F01FF, sid: owner_access}
     _require(len(expected) == 3)
     seen = set()
     for ace in acl["aces"]:
@@ -381,6 +394,76 @@ def _read_control_bytes_v1(api, handle, size, maximum):
     count = ctypes.c_uint32()
     _require(api.kernel.ReadFile(handle, buffer, size + 1, ctypes.byref(count), None) and count.value == size)
     return buffer.raw[:size]
+
+
+@contextmanager
+def _station_evidence_handoff_v1(root, fixture, name):
+    """Write and read back a pre-provisioned, assignment-local evidence file."""
+    from .treasury_receiver import FRAME_LIMIT, _nonce
+
+    limits = {"source-preparation.json": 8192, "restart-audit.json": 4 * FRAME_LIMIT + 8192}
+    _require_native_root_v1(root)
+    _require(_nonce(fixture) and type(name) is str and name in limits)
+    api, sid = root.api, root.sid
+    _require(_check_principal_v1(_observe_principal_v1(api)) == sid)
+    station = root.control_path / "l09-station-rehearsal"
+    directory = station / "handoff" / fixture
+    path = directory / name
+    retained = []
+    try:
+        directories = []
+        for parent in (station, directory.parent, directory):
+            parent_handle, parent_state = _open_control_object_v1(api, parent, True, sid, retained)
+            directories.append((parent, parent_handle, parent_state))
+        text = str(path)
+        _require(path.is_absolute() and len(text) < 32760 and ":" not in text[2:] and not text.startswith("\\"))
+        # OPEN_EXISTING, no sharing, and open the final component without following a reparse point.
+        handle = api.kernel.CreateFileW(text, 0x120083, 0, None, 3, 0x200000, None)
+        _require(handle not in (None, ctypes.c_void_p(-1).value))
+        retained.append(handle)
+        state = _object_state_v1(api, handle, path, False)
+        _require(state[3] == 0)
+
+        def check(expected_size):
+            _require_native_root_v1(root)
+            _require(_check_principal_v1(_observe_principal_v1(api)) == sid)
+            _check_station_evidence_acl_v1(_observe_acl_v1(api, handle), sid)
+            current = _object_state_v1(api, handle, path, False)
+            # A write can set the archive bit.
+            _require(current[:2] == state[:2] and current[4:] == state[4:] and current[3] == expected_size
+                     and (current[2] & ~0x20) == (state[2] & ~0x20))
+
+        attempted = False
+        written = 0
+        check(written)
+
+        def write(raw):
+            nonlocal attempted, written
+            _require(not attempted and type(raw) is bytes and 0 < len(raw) <= limits[name])
+            attempted = True
+            check(written)
+            buffer, count = ctypes.create_string_buffer(raw), ctypes.c_uint32()
+            _require(api.kernel.WriteFile(handle, buffer, len(raw), ctypes.byref(count), None)
+                     and count.value == len(raw) and api.kernel.FlushFileBuffers(handle))
+            position = ctypes.c_int64(-1)
+            _require(api.kernel.SetFilePointerEx(handle, 0, ctypes.byref(position), 0) and position.value == 0)
+            check(len(raw))
+            readback = _read_control_bytes_v1(api, handle, len(raw), limits[name])
+            _require(readback == raw)
+            written = len(raw)
+            return readback
+
+        yield write
+        _require(not attempted or written > 0)
+        check(written)
+        for parent, parent_handle, parent_state in reversed(directories):
+            _check_acl_v1(_observe_acl_v1(api, parent_handle), sid, True)
+            _require(_object_state_v1(api, parent_handle, parent, True) == parent_state)
+    finally:
+        all_closed = True
+        for handle in reversed(retained):
+            all_closed = bool(api.kernel.CloseHandle(handle)) and all_closed
+        _require(all_closed)
 
 
 def _check_interpreter_v1(api, installation):
@@ -1264,7 +1347,8 @@ def _run_local_window_v1(root, controller):
             window.audit_offer = controller.treasury_audit_available_v1()
         audit_enabled = treasury_enabled and window.audit_offer
         for control, enabled in ((10, idle), (11, idle), (12, idle), (16, idle),
-                                 (23, audit_enabled), (24, treasury_enabled)):
+                                 (23, audit_enabled), (24, treasury_enabled),
+                                 (25, treasury_enabled and window.treasury_preview_ref is None)):
             user.EnableWindow(window.controls[control], enabled)
         enabled = idle
         user.EnableWindow(window.controls[12], enabled and controller._pending_ref is not None)
@@ -1433,6 +1517,13 @@ def _run_local_window_v1(root, controller):
             set_text(13, "Rehearsal evidence unavailable" if proof is None else
                      json.dumps(dict(proof), ensure_ascii=True, indent=2))
             enable_inputs()
+        elif control == 25:
+            _require(not busy() and window.treasury_preview_ref is None and controller._authority is not None)
+            if user.MessageBoxW(window.hwnd, "Initialize the protected ledger for the pending disabled Treasury rehearsal assignment?",
+                                "QTT Treasury", 0x24) == 6:
+                prepared = controller.prepare_treasury_station_source_v1()
+                set_text(13, json.dumps(dict(prepared), ensure_ascii=True, indent=2))
+                enable_inputs()
 
     @callback_type
     def procedure(hwnd, message, wparam, lparam):
@@ -1445,7 +1536,7 @@ def _run_local_window_v1(root, controller):
                         set_text(13, "Input changed; prepare and confirm the complete new action.")
                         enable_inputs()
                     return 0
-                if control in (20, 21, 23, 24) and (wparam >> 16 != 0 or lparam != window.controls.get(control)):
+                if control in (20, 21, 23, 24, 25) and (wparam >> 16 != 0 or lparam != window.controls.get(control)):
                     return 0
                 command(control)
                 return 0
@@ -1495,7 +1586,8 @@ def _run_local_window_v1(root, controller):
             (21, "BUTTON", "Confirm Treasury action", 170, 220, 220, 30, 0),
             (23, "BUTTON", "Audit consumed Treasury rehearsal", 400, 220, 275, 30, 0),
             (24, "BUTTON", "Read rehearsal evidence", 685, 220, 230, 30, 0),
-            (13, "EDIT", "Review all displayed source facts, scope, times and financial inputs before confirmation.", 15, 260, 950, 205, 0x003018C4),
+            (25, "BUTTON", "Prepare disabled Treasury rehearsal source", 15, 260, 330, 30, 0),
+            (13, "EDIT", "Review all displayed source facts, scope, times and financial inputs before confirmation.", 15, 300, 950, 165, 0x003018C4),
             (22, "STATIC", "Treasury idle", 15, 470, 950, 105, 0),
             (14, "EDIT", "No observation result.", 15, 580, 950, 135, 0x003018C4),
             (15, "STATIC", "DENIED — no current source-use admission", 15, 725, 950, 60, 0),
