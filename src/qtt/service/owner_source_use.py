@@ -440,6 +440,7 @@ def _create_owner_source_use_controller_v1(root):
     controller._pending_ref = controller._preview = controller._result = None
     controller._display_model = None
     controller._treasury_action = None
+    controller._treasury_audit = None
     controller._source_preparation = None
     controller._enrollment_pending = controller._enrollment_candidate = None
     controller._enrollment_stage = None
@@ -463,6 +464,17 @@ class _TreasuryOwnerActionV1:
     receipt: object = None
     reason: str | None = None
     authentication: _SourceUseAuthenticationV1 | None = None
+
+
+@dataclass(slots=True)
+class _TreasuryOwnerAuditV1:
+    handoff: object = None
+    cancelled: Event = field(default_factory=Event)
+    worker: Thread | None = None
+    deadline_ns: int = 0
+    disposition: str = "BLOCKED"
+    receipt: object = None
+    reason: str | None = None
 
 
 class OwnerSourceUseControllerV1:
@@ -517,6 +529,9 @@ class OwnerSourceUseControllerV1:
 
     def _treasury_busy_v1(self):
         action = self._treasury_action
+        audit = self._treasury_audit
+        if audit is not None and audit.worker is not None and audit.worker.is_alive():
+            return True
         return action is not None and (action.disposition == "AUTHENTICATING" or
                                        action.worker is not None and action.worker.is_alive())
 
@@ -656,6 +671,104 @@ class OwnerSourceUseControllerV1:
         with self._authority._lock:
             return status(self._treasury_action)
 
+    def _require_treasury_audit_handoff_v1(self):
+        from .treasury_receiver import _station_rehearsal_handoff_v1
+
+        handoff = _station_rehearsal_handoff_v1(self)
+        _source_use_require_v1(handoff is not None)
+        handoff.require_audit_consumed_v1()
+        return handoff
+
+    def treasury_audit_available_v1(self):
+        if self._authority is None:
+            return False
+        with self._authority._lock:
+            try:
+                self._require_treasury_idle_v1()
+                self._require_treasury_audit_handoff_v1()
+            except Exception:
+                return False
+            return True
+
+    def start_treasury_audit_v1(self):
+        """Start one read-only audit of the consumed protected assignment."""
+        import time
+
+        from .treasury_receiver import _CANDIDATE_STATUS_NS
+
+        authority = self._authority
+        _source_use_require_v1(authority is not None)
+        with authority._lock:
+            self._require_treasury_idle_v1()
+            deadline = min(authority._deadline, time.monotonic_ns() + _CANDIDATE_STATUS_NS)
+            audit = self._treasury_audit = _TreasuryOwnerAuditV1(deadline_ns=deadline)
+            try:
+                audit.handoff = self._require_treasury_audit_handoff_v1()
+                _source_use_require_v1(time.monotonic_ns() < deadline)
+                audit.worker = Thread(target=self._run_treasury_audit_v1, args=(audit,), name="QTT-treasury-owner-audit")
+                audit.disposition = "RUNNING"
+                audit.worker.start()
+            except Exception:
+                audit.worker = None
+                audit.disposition, audit.reason = "BLOCKED", "STATION_REHEARSAL_AUDIT_UNAVAILABLE"
+        return self.read_treasury_audit_status_v1()
+
+    def _run_treasury_audit_v1(self, audit):
+        try:
+            audit.handoff.audit_consumed_v1()
+            verified = audit.receipt is not None
+        except BaseException:
+            verified = False
+        with self._authority._lock:
+            if verified and not audit.cancelled.is_set():
+                audit.disposition = "VERIFIED"
+            else:
+                audit.receipt = None
+                audit.disposition = "BLOCKED"
+                audit.reason = ("TREASURY_ACTION_CANCELLED" if audit.cancelled.is_set()
+                                else "STATION_REHEARSAL_AUDIT_UNVERIFIED")
+
+    def read_treasury_audit_status_v1(self):
+        def status(audit):
+            receipt = audit.receipt if audit is not None and audit.disposition == "VERIFIED" else {}
+            return MappingProxyType({
+                "disposition": "IDLE" if audit is None else audit.disposition,
+                "reason": None if audit is None else audit.reason,
+                "dispatch_ref": receipt.get("dispatch_ref"),
+                "last_proved_stage": receipt.get("last_proved_stage"),
+                "delivery": receipt.get("delivery"),
+                "proof_fingerprint": receipt.get("proof_fingerprint"),
+            })
+
+        if self._authority is None:
+            return status(None)
+        with self._authority._lock:
+            return status(self._treasury_audit)
+
+    def read_treasury_commissioning_proof_v1(self):
+        """Read the signed metadata witness in the current assignment's custody."""
+        from .treasury_receiver import _StationTreasuryHandoffV1, _station_rehearsal_handoff_v1
+
+        if self._authority is not None:
+            with self._authority._lock:
+                try:
+                    self._require_treasury_idle_v1()
+                    action = self._treasury_action
+                    audit = self._treasury_audit
+                    # A preview of the consumed assignment has no in-memory restart proof.
+                    station = action is not None and type(action.handoff) is _StationTreasuryHandoffV1
+                    if (audit is not None and audit.disposition == "VERIFIED"
+                            and (not station or action.handoff._scope == audit.handoff._scope)):
+                        handoff = audit.handoff
+                    elif station:
+                        handoff = action.handoff
+                    else:
+                        handoff = _station_rehearsal_handoff_v1(self)
+                    if handoff is not None:
+                        return handoff.commissioning_proof_v1()
+                except Exception:
+                    return None
+
     def read_treasury_annotation_v1(self):
         """Read the authorized rehearsal annotation with fresh receiver evidence."""
         from .treasury_receiver import _read_synthetic_owner_annotation_v1
@@ -680,6 +793,9 @@ class OwnerSourceUseControllerV1:
                                        and self._pending_ref is None and self._authority._pending is None
                                        and mono < treasury.deadline_ns)
                 authentication, deadline, reference = treasury.authentication, treasury.deadline_ns, treasury.preview["preview_ref"]
+                treasury.handoff.require_unconsumed_v1(treasury)
+                _start_native_operation_v1(self._root, reference, authentication, deadline)
+                return
             else:
                 pending = self._authority._pending
                 _source_use_require_v1(pending is not None and pending.request_ref == self._pending_ref
@@ -696,7 +812,8 @@ class OwnerSourceUseControllerV1:
                 authentication, action.authentication = action.authentication, None
                 now, mono = authority._live_v1()
                 _source_use_require_v1(self._treasury_action is action and action.disposition == "AUTHENTICATING"
-                                       and authentication is not None and mono < action.deadline_ns)
+                                       and authentication is not None and authentication.operation == "GET"
+                                       and reference == action.preview["preview_ref"] and mono < action.deadline_ns)
             _require_completed_operation_v1(self._root, reference, raw)
             proof = _verify_source_use_response_v1(authentication, raw, verified_at_utc=now)
             with authority._lock:
@@ -707,7 +824,9 @@ class OwnerSourceUseControllerV1:
                 _, mono = authority._live_v1()
                 _source_use_require_v1(self._treasury_action is action and action.disposition == "AUTHENTICATING"
                                        and not action.cancelled.is_set() and mono < action.deadline_ns)
-                action.deadline_ns = action.handoff.confirm_v1(action, proof)
+                action.deadline_ns = min(action.deadline_ns, action.handoff.confirm_v1(action, proof, reference))
+                _, mono = authority._live_v1()
+                _source_use_require_v1(not action.cancelled.is_set() and mono < action.deadline_ns)
                 self._start_treasury_worker_v1(action)
         except Exception:
             with authority._lock:
@@ -829,6 +948,8 @@ class OwnerSourceUseControllerV1:
                 if self._source_preparation is not None:
                     self._source_preparation.set()
                 self._cancel_treasury_v1("TREASURY_ACTION_CANCELLED")
+                if self._treasury_audit is not None:
+                    self._treasury_audit.cancelled.set()
                 self._authority.cancel_pending_v1()
         self._pending_ref = self._preview = self._enrollment_pending = self._enrollment_pending_deadline = None
         _cancel_native_operation_v1(self._root)
@@ -843,6 +964,8 @@ class OwnerSourceUseControllerV1:
                 if self._source_preparation is not None:
                     self._source_preparation.set()
                 self._cancel_treasury_v1("TREASURY_ACTION_STOPPED")
+                if self._treasury_audit is not None:
+                    self._treasury_audit.cancelled.set()
                 self._closed = True
                 self._authority.stop_v1()
         self._pending_ref = self._preview = self._enrollment_pending = self._enrollment_pending_deadline = None

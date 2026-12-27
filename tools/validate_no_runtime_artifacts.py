@@ -1085,7 +1085,7 @@ _TREASURY_NATIVE_AST_V1 = {
     _TREASURY_RECEIVER_AUTHORITY_PATH_V1: {
         "_ssh_argv": "9db4f3fecb15d0b4889753ed1f6ccfd5b46e4fa0e65f8800fd3b82ef68f9b37e",
         "run_public_preflight": "84190cf25dbe5cf96e6a2c022b39bea393dba6e4d4ee9fa41570b35eba3fe402",
-        "_station_rehearsal_custody_v1": "02aafbdc379719c3f8645fd4247e7375486f5dc8a5aabccd5844f91410058366",
+        "_station_rehearsal_custody_v1": "a73181f3f60ddbb90d27ccc8aeeb6a38e42e8686951388505e7a0fb6d9443ed9",
     },
     _TREASURY_RECEIVER_PATH_V1: {
         "_serve_commissioned_receiver": "4432100419d60746d24a99cd454113c5d639724a0df77a8409d89dcd03e832ee",

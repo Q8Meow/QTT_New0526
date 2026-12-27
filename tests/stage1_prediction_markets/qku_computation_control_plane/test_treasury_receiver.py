@@ -176,6 +176,9 @@ def test_public_gateway_blocks_uncommissioned_source_before_any_transport(
         "BLOCKED", "PUBLIC_TREASURY_EXECUTION_NOT_QUALIFIED", None,
     )
     assert controller.read_treasury_annotation_v1() is None
+
+
+def test_station_commissioning_custody_and_scope(monkeypatch, tmp_path):
     with _enrolled_station_rehearsal(monkeypatch, tmp_path / "station", verify_native_custody=True) as station:
         _assert_station_scope_denials(station)
 
@@ -414,6 +417,18 @@ trace('started', sys.argv[3], None)
 
 
 _STATION_CHILD = """
+from cryptography.hazmat.primitives.asymmetric import ec
+
+def deny_outside_fixture(*args, **kwargs):
+    raise AssertionError("station pipe fixture attempted key generation")
+
+def fence_fixture(event, args):
+    if event.startswith('socket.') or event in ('subprocess.Popen', '_winapi.CreateProcess', 'os.system',
+                                                'os.spawn', 'os.exec', 'os.posix_spawn', 'os.startfile'):
+        raise AssertionError("station pipe fixture attempted networking or a subprocess")
+
+sys.addaudithook(fence_fixture)
+wire.Ed25519PrivateKey.generate = ec.generate_private_key = deny_outside_fixture
 directory = Path(STATION_DIRECTORY)
 
 if STATION_WALL_NS is not None:
@@ -585,8 +600,26 @@ def _wait_for_treasury_action(controller):
     return SimpleNamespace(**status)
 
 
+def _station_fixture_signers():
+    # The first two public RFC 8032 Ed25519 test vectors. These identities only
+    # exist in the local pipe fixture and must never qualify an installed role.
+    return tuple(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed)) for seed in (
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+    ))
+
+
+def _signed_station_intent(scope, key, intent, **changes):
+    return receiver._signed("station_commissioning_intent", {
+        "schema_id": "L09-SYNTHETIC-COMMISSIONING-INTENT/1", "role": "source",
+        "assignment": scope["assignment"], "configuration_fingerprint": scope["configuration_fingerprint"],
+        "intent": intent, **changes,
+    }, key)
+
+
 @contextmanager
-def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=False, drop_binding=False):
+def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=False, drop_binding=False,
+                               intent="OBSERVE_SUCCESS"):
     import ctypes
 
     from src.qtt.service import owner_source_use, owner_source_use_windows as native, treasury_receiver_authority
@@ -595,12 +628,21 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
     )
 
     tmp_path.mkdir()
-    private, enrollment = _source_use_synthetic_key()
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    # Load the fixed public RFC 6979 P-256 signing vector for the test-only
+    # WebAuthn response. Keep the shared enrollment builder and real verifier.
+    private = ec.derive_private_key(
+        int("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721", 16), ec.SECP256R1(),
+    )
+    with monkeypatch.context() as fixture_key:
+        fixture_key.setattr(ec, "generate_private_key", lambda curve: private)
+        _, enrollment = _source_use_synthetic_key()
     enrollment = replace(enrollment, enrollment_ref="TEST::L09::ENROLLED_STATION", owner_ref="TEST::L09::OWNER")
-    source_key, receiver_key = (Ed25519PrivateKey.generate() for _ in range(2))
+    source_key, receiver_key = _station_fixture_signers()
     source_pub = source_key.public_key().public_bytes_raw().hex()
     recipient_pub = receiver_key.public_key().public_bytes_raw().hex()
-    fixture = receiver.fingerprint_v1(source_key.public_key().public_bytes_raw())
+    fixture = receiver.fingerprint_v1(receiver._canonical([source_pub, tmp_path.name]))
     station = SimpleNamespace(fixture=fixture, source_pub=source_pub, drop_binding=drop_binding,
                               directory=tmp_path / "qtt-l09-rehearsal-receiver-station")
     source_directory = tmp_path / "l09-station-rehearsal" / "custody" / fixture
@@ -618,6 +660,7 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
                                receiver_wall_ns=None)
     station.settings = settings
     _, scope = receiver._station_rehearsal_manifest_v1(settings.raw)
+    settings.intent = _signed_station_intent(scope, source_key, intent)
     (station.directory / "station.json").write_bytes(settings.raw)
     (station.directory / "recipient.ed25519").write_bytes(receiver_key.private_bytes_raw())
     (station.directory / "recipient.ed25519").chmod(0o600)
@@ -633,12 +676,14 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
     with _synthetic_source_use_root(enrollment=enrollment, private=private) as protected:
         if verify_native_custody:
             with monkeypatch.context() as boundary:
-                _assert_station_native_custody(boundary, protected.root, tmp_path, manifest, source_key)
+                _assert_station_native_custody(boundary, protected.root, tmp_path, manifest, source_key, settings.intent)
         argv_type = treasury_receiver_authority._StationRehearsalArgvV1
         station.argv = argv_type(
             ("test-station-stdio",), protected.root, source_directory.parent.parent,
             (("known_hosts", "a" * 64), ("ssh-identity", "b" * 64)),
+            (123, b"fixture-intent-0"), receiver.fingerprint_v1(settings.intent),
         )
+        station.argv.source_custody_identity = ((123, b"fixture-custody0"), (123, b"fixture-ledger-0"))
         hold_argv = argv_type.hold_v1
         monkeypatch.setattr(argv_type, "hold_v1", lambda argv: nullcontext() if argv is station.argv else hold_argv(argv))
 
@@ -650,7 +695,7 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
                 if settings.raw is None:
                     yield None
                 else:
-                    yield settings.raw, source_key.private_bytes_raw(), source_ledger, station.argv
+                    yield settings.raw, source_key.private_bytes_raw(), source_ledger, station.argv, settings.intent
                 if settings.depth == 1 and settings.outer_exit is not None:
                     settings.outer_exit()
             finally:
@@ -667,7 +712,7 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
                 raw = replace(raw, signature=b"invalid fixture signature")
             return raw, root.sid, root.sid
 
-        def start(preview, controller=protected.controller):
+        def start(preview, controller=protected.controller, *, before_complete=lambda: None):
             status = controller.start_treasury_action_v1(preview["preview_ref"])
             assert status["disposition"] == "AUTHENTICATING"
             assert receiver._read_record(source_ledger, "source_claim") is None
@@ -676,6 +721,7 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
             assert not operation.worker.is_alive()
             reference, raw, error = native._take_native_completion_v1(protected.root)
             assert error is None
+            before_complete()
             return controller.complete_action_v1(reference, raw)
 
         monkeypatch.setattr(treasury_receiver_authority, "_station_rehearsal_custody_v1", station_custody)
@@ -692,11 +738,13 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
         yield SimpleNamespace(controller=protected.controller, start=start, pipe=pipe, settings=settings,
                               manifest=manifest, source_key=source_key.public_key(),
                               receiver_key=receiver_key.public_key(), ledger=source_ledger, scope=scope,
+                              sign_intent=lambda intent, **changes: _signed_station_intent(scope, source_key, intent, **changes),
+                              root=protected.root, argv=station.argv,
                               reopen=lambda: owner_source_use._create_owner_source_use_controller_v1(protected.root))
         assert not recipient_access
 
 
-def _assert_station_native_custody(monkeypatch, root, directory, manifest, source_key):
+def _assert_station_native_custody(monkeypatch, root, directory, manifest, source_key, intent):
     from src.qtt.service import owner_source_use, owner_source_use_windows as native, treasury_receiver_authority as authority
 
     path = directory / "l09-station-rehearsal"
@@ -708,13 +756,15 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
     ledger = path / "custody" / manifest["fixture"] / "rehearsal.sqlite"
     raw_key = source_key.private_bytes_raw()
     files = {path / "station.json": receiver._canonical(manifest), path / "source.ed25519": raw_key,
+             path / "commissioning-intent.json": intent,
              path / "known_hosts": b"synthetic host pin", path / "ssh-identity": b"synthetic login identity"}
     directories = {path, path / "custody", ledger.parent}
     held, closed = [], []
 
     def state(api, handle, member, is_directory):
         assert api is root.api and held[handle - 1] == member and is_directory == (member in directories)
-        return (123, handle.to_bytes(16, "little"), 16 if is_directory else 32,
+        identity = tuple((*files, *directories, ledger)).index(member) + 1
+        return (123, identity.to_bytes(16, "little"), 16 if is_directory else 32,
                 len(files.get(member, b"")), 1, is_directory)
 
     def hold(api, member, is_directory, sid, retained):
@@ -739,8 +789,13 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
     monkeypatch.setattr(authority, "os", SimpleNamespace(
         name="nt", environ={"SystemRoot": str(windows), "WINDIR": str(windows)},
     ))
-    with authority._station_rehearsal_custody_v1(root) as (raw, key, output_ledger, argv):
+    with authority._station_rehearsal_custody_v1(root) as (raw, key, output_ledger, argv, signed_intent):
         assert raw == files[path / "station.json"] and key == raw_key and output_ledger == ledger
+        assert signed_intent == intent
+        assert argv.source_custody_identity == (
+            state(root.api, held.index(ledger.parent) + 1, ledger.parent, True)[:2],
+            state(root.api, held.index(ledger) + 1, ledger, False)[:2],
+        )
         assert argv[:6] == (str(ssh), "-F", "NUL", "-T", "-b", "10.250.0.1")
         assert argv[-4:] == ("-i", str(path / "ssh-identity"), "qtt-l09-rehearsal@bottomA", "qtt-l09-station-rehearsal")
         assert {f"UserKnownHostsFile={path / 'known_hosts'}", "GlobalKnownHostsFile=NUL", "IdentitiesOnly=yes",
@@ -768,6 +823,110 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
     with authority._station_rehearsal_custody_v1(root) as disabled:
         assert disabled is None
     assert held[before:] == [path, path / "station.json"]
+
+    # A second, unused assignment uses custodian-created storage and no transport.
+    pending = receiver._canonical({**manifest, "fixture": "c" * 64})
+    files[path / "pending-station.json"] = pending
+    with pytest.raises(receiver.TreasuryTransportError, match="STATION_PREPARATION_DISABLED_REQUIRED"):
+        authority.prepare_station_source_v1(root)
+    disabled = receiver._canonical({"schema_version": manifest["schema_version"], "enabled": False})
+    files[path / "station.json"] = disabled
+    _, scope = receiver._pending_station_v1(disabled, pending)
+    ledger = path / "custody" / scope["fixture"] / "rehearsal.sqlite"
+    ledger.parent.mkdir(mode=0o700)
+    ledger.touch(mode=0o600)
+    directories.add(ledger.parent)
+    request = path / "pending-intent.json"
+    files[request] = b""
+
+    def file_id(member):
+        index = tuple((*files, *directories, ledger)).index(member) + 1
+        return index.to_bytes(16, "little").hex()
+
+    setup = {"schema_id": "L09-SYNTHETIC-COMMISSIONING-PREPARE/1", "volume": 123,
+             "ledger_id": file_id(ledger), "directory_id": file_id(ledger.parent),
+             "configuration_fingerprint": scope["configuration_fingerprint"], "intent": "STOP_AFTER_READY"}
+    for bad in ({"ledger_id": "f" * 32}, {"intent": "PUBLIC"}, {"configuration_fingerprint": "d" * 64}):
+        files[request] = receiver._canonical({**setup, **bad})
+        with pytest.raises(receiver.TreasuryTransportError):
+            authority.prepare_station_source_v1(root)
+        assert ledger.stat().st_size == 0
+    files[request] = receiver._canonical(setup)
+    before = len(held)
+    signed_intent, source_binding = authority.prepare_station_source_v1(root)
+    assert path / "ssh-identity" not in held[before:] and path / "known_hosts" not in held[before:]
+    assert signed_intent == _signed_station_intent(scope, source_key, "STOP_AFTER_READY")
+    assert files[path / "station.json"] == disabled
+    with pytest.raises(receiver.TreasuryTransportError, match="STATION_FRESH_STORAGE_REQUIRED"):
+        authority.prepare_station_source_v1(root)
+
+    peer_store = directory / "standalone" / "custody" / scope["fixture"] / "rehearsal.sqlite"
+    peer_store.parent.mkdir(parents=True, mode=0o700)
+    peer_store.touch(mode=0o600)
+    _, peer_key = _station_fixture_signers()
+    with pytest.raises(receiver.TreasuryTransportError, match="STATION_REHEARSAL_KEY_MISMATCH"):
+        receiver._initialize_station_binding_v1(peer_store, pending, source_key, "receiver")
+    sidecar = peer_store.with_name("rehearsal.sqlite-wal")
+    sidecar.touch()
+    with pytest.raises(receiver.TreasuryTransportError, match="STATION_FRESH_STORAGE_REQUIRED"):
+        receiver._initialize_station_binding_v1(peer_store, pending, peer_key, "receiver")
+    sidecar.unlink()
+    peer_binding = receiver._initialize_station_binding_v1(peer_store, pending, peer_key, "receiver")
+    for member, role, signer, digest in ((ledger, "source", source_key, source_binding),
+                                         (peer_store, "receiver", peer_key, peer_binding)):
+        with closing(sqlite3.connect(member.as_uri() + "?mode=ro", uri=True)) as store:
+            assert store.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+            [(purpose, signed)] = store.execute("SELECT purpose, signed_text FROM receipt").fetchall()
+        assert purpose == "station_binding" and receiver.fingerprint_v1(signed) == digest
+        assert receiver._verified(signed, "station_rehearsal_ledger", signer.public_key()) == {**scope, "role": role}
+    _assert_receiver_preparation(monkeypatch, directory / "receiver-package", disabled, pending, peer_key, peer_binding)
+
+
+def _assert_receiver_preparation(monkeypatch, directory, disabled, pending, peer_key, expected):
+    """Model Linux ownership on test storage. No packaged path or system identity is opened."""
+    import stat
+
+    (directory / "custody").mkdir(parents=True)
+    (directory / "station.json").write_bytes(disabled)
+    (directory / "pending-station.json").write_bytes(pending)
+    (directory / "recipient.ed25519").write_bytes(peer_key.private_bytes_raw())
+    role = SimpleNamespace(pw_name="qtt-l09-rehearsal")
+    permissions = {"recipient.ed25519": 0o640}
+
+    class PrivatePath(type(directory)):
+        def stat(self, **kwargs):
+            actual = super().stat(**kwargs)
+            mode = permissions.get(self.name, 0o700 if stat.S_ISDIR(actual.st_mode) else 0o600)
+            return SimpleNamespace(st_dev=actual.st_dev, st_ino=actual.st_ino, st_size=actual.st_size,
+                                   st_ctime_ns=actual.st_ctime_ns, st_nlink=actual.st_nlink, st_uid=1001,
+                                   st_mode=stat.S_IFMT(actual.st_mode) | mode)
+
+    def fixture_path(value):
+        if value == "/var/lib/qtt/l09-station-rehearsal":
+            return PrivatePath(directory)
+        assert Path(value).is_relative_to(directory)
+        return PrivatePath(value)
+
+    with monkeypatch.context() as local:
+        local.setattr(receiver, "Path", fixture_path)
+        local.setattr(receiver, "sys", SimpleNamespace(platform="linux"))
+        local.setitem(sys.modules, "pwd", SimpleNamespace(getpwuid=lambda uid: role))
+        local.setattr(receiver, "os", SimpleNamespace(
+            name="posix", uname=lambda: SimpleNamespace(nodename="edgexpert-7aa9"), geteuid=lambda: 1001,
+            environ={}, fstat=os.fstat, path=os.path,
+        ))
+        with pytest.raises(receiver.TreasuryTransportError, match="RECEIPT_STORAGE_NOT_PRIVATE"):
+            receiver.prepare_station_receiver_v1()
+        permissions.clear()
+        role.pw_name = "other"
+        with pytest.raises(receiver.TreasuryTransportError, match="WRONG_STATION_REHEARSAL_RECEIVER"):
+            receiver.prepare_station_receiver_v1()
+        assert not list((directory / "custody").iterdir())
+        role.pw_name = "qtt-l09-rehearsal"
+        assert receiver.prepare_station_receiver_v1() == expected
+        with pytest.raises(FileExistsError):
+            receiver.prepare_station_receiver_v1()
+    assert (directory / "station.json").read_bytes() == disabled
 
 
 def _assert_station_scope_denials(station):
@@ -805,9 +964,74 @@ def _assert_station_scope_denials(station):
         "BLOCKED", "STATION_REHEARSAL_AUTHENTICATION_REJECTED", None,
     )
     assert pipe.read(station.ledger, "source_confirmation") is None
+    assert pipe.read(station.ledger, "source_commissioning_hello") is None
     assert pipe.read(station.ledger, "source_claim") is None
     assert controller.read_treasury_annotation_v1() is None
     assert not pipe.children and not pipe.controls and not pipe.traces()
+
+
+def test_station_commissioning_intent_is_pinned_before_hello(monkeypatch, tmp_path):
+    with _enrolled_station_rehearsal(monkeypatch, tmp_path / "intent") as station:
+        controller, settings, pipe, ledger = station.controller, station.settings, station.pipe, station.ledger
+        original = settings.intent
+        envelope = json.loads(original)
+        bad_signature = ("0" if envelope["signature"][0] != "0" else "1") + envelope["signature"][1:]
+        for invalid in (
+            None, original + b"\n", receiver._canonical({**envelope, "signature": bad_signature}),
+            station.sign_intent("STOP_AFTER_READY", role="receiver"),
+            station.sign_intent("STOP_AFTER_READY", assignment="TEST::OTHER::ASSIGNMENT"),
+            station.sign_intent("STOP_AFTER_READY", configuration_fingerprint="0" * 64),
+            station.sign_intent("UNRECOGNIZED"),
+        ):
+            settings.intent = invalid
+            try:
+                preview = controller.preview_treasury_action_v1()
+            except receiver.TreasuryTransportError:
+                pass
+            else:
+                status = controller.start_treasury_action_v1(preview["preview_ref"])
+                assert status["disposition"] == "BLOCKED" and status["dispatch_ref"] is None
+            assert station.root.operation is None
+        settings.intent = original
+        preview = controller.preview_treasury_action_v1()
+        settings.intent = station.sign_intent("STOP_AFTER_READY")
+        status = controller.start_treasury_action_v1(preview["preview_ref"])
+        assert status["disposition"] == "BLOCKED" and station.root.operation is None
+        settings.intent = original
+        preview = controller.preview_treasury_action_v1()
+
+        def change_during_hello():
+            settings.intent = station.sign_intent("STOP_AFTER_READY")
+
+        assert station.start(preview, before_complete=change_during_hello)["disposition"] == "BLOCKED"
+        assert not pipe.children and not pipe.controls
+        assert all(pipe.read(ledger, name) is None for name in (
+            "source_confirmation", "source_commissioning_hello", "source_claim",
+        ))
+
+
+def test_station_commissioning_hello_readback_failure_consumes_confirmation(monkeypatch, tmp_path):
+    with _enrolled_station_rehearsal(monkeypatch, tmp_path / "hello") as station:
+        controller, pipe, ledger = station.controller, station.pipe, station.ledger
+        write = receiver._record
+
+        def uncertain_hello(path, purpose, value):
+            write(path, purpose, value)
+            if purpose == "source_commissioning_hello":
+                raise OSError("fixture Hello attestation write acknowledged uncertainly")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(receiver, "_record", uncertain_hello)
+            status = station.start(controller.preview_treasury_action_v1())
+        assert status["disposition"] == "BLOCKED" and status["dispatch_ref"] is None
+        assert pipe.read(ledger, "source_confirmation") is not None
+        assert pipe.read(ledger, "source_commissioning_hello") is not None
+        assert pipe.read(ledger, "source_claim") is None
+        assert not pipe.children and not pipe.controls
+        reopened = station.reopen()
+        preview = reopened.preview_treasury_action_v1()
+        status = reopened.start_treasury_action_v1(preview["preview_ref"])
+        assert status["disposition"] == "BLOCKED" and not pipe.children
 
 
 def _set_receiver_test_wall(monkeypatch, time_ns):
@@ -845,7 +1069,7 @@ def _assert_station_status_clock_edge(monkeypatch, directory, offer_left, skew, 
     proof_deadline = min(channel_deadline, mono + 2_000_000_000)
     expected_expiry = issued + min(1_900_000_000, offer_left)
     monkeypatch.setattr(receiver, "time", SimpleNamespace(time_ns=lambda: wall, monotonic_ns=lambda: mono))
-    source, target = (Ed25519PrivateKey.generate() for _ in range(2))
+    source, target = _station_fixture_signers()
     scope = {"assignment": "TEST::L09::STATUS"}
     offer = receiver._signed("synthetic_candidate_offer", {
         **scope, "receiver_nonce": "1" * 64, "dispatch": "2" * 64, "expires_ns": issued + offer_left,
@@ -920,6 +1144,11 @@ def _assert_station_success(station, monkeypatch):
     preview = controller.preview_treasury_action_v1()
     handoff = controller._treasury_action.handoff
     assert preview["mode"] == "STATION_REHEARSAL"
+    assert preview["commissioning_intent"] == "OBSERVE_SUCCESS"
+    assert preview["commissioning_intent_fingerprint"] == receiver.fingerprint_v1(station.settings.intent)
+    assert all(preview["limits"][name] == 0 for name in (
+        "model_calls", "model_loads", "generated_tokens", "external_fees_usd",
+    ))
     assert (preview["assignment"], preview["recipient"]) == (station.scope["assignment"], station.scope["recipient"])
     assert preview["assignment"] != receiver.ASSIGNMENT and preview["recipient"] != receiver.RECIPIENT
     assert not pipe.children and pipe.read(ledger, "source_claim") is None
@@ -934,6 +1163,7 @@ def _assert_station_success(station, monkeypatch):
         return _assert_status_lifetime(monkeypatch, status, channel, offer, purpose, 1_900_000_000)
 
     monkeypatch.setattr(handoff, "_status_v1", status_outside_owner_lock)
+    written = _instrument_station_payload_returns(monkeypatch, handoff)
     station.start(preview)
     finished = _wait_for_treasury_action(controller)
     assert (finished.disposition, finished.last_proved_stage, finished.delivery) == ("GROUNDED", "PUBLISHED", "RECEIVED")
@@ -959,12 +1189,66 @@ def _assert_station_success(station, monkeypatch):
                        for _, facts in proofs)
     signed_result = pipe.retained("receiver_result")
     assert pipe.read(ledger, "source_result") == signed_result
-    assert finished.terminal_ref == receiver.fingerprint_v1(pipe.read(ledger, "source_terminal"))
-    assert pipe.read(ledger, "source_publication_prepared") is not None
+    result_digest = receiver.fingerprint_v1(signed_result)
+    terminal = pipe.read(ledger, "source_terminal")
+    assert finished.terminal_ref == receiver.fingerprint_v1(terminal)
+    terminal_facts = receiver._verified(terminal, "synthetic_candidate_terminal", station.source_key)
+    prepared_facts = receiver._verified(pipe.read(ledger, "source_publication_prepared"),
+                                        "synthetic_candidate_publication_prepared", station.source_key)
+    assert prepared_facts["terminal_fingerprint"] == finished.terminal_ref
+    for facts in (terminal_facts, prepared_facts):
+        assert facts["dispatch"] == finished.dispatch_ref and facts["result_fingerprint"] == result_digest
+        assert facts["claim_fingerprint"] == terminal_facts["claim_fingerprint"]
+    payload = release + b"\n" + receiver.SYNTHETIC_CANDIDATE_REQUEST_V1
+    control_traffic = b"".join(traffic.split(payload, 1))
+    queries = [receiver._verified(frame, "synthetic_candidate_status_request", station.source_key)
+               for frame in control_traffic.splitlines() if b'"kind":"synthetic_candidate_status_request"' in frame]
+    ready_query, release_query = queries
+    assert ready_query["challenge"] != release_query["challenge"]
+    for query in queries:
+        recorded_proof = next(wire for wire, facts in pipe.statuses if facts["purpose"] == query["purpose"])
+        facts = receiver._verified(recorded_proof, "synthetic_candidate_status", station.receiver_key)
+        assert {key: facts[key] for key in ("purpose", "challenge", "proof_expires_ns")} == {
+            key: query[key] for key in ("purpose", "challenge", "proof_expires_ns")
+        }
+        assert facts["offer_fingerprint"] == receiver.fingerprint_v1(offer)
+        assert facts["claim_fingerprint"] == receiver.fingerprint_v1(ready)
+        if query is release_query:
+            assert recorded_proof == pipe.read(ledger, "source_receiver_status")
+            assert facts["result_fingerprint"] == result_digest
+            assert facts["body_fingerprint"] == receiver.fingerprint_v1(pipe.retained("receiver_body"))
+        else:
+            assert facts["body_fingerprint"] is facts["result_fingerprint"] is None
+
+    report = _assert_station_report(station, preview)
+    exchange_proof = report["exchange"]
+    assert exchange_proof["known_exposure"] is True and exchange_proof["visibility_sequence"] > 0
+    for phase, expected in (("release_frame", len(release) + 1),
+                            ("request_body", len(receiver.SYNTHETIC_CANDIDATE_REQUEST_V1))):
+        _assert_station_write_counts(exchange_proof, phase, "complete", written[phase])
+        assert len(written[phase]) > 1 and sum(written[phase]) == expected
+
+    read = receiver._read_record
+    with monkeypatch.context() as broken_readback:
+        def replace_result(path, purpose):
+            return b"mismatched result" if purpose == "source_result" else read(path, purpose)
+
+        broken_readback.setattr(receiver, "_read_record", replace_result)
+        assert controller.read_treasury_commissioning_proof_v1() is None
 
     claim = controller.read_treasury_annotation_v1()
     assert claim is not None and claim.numeric_quote == "7.250"
     assert controller.read_treasury_annotation_v1() == claim
+    for omit in (False, True):
+        with monkeypatch.context() as lost_proof:
+            def replace_witness(path, purpose):
+                if purpose == "source_commissioning_proof":
+                    return None if omit else b"altered witness"
+                return read(path, purpose)
+
+            lost_proof.setattr(receiver, "_read_record", replace_witness)
+            assert controller.read_treasury_commissioning_proof_v1() is None
+            assert controller.read_treasury_annotation_v1() is None
     audits = {facts["challenge"] for _, facts in pipe.statuses if facts["purpose"] == "annotation"}
     assert len(audits) == 2
     first, second = pipe.children[-2:]
@@ -996,6 +1280,216 @@ def _assert_station_success(station, monkeypatch):
         assert controller.read_treasury_annotation_v1() is None
         assert len(expired) == 1
     _assert_candidate_children_reaped(pipe)
+    _assert_grounded_station_restart(station, finished)
+
+
+def _assert_grounded_station_restart(station, finished):
+    controller, pipe, ledger = station.controller, station.pipe, station.ledger
+    assert not controller.treasury_audit_available_v1()
+    source_before = ledger.read_bytes()
+    receiver_before = tuple(event for event in pipe.traces() if event[1] == "committed")
+    children_before = len(pipe.children)
+    controller.stop_v1()
+    reopened = station.reopen()
+    assert reopened.treasury_audit_available_v1()
+    # A new preview must not shadow the audit of the earlier consumed dispatch.
+    assert reopened.preview_treasury_action_v1()["mode"] == "STATION_REHEARSAL"
+    audit = _run_station_audit(reopened)
+    assert tuple(audit[key] for key in ("disposition", "dispatch_ref", "last_proved_stage", "delivery")) == (
+        "VERIFIED", finished.dispatch_ref, "RECEIVER_RESULT", "RECEIVED",
+    )
+    report = reopened.read_treasury_commissioning_proof_v1()
+    assert report["exchange"]["known_exposure"] is True and report["exchange"]["owner_disposition"] == "GROUNDED"
+    assert report["restart"]["proof_fingerprint"] == audit["proof_fingerprint"]
+    assert reopened.read_treasury_annotation_v1() is None
+    assert len(pipe.children) == children_before + 1
+    assert ledger.read_bytes() == source_before
+    assert tuple(event for event in pipe.traces() if event[1] == "committed") == receiver_before
+    _assert_candidate_children_reaped(pipe)
+
+
+def _instrument_station_payload_returns(monkeypatch, handoff, *, fault=None):
+    # Change native return behavior for the classified phases only. Control
+    # traffic and all successful writes still go through the local pipe.
+    write_phase, native_write = handoff._write_v1, os.write
+    active = [None]
+    counts = {name: [] for name in ("release_frame", "request_body")}
+    attempts = dict.fromkeys(counts, 0)
+
+    def track_phase(channel, data, *, phase=None):
+        active[0] = phase
+        try:
+            return write_phase(channel, data, phase=phase)
+        finally:
+            active[0] = None
+
+    def partial_write(fd, data):
+        phase = active[0]
+        if phase is None:
+            return native_write(fd, data)
+        attempts[phase] += 1
+        attempt = attempts[phase]
+        if attempt == 1:
+            raise BlockingIOError
+        if attempt == 2:
+            return 0
+        if attempt == 3:
+            count = native_write(fd, data[: max(1, len(data) // 2)])
+        else:
+            if fault is not None:
+                fault(phase)
+            count = native_write(fd, data)
+        counts[phase].append(count)
+        return count
+
+    monkeypatch.setattr(handoff, "_write_v1", track_phase)
+    monkeypatch.setattr(os, "write", partial_write)
+    return counts
+
+
+def _assert_station_write_counts(exchange, phase, state, expected):
+    counts = exchange[f"{phase}_writes"]
+    assert counts["count_state"] == state and counts["observed_bytes"] == sum(expected)
+    sequences = []
+    for event, count in zip(counts["events"], expected, strict=True):
+        assert event == {"sequence": event["sequence"], "phase": phase, "bytes": count}
+        sequences.append(event["sequence"])
+    assert sequences == sorted(set(sequences))
+
+
+def _assert_station_report(station, preview, *, controller=None):
+    pipe, ledger = station.pipe, station.ledger
+    worker = station.controller._treasury_action.worker
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    controller = station.controller if controller is None else controller
+    report = controller.read_treasury_commissioning_proof_v1()
+    assert report is not None
+    assert report["schema_id"] == "L09-SYNTHETIC-COMMISSIONING-PROOF/1"
+    assert report["specification_id"] == "L09-SYNTHETIC-COMMISSIONING-STEP1/1"
+    signed_witness = pipe.read(ledger, "source_commissioning_proof")
+    assert report["proof_fingerprint"] == receiver.fingerprint_v1(signed_witness)
+    retention = "verified_readback" if controller is station.controller else "historical_readback"
+    assert report["retention_state"] == retention
+    witness = receiver._verified(signed_witness, "station_commissioning_proof", station.source_key)
+    assert witness["report"] == {field: value for field, value in report.items()
+                                 if field not in ("proof_fingerprint", "retention_state")}
+    for name, original in witness["originals"].items():
+        request = receiver._verified(bytes.fromhex(original["request"]), "synthetic_candidate_status_request", station.source_key)
+        proof = receiver._verified(bytes.fromhex(original["proof"]), "synthetic_candidate_status", station.receiver_key)
+        assert request["purpose"] == proof["purpose"] == ("audit" if name == "failure_audit" else name)
+        assert request["challenge"] == proof["challenge"]
+    confirmation = pipe.read(ledger, "source_confirmation")
+    facts = receiver._verified(confirmation, "station_rehearsal_confirmation", station.source_key)
+    assert facts["preview_ref"] == preview["preview_ref"]
+    signed_hello = pipe.read(ledger, "source_commissioning_hello")
+    hello = receiver._verified(signed_hello, "station_commissioning_hello", station.source_key)
+    admission = report["admission"]
+    assert hello["preview_ref"] == admission["preview_ref"] == preview["preview_ref"]
+    assert hello["operation"] == admission["operation"] == "GET"
+    assert hello["completion_ref_fingerprint"] == receiver.fingerprint_v1(preview["preview_ref"].encode("ascii"))
+    assert hello["confirmation_fingerprint"] == admission["confirmation_fingerprint"] == receiver.fingerprint_v1(confirmation)
+    assert hello["intent_fingerprint"] == admission["intent_fingerprint"] == preview["commissioning_intent_fingerprint"]
+    assert admission["assignment_ref"] == preview["assignment"]
+    assert admission["hello_fingerprint"] == receiver.fingerprint_v1(signed_hello)
+    assert {"assertion_fingerprint", "completion_ref_fingerprint"}.isdisjoint(admission)
+    redacted = receiver._canonical(report)
+    for private in (station.manifest["approval_sid"].encode(), receiver.SYNTHETIC_CANDIDATE_REQUEST_V1,
+                    receiver.SYNTHETIC_CANDIDATE_REPLY_V1, facts["assertion_fingerprint"].encode()):
+        assert private not in redacted
+    return report
+
+
+def test_station_commissioning_deliberately_inhibits_after_ready(monkeypatch, tmp_path):
+    with _enrolled_station_rehearsal(monkeypatch, tmp_path / "withhold", intent="STOP_AFTER_READY") as station:
+        controller, pipe, ledger = station.controller, station.pipe, station.ledger
+        preview = controller.preview_treasury_action_v1()
+        assert preview["commissioning_intent"] == "STOP_AFTER_READY"
+        station.start(preview)
+        withheld = _wait_for_treasury_action(controller)
+        assert (withheld.disposition, withheld.reason, withheld.last_proved_stage, withheld.delivery) == (
+            "BLOCKED", "TREASURY_ACTION_CANCELLED", "RECEIVER_READY", "NOT_ATTEMPTED",
+        )
+        _assert_station_no_release(station, withheld, proved_ready=True)
+        assert pipe.retained("receiver_response") is None
+        ready = pipe.retained("receiver_claim")
+        assert pipe.read(ledger, "source_ready") == ready
+        assert receiver._verified(ready, "synthetic_candidate_ready", station.receiver_key)["dispatch"] == withheld.dispatch_ref
+        record = pipe.read(ledger, "source_withheld")
+        denial = receiver._verified(record, "synthetic_candidate_withheld", station.source_key)
+        assert denial["dispatch"] == withheld.dispatch_ref and denial["reason"] == withheld.reason
+        report = _assert_station_report(station, preview)
+        exchange = report["exchange"]
+        assert 0 < exchange["ready_verified_sequence"] < exchange["controlled_stop_sequence"]
+        assert exchange["controlled_stop_state"] == "applied" and exchange["cleanup_state"] == "complete"
+        assert exchange["source_release_state"] == "absent"
+        assert exchange["receiver_body_state"] == exchange["receiver_result_state"] == "absent"
+        assert exchange["known_exposure"] is False
+        for phase in ("release_frame", "request_body"):
+            _assert_station_write_counts(exchange, phase, "complete", [])
+
+        read = receiver._read_record
+
+        def tampered_witness(path, purpose):
+            wire = read(path, purpose)
+            if purpose != "source_commissioning_proof":
+                return wire
+            envelope = json.loads(wire)
+            return receiver._canonical({**envelope, "facts": {**envelope["facts"], "exchange": {}}})
+
+        monkeypatch.setattr(receiver, "_read_record", tampered_witness)
+        assert controller.read_treasury_commissioning_proof_v1() is None
+
+
+@pytest.mark.parametrize("failure", ["native_return", "custody_exit", "recorder_loss"])
+def test_station_commissioning_write_evidence_preserves_prefix(monkeypatch, tmp_path, failure):
+    with _enrolled_station_rehearsal(monkeypatch, tmp_path / failure) as station:
+        controller, pipe, ledger = station.controller, station.pipe, station.ledger
+        preview = controller.preview_treasury_action_v1()
+        handoff = controller._treasury_action.handoff
+
+        def uncertain_native_return(phase):
+            assert phase == "release_frame"
+            raise OSError("fixture native write return unavailable")
+
+        written = _instrument_station_payload_returns(
+            monkeypatch, handoff, fault=uncertain_native_return if failure == "native_return" else None,
+        )
+        if failure == "recorder_loss":
+            returned = handoff._payload_observer.returned
+
+            def lose_successful_return(phase, count, pending):
+                if count > 0:
+                    raise OSError("fixture observer failed before retaining a positive write")
+                return returned(phase, count, pending)
+
+            monkeypatch.setattr(handoff._payload_observer, "returned", lose_successful_return)
+        if failure == "custody_exit":
+            def fail_at_custody_exit():
+                if written["release_frame"]:
+                    station.settings.outer_exit = None
+                    raise OSError("fixture custody exit failed after positive write")
+
+            station.settings.outer_exit = fail_at_custody_exit
+        station.start(preview)
+        finished = _wait_for_treasury_action(controller)
+        assert finished.disposition in {"BLOCKED", "FAIL"}
+        assert pipe.read(ledger, "source_release") is not None
+        assert pipe.retained("receiver_body") is None and pipe.retained("receiver_result") is None
+        assert controller.read_treasury_annotation_v1() is None
+        report = _assert_station_report(station, preview)
+        exchange = report["exchange"]
+        assert len(written["release_frame"]) == 1 and written["release_frame"][0] > 0
+        if failure == "recorder_loss":
+            _assert_station_write_counts(exchange, "release_frame", "unknown", [])
+        elif failure == "native_return":
+            _assert_station_write_counts(exchange, "release_frame", "unknown", written["release_frame"])
+        else:
+            assert exchange["release_frame_writes"]["observed_bytes"] == sum(written["release_frame"])
+            assert exchange["cleanup_state"] == "unknown"
+        assert exchange["request_body_writes"]["observed_bytes"] == 0
+        assert exchange["known_exposure"] is not True
+        _assert_candidate_children_reaped(pipe)
 
 
 def _assert_station_publication_exit_failure(station):
@@ -1009,14 +1503,67 @@ def _assert_station_publication_exit_failure(station):
             raise OSError("fixture custody close failed")
 
     station.settings.outer_exit = fail_after_durable_preparation
-    station.start(controller.preview_treasury_action_v1())
+    preview = controller.preview_treasury_action_v1()
+    station.start(preview)
     result = _wait_for_treasury_action(controller)
     assert observed == ["RUNNING"]
     assert result.disposition in {"BLOCKED", "FAIL"} and result.terminal_ref
     assert pipe.read(ledger, "source_publication_prepared") is not None
     assert pipe.retained("receiver_result") is not None
     assert controller.read_treasury_annotation_v1() is None
+    assert _assert_station_report(station, preview)["exchange"]["known_exposure"] is not True
     _assert_candidate_children_reaped(pipe)
+
+
+@pytest.mark.parametrize("observed_exposure", [False, True])
+def test_station_commissioning_visibility_failure_is_retained(monkeypatch, tmp_path, observed_exposure):
+    with _enrolled_station_rehearsal(monkeypatch, tmp_path / "visibility") as station:
+        controller, pipe, ledger = station.controller, station.pipe, station.ledger
+        preview = controller.preview_treasury_action_v1()
+        handoff = controller._treasury_action.handoff
+        if observed_exposure:
+            publish = receiver.SyntheticTreasuryHandoffV1._make_visible_v1
+
+            def expose_then_fail(actual, receipt):
+                assert actual is handoff and handoff._authority._lock._is_owned()
+                publish(actual, receipt)
+                assert actual._owner_action.receipt is receipt
+                raise OSError("fixture failure after receipt assignment")
+
+            monkeypatch.setattr(receiver.SyntheticTreasuryHandoffV1, "_make_visible_v1", expose_then_fail)
+        else:
+            publish = handoff._publish_station_visibility_v1
+
+            def lose_write_events(receipt):
+                observer = handoff._payload_observer
+                with monkeypatch.context() as lost_phases:
+                    lost_phases.setattr(observer, "phases", {})
+                    assert not observer.fully_written()
+                release = observer.phases["release_frame"]
+                events = release["events"]
+                assert release["observed_bytes"] == observer.expected["release_frame"] > 0
+                assert sum(event["bytes"] for event in events) == release["observed_bytes"]
+                release["events"] = []
+                try:
+                    return publish(receipt)
+                finally:
+                    release["events"] = events
+
+            monkeypatch.setattr(handoff, "_publish_station_visibility_v1", lose_write_events)
+
+        station.start(preview)
+        finished = _wait_for_treasury_action(controller)
+        assert finished.disposition == "BLOCKED" and finished.delivery == "RECEIVED"
+        if not observed_exposure:
+            assert finished.reason == "STATION_COMMISSIONING_PROOF_UNVERIFIED"
+        assert pipe.read(ledger, "source_publication_prepared") is not None
+        assert controller.read_treasury_annotation_v1() is None
+        proof = _assert_station_report(station, preview)["exchange"]
+        assert proof["known_exposure"] is observed_exposure
+        assert proof["visibility_state"] == ("present" if observed_exposure else "absent")
+        assert (proof["visibility_sequence"] is not None) is observed_exposure
+        assert station.reopen().read_treasury_annotation_v1() is None
+        _assert_candidate_children_reaped(pipe)
 
 
 def _assert_station_stale_release(station, monkeypatch):
@@ -1048,7 +1595,7 @@ def _assert_station_stale_release(station, monkeypatch):
     _assert_candidate_children_reaped(pipe)
 
 
-def test_synthetic_handoff_accepts_only_the_signed_grounded_fixture(synthetic_handoff_controller, monkeypatch, tmp_path):
+def test_station_commissioning_signed_grounded_fixture(monkeypatch, tmp_path):
     _assert_station_status_clock_edges(monkeypatch, tmp_path)
     with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station") as station:
         _assert_station_success(station, patch)
@@ -1056,6 +1603,9 @@ def test_synthetic_handoff_accepts_only_the_signed_grounded_fixture(synthetic_ha
         _assert_station_publication_exit_failure(station)
     with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station-stale-release") as station:
         _assert_station_stale_release(station, patch)
+
+
+def test_synthetic_handoff_accepts_only_the_signed_grounded_fixture(synthetic_handoff_controller, monkeypatch, tmp_path):
     controller = synthetic_handoff_controller
     attempts = _guard_candidate_recipient_files(monkeypatch)
     pipe = _observe_candidate_pipe(monkeypatch, tmp_path)
@@ -1540,12 +2090,14 @@ def test_synthetic_handoff_withdrawal_after_ready_sends_no_body(monkeypatch, tmp
                 withheld.dispatch_ref, "NOT_ATTEMPTED", None,
             )
 
-    for event in ("withdrawal", "stop", "expiry", "receiver-binding", "stale-ready"):
-        directory = tmp_path / f"station-{event}"
-        with (monkeypatch.context() as patch, _enrolled_station_rehearsal(
-            patch, directory, drop_binding=event == "receiver-binding",
-        ) as station):
-            _assert_station_zero_release(station, patch, event)
+
+@pytest.mark.parametrize("event", ["withdrawal", "stop", "expiry", "receiver-binding", "stale-ready"])
+def test_station_commissioning_other_stops_cannot_release(monkeypatch, tmp_path, event):
+    with _enrolled_station_rehearsal(
+        monkeypatch, tmp_path / f"station-{event}", drop_binding=event == "receiver-binding",
+        intent="STOP_AFTER_READY" if event == "stop" else "OBSERVE_SUCCESS",
+    ) as station:
+        _assert_station_zero_release(station, monkeypatch, event)
 
 
 def _assert_station_zero_release(station, monkeypatch, event):
@@ -1601,6 +2153,9 @@ def _assert_station_zero_release(station, monkeypatch, event):
     if event == "stale-ready":
         assert withheld.reason == "CANDIDATE_STATUS_STALE"
     _assert_station_no_release(station, withheld, proved_ready=True)
+    if event == "stop":
+        exchange = _assert_station_report(station, preview, controller=station.reopen())["exchange"]
+        assert exchange["controlled_stop_state"] == "unproved" and exchange["controlled_stop_sequence"] is None
 
 
 def _assert_station_no_release(station, withheld, *, proved_ready):
@@ -1804,11 +2359,14 @@ def test_synthetic_handoff_interrupted_claim_never_sends_offer(
         assert pipe.retained("receiver_body") is None
 
 
+def test_station_commissioning_restart_audit(monkeypatch, tmp_path):
+    with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station") as station:
+        _assert_station_interrupted_return(station, patch)
+
+
 def test_synthetic_handoff_uncertain_return_cannot_replay_after_child_restart(
     synthetic_handoff_controller, monkeypatch, tmp_path,
 ):
-    with monkeypatch.context() as patch, _enrolled_station_rehearsal(patch, tmp_path / "station") as station:
-        _assert_station_interrupted_return(station, patch)
     controller = synthetic_handoff_controller
     attempts = _guard_candidate_recipient_files(monkeypatch)
     pipe = _observe_candidate_pipe(monkeypatch, tmp_path)
@@ -1873,6 +2431,16 @@ def test_synthetic_handoff_uncertain_return_cannot_replay_after_child_restart(
     _assert_candidate_children_reaped(pipe)
 
 
+def _run_station_audit(controller):
+    started = controller.start_treasury_audit_v1()
+    worker = controller._treasury_audit.worker
+    assert worker is not None
+    worker.join(4)
+    assert not worker.is_alive()
+    assert started["disposition"] in {"RUNNING", "VERIFIED", "BLOCKED"}
+    return controller.read_treasury_audit_status_v1()
+
+
 def _assert_station_interrupted_return(station, monkeypatch):
     controller, pipe, ledger = station.controller, station.pipe, station.ledger
     preview = controller.preview_treasury_action_v1()
@@ -1894,10 +2462,15 @@ def _assert_station_interrupted_return(station, monkeypatch):
     assert controller.read_treasury_annotation_v1() is None
     assert all(pipe.retained(purpose) for purpose in ("receiver_claim", "receiver_body", "receiver_result"))
     offer = pipe.read(ledger, "source_claim")
+    original_proof = _assert_station_report(station, preview)
+    failure_audit = original_proof["exchange"]["failure_audit_proof_fingerprint"]
+    assert failure_audit and original_proof["restart"] is None
     before_restart = tuple(event for event in pipe.traces() if event[1] == "committed")
+    source_before_restart = ledger.read_bytes()
+    assert not controller.treasury_audit_available_v1()
     controller.stop_v1()
     reopened = station.reopen()
-    reopened_handoff = receiver._station_rehearsal_handoff_v1(reopened)
+    assert reopened.treasury_audit_available_v1()
     before_audit = len(pipe.children)
 
     def no_commit(*args, **kwargs):
@@ -1906,11 +2479,11 @@ def _assert_station_interrupted_return(station, monkeypatch):
     offer_expiry = json.loads(offer)["facts"]["expires_ns"]
     audit_issue_ns = offer_expiry + 1
     audit_wall_ns = audit_issue_ns
-    status = reopened_handoff._status_v1
+    status = receiver._StationTreasuryHandoffV1._status_v1
 
-    def expire_audit_after_readback(channel, raw_offer, purpose):
+    def expire_audit_after_readback(handoff, channel, raw_offer, purpose):
         nonlocal audit_wall_ns
-        proof = status(channel, raw_offer, purpose)
+        proof = status(handoff, channel, raw_offer, purpose)
         audit_wall_ns = proof.facts["proof_expires_ns"]
         return proof
 
@@ -1919,11 +2492,39 @@ def _assert_station_interrupted_return(station, monkeypatch):
         audit_only.setattr(station.settings, "receiver_wall_ns", audit_issue_ns)
         _set_receiver_test_wall(audit_only, lambda: audit_wall_ns)
         before_proofs = len(pipe.statuses)
-        audit = reopened_handoff._reconcile_v1()
-        audit_only.setattr(reopened_handoff, "_status_v1", expire_audit_after_readback)
-        assert reopened_handoff._reconcile_v1() is None
-    assert dict(audit) == {"dispatch_ref": lost.dispatch_ref, "last_proved_stage": "RECEIVER_RESULT", "delivery": "RECEIVED"}
-    first, stale = (facts for _, facts in pipe.statuses[before_proofs:] if facts["purpose"] == "audit")
+        audit = _run_station_audit(reopened)
+        audit_handoff = reopened._treasury_audit.handoff
+        signed_restart = audit_handoff._restart_audit
+        assert receiver.fingerprint_v1(signed_restart) == audit["proof_fingerprint"]
+        restart_witness = receiver._verified(signed_restart, "station_commissioning_proof", station.source_key)
+        restart = restart_witness["report"]["restart"]
+        assert restart_witness["report"]["exchange"] is None
+        owner_report = reopened.read_treasury_commissioning_proof_v1()
+        assert owner_report["exchange"] == original_proof["exchange"]
+        assert owner_report["proof_fingerprint"] == original_proof["proof_fingerprint"]
+        assert owner_report["restart"] == {**restart, "proof_fingerprint": audit["proof_fingerprint"]}
+        assert restart["restart_scope_match"] and restart["source_custody_unchanged"]
+        assert restart["cleanup_state"] == "complete" and restart["redispatch_state"] == "not_attempted"
+        assert restart["recovered_annotation_state"] == "absent"
+        assert restart["dispatch_ref"] == lost.dispatch_ref
+        assert restart["restart_audit_proof_fingerprint"] != failure_audit
+        assert restart["restart_challenge_fingerprint"] != original_proof["exchange"]["failure_audit_challenge_fingerprint"]
+        material = restart_witness["originals"]["restart_audit"]
+        request = receiver._verified(bytes.fromhex(material["request"]),
+                                     "synthetic_candidate_status_request", station.source_key)
+        proof = receiver._verified(bytes.fromhex(material["proof"]), "synthetic_candidate_status", station.receiver_key)
+        assert request["purpose"] == proof["purpose"] == "audit" and request["challenge"] == proof["challenge"]
+        assert proof["dispatch"] == restart["dispatch_ref"]
+        audit_only.setattr(receiver._StationTreasuryHandoffV1, "_status_v1", expire_audit_after_readback)
+        stale_audit = _run_station_audit(reopened)
+        assert stale_audit["disposition"] == "BLOCKED" and stale_audit["proof_fingerprint"] is None
+    assert tuple(audit[key] for key in ("disposition", "dispatch_ref", "last_proved_stage", "delivery")) == (
+        "VERIFIED", lost.dispatch_ref, "RECEIVER_RESULT", "RECEIVED",
+    )
+    assert audit["proof_fingerprint"] and audit["proof_fingerprint"] != failure_audit
+    fresh_audits = {wire: facts for wire, facts in pipe.statuses[before_proofs:]
+                    if facts["purpose"] == "audit" and receiver.fingerprint_v1(wire) != failure_audit}
+    first, stale = fresh_audits.values()
     assert first["challenge"] != stale["challenge"]
     assert first["proof_expires_ns"] == stale["proof_expires_ns"] == audit_issue_ns + 1_900_000_000 == audit_wall_ns
     restarted, stale_child = pipe.children[before_audit:]
@@ -1939,9 +2540,22 @@ def _assert_station_interrupted_return(station, monkeypatch):
         retry = reopened.start_treasury_action_v1(preview["preview_ref"])
         assert retry["disposition"] == "BLOCKED" and retry["dispatch_ref"] is None
     assert len(pipe.children) == before_retry
+    with monkeypatch.context() as replaced_custody:
+        directory_identity, _ = station.argv.source_custody_identity
+        replaced_custody.setattr(station.argv, "source_custody_identity", (directory_identity, (123, b"changed-ledger-0")))
+        replaced = station.reopen()
+        assert not replaced.treasury_audit_available_v1()
+        assert replaced.start_treasury_audit_v1()["disposition"] == "BLOCKED"
+        assert replaced.read_treasury_commissioning_proof_v1() is None
+        assert len(pipe.children) == before_retry
+    station.settings.raw = None
+    unavailable = reopened.start_treasury_audit_v1()
+    assert unavailable["disposition"] == "BLOCKED" and unavailable["proof_fingerprint"] is None
+    assert len(pipe.children) == before_retry
     assert reopened.read_treasury_annotation_v1() is None
     assert tuple(event for event in pipe.traces() if event[1] == "committed") == before_restart
     assert pipe.read(ledger, "source_claim") == offer
+    assert ledger.read_bytes() == source_before_restart
     assert all(pipe.read(ledger, purpose) is None for purpose in (
         "source_result", "source_terminal", "source_publication_prepared",
     ))

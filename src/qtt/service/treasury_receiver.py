@@ -871,6 +871,7 @@ class _CandidateStatusV1:
     wire: bytes
     facts: MappingProxyType
     deadline_ns: int
+    request: bytes
 
     def current_v1(self):
         _candidate_status_current_v1(self.facts["proof_expires_ns"])
@@ -892,6 +893,8 @@ class SyntheticTreasuryHandoffV1:
     """Disposable, signed fixture for the original controller and a real local child."""
 
     _signed_status_lifetime_ns = _CANDIDATE_STATUS_NS
+    _payload_observer = None
+    _observes_payload = False
 
     def __init__(self, controller, *, supplied_response=SYNTHETIC_CANDIDATE_REPLY_V1,
                  reply_byte_limit=_CANDIDATE_REPLY_MAX):
@@ -1100,11 +1103,19 @@ class SyntheticTreasuryHandoffV1:
             _require(_read_record(self.source_ledger, "source_ready") == ready, "CANDIDATE_CLAIM_READBACK_FAILED")
             self._current_transaction_v1(channel.deadline_ns)
             proof.current_v1()
+            self._before_release_v1(channel, proof, frame)
             _record(self.source_ledger, "source_release", frame)
             channel.ready, channel.release = proof, frame
-        self._write_v1(channel, frame + b"\n")
-        self._write_v1(channel, SYNTHETIC_CANDIDATE_REQUEST_V1)
+        if self._observes_payload:
+            self._write_v1(channel, frame + b"\n", phase="release_frame")
+            self._write_v1(channel, SYNTHETIC_CANDIDATE_REQUEST_V1, phase="request_body")
+        else:
+            self._write_v1(channel, frame + b"\n")
+            self._write_v1(channel, SYNTHETIC_CANDIDATE_REQUEST_V1)
         self._send_supplied_fixture_v1(channel)
+
+    def _before_release_v1(self, channel, proof, frame):
+        pass
 
     def _send_supplied_fixture_v1(self, channel):
         self._write_v1(channel, self._response)
@@ -1135,7 +1146,7 @@ class SyntheticTreasuryHandoffV1:
         _require(all(value is None or _nonce(value) for value in (claim, body, result))
                  and (body is None or claim is not None) and (result is None or body is not None),
                  "CANDIDATE_CUSTODY_READBACK_MISMATCH")
-        proof = _CandidateStatusV1(wire, MappingProxyType(facts), proof_deadline)
+        proof = _CandidateStatusV1(wire, MappingProxyType(facts), proof_deadline, signed)
         proof.current_v1()
         return proof
 
@@ -1186,10 +1197,12 @@ class SyntheticTreasuryHandoffV1:
                     stage = "RECEIVER_BODY" if proof.facts["result_fingerprint"] is None else "RECEIVER_RESULT"
                 delivery = ("NOT_ATTEMPTED" if attempted is None else
                             "UNKNOWN" if proof.facts["body_fingerprint"] is None else "RECEIVED")
-                return MappingProxyType({"dispatch_ref": facts["dispatch"], "last_proved_stage": stage,
-                                         "delivery": delivery})
+                return self._audit_result_v1(proof, facts["dispatch"], stage, delivery)
         except (OSError, sqlite3.Error, TreasuryTransportError, subprocess.TimeoutExpired):
             return None
+
+    def _audit_result_v1(self, proof, dispatch, stage, delivery):
+        return MappingProxyType({"dispatch_ref": dispatch, "last_proved_stage": stage, "delivery": delivery})
 
     def _remaining_v1(self, limit_ns):
         authority_now, authority_mono = self._authority._live_v1()
@@ -1211,7 +1224,11 @@ class SyntheticTreasuryHandoffV1:
             _require(time.time_ns() < self._offer_expires_ns, "CANDIDATE_TIMEOUT")
         return number
 
-    def _write_v1(self, channel, data):
+    def _write_v1(self, channel, data, *, phase=None):
+        observer = self._payload_observer if phase is not None else None
+        _require(phase is None or type(observer) is _CommissioningPayloadWitnessV1,
+                 "STATION_COMMISSIONING_OBSERVER_UNVERIFIED")
+
         def write(pending):
             with self._authority._lock, self._write_custody_v1(), _hold_candidate_heads_v1(self.source_ledger):
                 self._read_claims_v1(channel)
@@ -1222,13 +1239,29 @@ class SyntheticTreasuryHandoffV1:
                 self._current_transaction_v1(channel.deadline_ns)
                 if channel.ready is not None:
                     channel.ready.current_v1()
-                    self._release_write_begin_v1()
-                return os.write(channel.process.stdin.fileno(), pending)
+                descriptor = channel.process.stdin.fileno()
+                if observer is None:
+                    return os.write(descriptor, pending)
+                try:
+                    try:
+                        count = os.write(descriptor, pending)
+                    except BlockingIOError:
+                        return 0
+                    observer.returned(phase, count, len(pending))
+                except BaseException:
+                    observer.uncertain(phase)
+                    raise
+                return count
 
-        _write_candidate_pipe_v1(channel, data, write)
-
-    def _release_write_begin_v1(self):
-        pass
+        if observer is None:
+            _write_candidate_pipe_v1(channel, data, write)
+        else:
+            observer.begin(phase, len(data))
+            try:
+                _write_candidate_pipe_v1(channel, data, write)
+                observer.finish(phase)
+            finally:
+                observer.finish_invocation(phase)
 
     def _interrupted_claim_v1(self, offer, frame):
         try:
@@ -1354,6 +1387,12 @@ class SyntheticTreasuryHandoffV1:
     def _write_custody_v1(self):
         return nullcontext()
 
+    def _close_exchange_v1(self, channel):
+        channel.close()
+
+    def _require_release_status_v1(self, ready, proof):
+        pass
+
     def _run_v1(self):
         from decimal import Decimal
         from ..stage1_prediction_markets.qku_computation_control_plane import llm_gateway as gateway
@@ -1419,10 +1458,11 @@ class SyntheticTreasuryHandoffV1:
                      and proof.facts["body_fingerprint"] is not None
                      and proof.facts["result_fingerprint"] == fingerprint_v1(raw_result),
                      "RECIPIENT_RESULT_READBACK_FAILED")
+            self._require_release_status_v1(channel.ready, proof)
             stage, delivery = "RECEIVER_RESULT", "RECEIVED"
             returning, channel = channel, None
             try:
-                returning.close()
+                self._close_exchange_v1(returning)
             except (OSError, TreasuryTransportError, subprocess.TimeoutExpired) as exc:
                 raise TreasuryTransportError("SYNTHETIC_CLEANUP_UNVERIFIED") from exc
             with self._authority._lock, self._write_custody_v1():
@@ -1467,7 +1507,7 @@ class SyntheticTreasuryHandoffV1:
                                                      "STATION_REHEARSAL_SOURCE_NOT_CURRENT"}
             if channel is not None:
                 try:
-                    channel.close()
+                    self._close_exchange_v1(channel)
                 except (OSError, TreasuryTransportError, subprocess.TimeoutExpired):
                     reason = "SYNTHETIC_CLEANUP_UNVERIFIED"
                 channel = None
@@ -1490,7 +1530,7 @@ class SyntheticTreasuryHandoffV1:
                                                        last_proved_stage=stage, delivery=delivery)
         finally:
             if channel is not None:
-                channel.close()
+                self._close_exchange_v1(channel)
 
     def _withholding_unavailable_v1(self, reason, delivery):
         return "SYNTHETIC_WITHHOLDING_CUSTODY_UNVERIFIED", "UNKNOWN"
@@ -1559,8 +1599,13 @@ def _read_synthetic_owner_annotation_v1(controller):
             if action is None or action.disposition != "GROUNDED":
                 return None
             handoff, receipt = action.handoff, action.receipt
+            if type(handoff) is _StationTreasuryHandoffV1:
+                handoff._annotation_attempted = True
+                handoff._annotation_proof = None
             handoff._current_transaction_v1(action.deadline_ns)
             with _hold_candidate_heads_v1(handoff.source_ledger):
+                if type(handoff) is _StationTreasuryHandoffV1:
+                    handoff._require_annotation_history_v1(receipt)
                 offer, retained = handoff._read_prepared_release_v1(receipt.dispatch_ref, receipt.terminal_ref, receipt.claim)
         proof = handoff._control_status_v1(offer, "annotation", action.deadline_ns)
         with authority._lock, _hold_candidate_heads_v1(handoff.source_ledger):
@@ -1572,6 +1617,8 @@ def _read_synthetic_owner_annotation_v1(controller):
                      "result_fingerprint")), "RECIPIENT_RESULT_READBACK_FAILED")
             handoff._current_transaction_v1(action.deadline_ns)
             proof.current_v1()
+            if type(handoff) is _StationTreasuryHandoffV1:
+                handoff._retain_annotation_v1(receipt, proof)
             return receipt.claim
     except (OSError, sqlite3.Error, TreasuryTransportError, subprocess.TimeoutExpired):
         return None
@@ -1581,6 +1628,23 @@ _STATION_REHEARSAL_SCHEMA = "QTT_TREASURY_STATION_REHEARSAL_V1"
 _STATION_REHEARSAL_FIELDS = {"schema_version", "enabled", "fixture", "enrollment_ref", "owner_ref", "approval_sid",
                              "source_key", "recipient_key", "issued_ns", "expires_ns"}
 _STATION_CONFIRMATION_FIELDS = ("process", "preview_ref", "assertion_fingerprint", "expires_ns")
+_COMMISSIONING_SPECIFICATION = "L09-SYNTHETIC-COMMISSIONING-STEP1/1"
+_COMMISSIONING_BASELINE_TREE = "53ef1d851674987c495948d08d146d6eea0df1db"
+_COMMISSIONING_INTENT_SCHEMA = "L09-SYNTHETIC-COMMISSIONING-INTENT/1"
+_COMMISSIONING_PROOF_SCHEMA = "L09-SYNTHETIC-COMMISSIONING-PROOF/1"
+_COMMISSIONING_INTENTS = {"STOP_AFTER_READY", "OBSERVE_SUCCESS"}
+_COMMISSIONING_SOURCE_ROWS = ("source_claim", "source_ready", "source_release", "source_result",
+                              "source_receiver_status", "source_terminal", "source_publication_prepared", "source_withheld")
+_COMMISSIONING_REASON_CODES = {
+    "CANDIDATE_CLAIM_READBACK_FAILED", "CANDIDATE_CUSTODY_MODE_CHANGED", "CANDIDATE_STATUS_STALE",
+    "CANDIDATE_TIMEOUT", "CHANNEL_CLOSED", "PARTIAL_WRITE", "RECEIPT_ALREADY_EXISTS_OR_UNAVAILABLE",
+    "RECIPIENT_RESULT_READBACK_FAILED", "SOURCE_CLAIM_COMMIT_INTERRUPTED", "SOURCE_CLAIM_CUSTODY_UNKNOWN",
+    "SOURCE_CLAIM_NOT_COMMITTED", "STATION_COMMISSIONING_OBSERVER_UNVERIFIED",
+    "STATION_COMMISSIONING_RELEASE_UNVERIFIED", "STATION_COMMISSIONING_VISIBILITY_UNVERIFIED",
+    "STATION_REHEARSAL_CUSTODY_CHANGED", "STATION_REHEARSAL_CUSTODY_UNVERIFIED", "STATION_REHEARSAL_EXPIRED",
+    "STATION_REHEARSAL_SOURCE_NOT_CURRENT", "STATION_REHEARSAL_WITHDRAWN", "SYNTHETIC_CANDIDATE_REJECTED",
+    "SYNTHETIC_CLEANUP_UNVERIFIED", "TRANSPORT_TIMEOUT", "TREASURY_ACTION_CANCELLED",
+}
 
 
 def _station_rehearsal_manifest_v1(raw):
@@ -1622,6 +1686,109 @@ def _station_rehearsal_current_v1(settings):
 def _station_ledger_binding_v1(peer, scope, role):
     raw = _read_record(peer.ledger, "station_binding")
     _exact(_verified(raw, "station_rehearsal_ledger", peer.signing_key.public_key()), {**scope, "role": role})
+    return raw
+
+
+def _pending_station_v1(disabled, pending):
+    """Preparation sees the reserved bytes without enabling a station."""
+    _require(disabled == _canonical({"enabled": False, "schema_version": _STATION_REHEARSAL_SCHEMA})
+             and type(pending) is bytes and 0 < len(pending) <= FRAME_LIMIT, "STATION_PREPARATION_DISABLED_REQUIRED")
+    parsed = _station_rehearsal_manifest_v1(pending)
+    _require(parsed is not None and time.time_ns() < parsed[0]["expires_ns"], "STATION_PREPARATION_INVALID")
+    return parsed
+
+
+def _initialize_station_binding_v1(ledger, pending, key, role):
+    """Only the two local preparers call this under their respective storage protections."""
+    settings, scope = _station_rehearsal_manifest_v1(pending)
+    _require(role in ("source", "receiver") and settings["enabled"]
+             and key.public_key().public_bytes_raw().hex() == settings[
+                 "source_key" if role == "source" else "recipient_key"], "STATION_REHEARSAL_KEY_MISMATCH")
+    path = _ledger_path(ledger)
+    original, parent = path.stat(), path.parent.stat()
+    _require(path.name == "rehearsal.sqlite" and path.parent.name == settings["fixture"]
+             and path.parent.parent.name == "custody" and original.st_size == 0
+             and list(path.parent.iterdir()) == [path], "STATION_FRESH_STORAGE_REQUIRED")
+    signed = _signed("station_rehearsal_ledger", {**scope, "role": role}, key)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)) as database:
+        database.execute("PRAGMA synchronous=FULL")
+        # BEGIN EXCLUSIVE allocates page one in SQLite's cache even for a zero-byte file.
+        _require(database.execute("PRAGMA page_count").fetchone() == (0,), "STATION_FRESH_STORAGE_REQUIRED")
+        database.execute("BEGIN EXCLUSIVE")
+        _require(database.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+                 and path.stat().st_size == 0
+                 and database.execute("SELECT count(*) FROM sqlite_schema").fetchone() == (0,)
+                 and os.path.samestat(original, _ledger_path(path).stat()), "STATION_FRESH_STORAGE_REQUIRED")
+        database.execute(_LEDGER_SCHEMA)
+        database.execute("INSERT INTO receipt VALUES ('station_binding', ?)", (signed,))
+        _require(time.time_ns() < settings["expires_ns"], "STATION_REHEARSAL_EXPIRED")
+        database.commit()
+    # Do not retry an uncertain commit or recreate a consumed fixture.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as check:
+        check.execute("BEGIN")
+        _require(check.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+                 and check.execute("SELECT purpose, signed_text FROM receipt").fetchall()
+                 == [("station_binding", signed)], "STATION_BINDING_READBACK_FAILED")
+        _exact(_verified(signed, "station_rehearsal_ledger", key.public_key()), {**scope, "role": role})
+        _require(os.path.samestat(parent, path.parent.stat()) and os.path.samestat(original, _ledger_path(path).stat())
+                 and list(path.parent.iterdir()) == [path], "STATION_BINDING_READBACK_FAILED")
+    return fingerprint_v1(signed)
+
+
+def prepare_station_receiver_v1():
+    """Local bottomA package operation. No transport entry and no caller-selected path or key."""
+    _require(sys.platform == "linux", "WRONG_STATION_REHEARSAL_RECEIVER")
+    import pwd
+
+    _require(os.uname().nodename.split(".", 1)[0].lower() == "edgexpert-7aa9"
+             and os.geteuid() != 0 and pwd.getpwuid(os.geteuid()).pw_name == "qtt-l09-rehearsal"
+             and not any(name in os.environ for name in ("SSH_ORIGINAL_COMMAND", "SSH_CONNECTION", "SSH_CLIENT")),
+             "WRONG_STATION_REHEARSAL_RECEIVER")
+    directory = Path("/var/lib/qtt/l09-station-rehearsal")
+    with ExitStack() as held:
+        pins = []
+
+        def read(name, maximum):
+            path = _ledger_path(directory / name)
+            original = path.stat()
+            stream = held.enter_context(path.open("rb"))
+            state = os.fstat(stream.fileno())
+            _require(os.path.samestat(state, original) and 0 < state.st_size <= maximum,
+                     "STATION_PREPARATION_INVALID")
+            data = stream.read(maximum + 1)
+            _require(len(data) == state.st_size, "STATION_PREPARATION_INVALID")
+            pins.append((path, original, stream, state, data))
+            return data
+
+        def check():
+            for path, original, stream, state, data in pins:
+                stream.seek(0)
+                current = stream.read(len(data) + 1)
+                handle = os.fstat(stream.fileno())
+                now = _ledger_path(path).stat()
+                _require(os.path.samestat(state, now) and os.path.samestat(handle, now)
+                         and state.st_ctime_ns == handle.st_ctime_ns and original.st_ctime_ns == now.st_ctime_ns
+                         and now.st_size == len(data) and current == data, "STATION_PREPARATION_CHANGED")
+
+        disabled = read("station.json", FRAME_LIMIT)
+        pending = read("pending-station.json", FRAME_LIMIT)
+        settings, _ = _pending_station_v1(disabled, pending)
+        recipient = Ed25519PrivateKey.from_private_bytes(read("recipient.ed25519", 32))
+        _require(recipient.public_key().public_bytes_raw().hex() == settings["recipient_key"],
+                 "STATION_REHEARSAL_KEY_MISMATCH")
+        custody = directory / "custody"
+        parent = custody.stat()
+        _require(custody.resolve(strict=True) == custody and stat.S_ISDIR(parent.st_mode)
+                 and parent.st_uid == os.geteuid() and not parent.st_mode & 0o077, "RECEIPT_STORAGE_NOT_PRIVATE")
+        check()
+        fresh = custody / settings["fixture"]
+        fresh.mkdir(mode=0o700, exist_ok=False)
+        ledger = fresh / "rehearsal.sqlite"
+        ledger.touch(mode=0o600, exist_ok=False)
+        binding = _initialize_station_binding_v1(ledger, pending, recipient, "receiver")
+        check()
+        _require(os.path.samestat(parent, custody.stat()), "STATION_PREPARATION_CHANGED")
+        return binding
 
 
 def _station_confirmation_facts_v1(raw, source, settings, scope):
@@ -1633,6 +1800,78 @@ def _station_confirmation_facts_v1(raw, source, settings, scope):
              and type(facts["expires_ns"]) is int and settings["issued_ns"] < facts["expires_ns"] <= settings["expires_ns"],
              "STATION_REHEARSAL_CONFIRMATION_INVALID")
     return facts
+
+
+def _station_commissioning_intent_v1(raw, source, scope):
+    _require(type(raw) is bytes and 0 < len(raw) < FRAME_LIMIT, "STATION_COMMISSIONING_INTENT_REQUIRED")
+    facts = _verified(raw, "station_commissioning_intent", source)
+    _exact(facts, {"schema_id": _COMMISSIONING_INTENT_SCHEMA, "role": "source",
+                   "assignment": scope["assignment"], "configuration_fingerprint": scope["configuration_fingerprint"]},
+           ("intent",))
+    _require(type(facts["intent"]) is str and facts["intent"] in _COMMISSIONING_INTENTS,
+             "STATION_COMMISSIONING_INTENT_INVALID")
+    return facts
+
+
+class _CommissioningPayloadWitnessV1:
+    """A worker-local sequence of native returns. Each event accounts for at least one byte."""
+
+    def __init__(self):
+        self.sequence = 0
+        self.phases = {phase: {"observed_bytes": 0, "events": [], "invocation_state": "unstarted",
+                               "invocation_sequence": None, "end_sequence": None, "uncertain": False}
+                       for phase in ("release_frame", "request_body")}
+        self.expected = {"release_frame": None, "request_body": len(SYNTHETIC_CANDIDATE_REQUEST_V1)}
+
+    def next(self):
+        self.sequence += 1
+        return self.sequence
+
+    def begin(self, phase, size):
+        record = self.phases[phase]
+        _require(record["invocation_state"] == "unstarted" and self.expected[phase] == size,
+                 "STATION_COMMISSIONING_OBSERVER_UNVERIFIED")
+        record["invocation_sequence"] = self.next()
+        record["invocation_state"] = "active"
+
+    def uncertain(self, phase):
+        self.phases[phase]["uncertain"] = True
+
+    def returned(self, phase, count, pending):
+        record = self.phases[phase]
+        if (type(count) is not int or not 0 <= count <= pending
+                or record["observed_bytes"] + count > self.expected[phase]):
+            self.uncertain(phase)
+            raise TreasuryTransportError("STATION_COMMISSIONING_OBSERVER_UNVERIFIED")
+        if count:
+            record["events"].append({"sequence": self.next(), "phase": phase, "bytes": count})
+            record["observed_bytes"] += count
+
+    def finish(self, phase):
+        record = self.phases[phase]
+        _require(record["observed_bytes"] == self.expected[phase] and not record["uncertain"],
+                 "STATION_COMMISSIONING_OBSERVER_UNVERIFIED")
+        record["invocation_state"] = "finished"
+
+    def finish_invocation(self, phase):
+        record = self.phases[phase]
+        if record["invocation_state"] == "active":
+            record["invocation_state"] = "interrupted"
+        record["end_sequence"] = self.next()
+
+    def report(self, phase, reaped):
+        record = self.phases.get(phase)
+        if record is None:
+            return {"count_state": "unknown", "observed_bytes": 0, "events": [], "invocation_sequence": None,
+                    "invocation_state": "unknown", "end_sequence": None}
+        return {"count_state": "complete" if reaped and not record["uncertain"] else "unknown",
+                **{name: value for name, value in record.items() if name != "uncertain"}}
+
+    def fully_written(self):
+        return (self.phases.keys() == {"release_frame", "request_body"}
+                and all(record["invocation_state"] == "finished" and not record["uncertain"]
+                        and record["observed_bytes"] == self.expected[phase]
+                        for phase, record in self.phases.items()))
 
 
 def _serve_rehearsal_receiver_streams_v1(read, ledger_resolver, incoming, outgoing):
@@ -1714,11 +1953,12 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
     """The fixed candidate exchange with enrolled station custody and no supplied reply."""
 
     _signed_status_lifetime_ns = 1_900_000_000
+    _observes_payload = True
 
     def __init__(self, controller, custody):
         from .treasury_receiver_authority import _StationRehearsalArgvV1
 
-        raw, source_bytes, ledger, self._argv = custody
+        raw, source_bytes, ledger, self._argv, intent = custody
         _require(type(self._argv) is _StationRehearsalArgvV1 and self._argv.root is controller._root
                  and tuple(name for name, _ in self._argv.pins) == ("known_hosts", "ssh-identity")
                  and all(_nonce(value) for _, value in self._argv.pins), "STATION_REHEARSAL_TRANSPORT_UNVERIFIED")
@@ -1733,11 +1973,17 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
         recipient = Ed25519PublicKey.from_public_bytes(bytes.fromhex(self._settings["recipient_key"]))
         _require(source.public_key().public_bytes_raw().hex() == self._settings["source_key"],
                  "STATION_REHEARSAL_KEY_MISMATCH")
+        self._intent = _station_commissioning_intent_v1(intent, source.public_key(), self._scope)["intent"]
+        self._intent_wire = intent
+        self._intent_fingerprint = fingerprint_v1(intent)
+        self._intent_identity = self._argv.commissioning_intent_identity
+        _require(self._argv.commissioning_intent_fingerprint == self._intent_fingerprint,
+                 "STATION_COMMISSIONING_INTENT_CHANGED")
         self._authority = controller._authority
         self._controller = controller
         self._source_ledger = ledger
         self._peer = _Peer(source, recipient, ledger)
-        _station_ledger_binding_v1(self._peer, self._scope, "source")
+        self._source_binding = _station_ledger_binding_v1(self._peer, self._scope, "source")
         self._endorsement = raw
         self._execution = _read_record(ledger, "source_confirmation")
         self._response = SYNTHETIC_CANDIDATE_REPLY_V1
@@ -1748,28 +1994,60 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
                         "literal_end_byte": len(_CANDIDATE_SOURCE) - 1, "numeric_quote": "7.250",
                         "unit": "PERCENT", "basis": "ORIGINAL_FIXED_SPREAD"}
         self._owner_action = None
-        self._claim_custody_unknown = self._consumed = self._release_write_attempted = False
+        self._claim_custody_unknown = self._consumed = False
         self._offer_expires_ns = self._publication_proof = None
         self._withdrawn = threading.Event()
         self._status_slot = threading.Lock()
+        self._selected_preview = None
+        self._hello_wire = _read_record(ledger, "source_commissioning_hello")
+        self._payload_observer = _CommissioningPayloadWitnessV1()
+        self._ready_proof = self._ready_verified_sequence = self._stop_sequence = None
+        self._release_proof = self._failure_audit = self._restart_audit = None
+        self._exchange_exit = self._failure_audit_exit = self._restart_audit_exit = None
+        self._exchange_reaped = self._transport_released = False
+        self._custody_exit_unverified = False
+        self._visibility_state, self._visibility_sequence, self._exposure = "absent", None, False
+        self._attempt_started = self._attempt_proof_written = self._attempt_finalized = False
+        self._active_audit = self._reconciled_proof = self._annotation_proof = None
+        self._attempt_proof_fingerprint = None
+        self._attempt_pending_witness = None
+        self._annotation_attempted = False
+        self._failure_audit_attempted = self._failure_audit_cleanup = self._restart_audit_cleanup = False
+        self._source_custody_identity = self._argv.source_custody_identity
 
     @contextmanager
     def _write_custody_v1(self):
         from .treasury_receiver_authority import _station_rehearsal_custody_v1
 
+        entered = False
+        body_error = None
         try:
             with _station_rehearsal_custody_v1(self._controller._root) as custody:
-                _require(custody is not None, "STATION_REHEARSAL_WITHDRAWN")
-                raw, private_key, ledger, argv = custody
-                _require(type(argv) is type(self._argv) and argv.root is self._controller._root
-                         and (raw, ledger, argv, argv.path, argv.pins) ==
-                         (self._endorsement, self.source_ledger, self._argv, self._argv.path, self._argv.pins)
-                         and private_key == self._peer.signing_key.private_bytes_raw(),
-                         "STATION_REHEARSAL_CUSTODY_CHANGED")
-                _station_ledger_binding_v1(self._peer, self._scope, "source")
-                yield
-        except (OSError, RuntimeError) as exc:
-            raise TreasuryTransportError("STATION_REHEARSAL_CUSTODY_UNVERIFIED") from exc
+                entered = True
+                try:
+                    _require(custody is not None, "STATION_REHEARSAL_WITHDRAWN")
+                    raw, private_key, ledger, argv, intent = custody
+                    _require(type(argv) is type(self._argv) and argv.root is self._controller._root
+                             and (raw, ledger, argv, argv.path, argv.pins) ==
+                             (self._endorsement, self.source_ledger, self._argv, self._argv.path, self._argv.pins)
+                             and argv.commissioning_intent_identity == self._intent_identity
+                             and argv.commissioning_intent_fingerprint == self._intent_fingerprint
+                             and argv.source_custody_identity == self._source_custody_identity
+                             and intent == self._intent_wire
+                             and private_key == self._peer.signing_key.private_bytes_raw(),
+                             "STATION_REHEARSAL_CUSTODY_CHANGED")
+                    _require(_station_ledger_binding_v1(self._peer, self._scope, "source") == self._source_binding,
+                             "STATION_REHEARSAL_CUSTODY_CHANGED")
+                    yield
+                except BaseException as exc:
+                    body_error = exc
+                    raise
+        except BaseException as exc:
+            if entered and exc is not body_error:
+                self._custody_exit_unverified = True
+            if isinstance(exc, (OSError, RuntimeError)):
+                raise TreasuryTransportError("STATION_REHEARSAL_CUSTODY_UNVERIFIED") from exc
+            raise
 
     def _wait_reason_v1(self):
         if self._controller._closed or (self._owner_action is not None and self._owner_action.cancelled.is_set()):
@@ -1778,7 +2056,7 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
             return "STATION_REHEARSAL_WITHDRAWN"
         return None
 
-    def _current_v1(self):
+    def _current_owner_v1(self):
         from ..stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
 
         controller, authority = self._controller, self._authority
@@ -1796,6 +2074,9 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
             authority._live_v1()
         except ComputationControlPlaneError as exc:
             raise TreasuryTransportError("STATION_REHEARSAL_SOURCE_NOT_CURRENT") from exc
+
+    def _current_v1(self):
+        self._current_owner_v1()
         _station_rehearsal_current_v1(self._settings)
         with self._write_custody_v1():
             withdrawal = _read_record(self.source_ledger, "source_withdrawal")
@@ -1810,6 +2091,9 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
                 confirmed = _station_confirmation_facts_v1(self._execution, self._peer.signing_key.public_key(),
                                                             self._settings, self._scope)
                 _current(confirmed["expires_ns"])
+                if self._selected_preview is not None:
+                    self._bound_preview_v1(self._owner_action, confirmed["preview_ref"])
+                self._read_hello_v1()
         return self._number
 
     def _remaining_v1(self, limit_ns):
@@ -1824,6 +2108,7 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
         _require(remaining > 0, "STATION_REHEARSAL_EXPIRED")
         return {**{key: self._scope[key] for key in ("assignment", "fixture", "recipient", "candidate", "mode")},
                 "input_fingerprint": self._binding["input_fingerprint"],
+                "commissioning_intent": self._intent, "commissioning_intent_fingerprint": self._intent_fingerprint,
                 "source_cutoff": None, "advisory_cutoff": None, "expires_ns": time.time_ns() + remaining,
                 "limits": MappingProxyType({"request_body_bytes": len(SYNTHETIC_CANDIDATE_REQUEST_V1),
                                             "reply_body_bytes": self._reply_limit,
@@ -1836,11 +2121,50 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
         self._current_v1()
         with self._write_custody_v1(), _hold_candidate_heads_v1(self.source_ledger):
             _require(self._owner_action is action and self._execution is None
+                     and self._hello_wire is None
                      and _read_record(self.source_ledger, "source_claim") is None
                      and time.time_ns() < action.preview["expires_ns"], "RECEIPT_ALREADY_EXISTS_OR_UNAVAILABLE")
+            _require(self._receipt_snapshot_v1() == (("station_binding", fingerprint_v1(self._source_binding)),),
+                     "RECEIPT_ALREADY_EXISTS_OR_UNAVAILABLE")
+            preview_ref = action.preview["preview_ref"]
+            if self._selected_preview is None:
+                self._selected_preview = (action, action.preview)
+            self._bound_preview_v1(action, preview_ref)
 
-    def confirm_v1(self, action, proof):
+    def _bound_preview_v1(self, action, preview_ref):
+        _require(self._selected_preview is not None and self._selected_preview[0] is action
+                 and self._selected_preview[1] is action.preview and self._controller._treasury_action is action
+                 and action.handoff is self and _nonce(preview_ref) and action.preview["preview_ref"] == preview_ref
+                 and action.preview["assignment"] == self._scope["assignment"]
+                 and action.preview["commissioning_intent"] == self._intent
+                 and action.preview["commissioning_intent_fingerprint"] == self._intent_fingerprint,
+                 "STATION_COMMISSIONING_PREVIEW_CHANGED")
+
+    def _hello_facts_v1(self, confirmation):
+        source = self._peer.signing_key.public_key()
+        _require(source.public_bytes_raw().hex() == self._settings["source_key"], "STATION_REHEARSAL_KEY_MISMATCH")
+        facts = _station_confirmation_facts_v1(confirmation, source, self._settings, self._scope)
+        preview_ref = facts["preview_ref"]
+        custody = [[volume, bytes(file_id).hex()] for volume, file_id in (*self._source_custody_identity, self._intent_identity)]
+        return {"assignment": self._scope["assignment"], "intent_fingerprint": self._intent_fingerprint,
+                "preview_ref": preview_ref, "operation": "GET", "verification_outcome": "verified",
+                "completion_ref_fingerprint": fingerprint_v1(preview_ref.encode("ascii")),
+                "assertion_fingerprint": facts["assertion_fingerprint"],
+                "custody_fingerprint": fingerprint_v1(_canonical(custody)),
+                "confirmation_fingerprint": fingerprint_v1(confirmation)}
+
+    def _read_hello_v1(self):
+        wire = _read_record(self.source_ledger, "source_commissioning_hello")
+        _require(wire is not None and wire == self._hello_wire
+                 and _read_record(self.source_ledger, "source_confirmation") == self._execution,
+                 "STATION_COMMISSIONING_HELLO_UNVERIFIED")
+        facts = _verified(wire, "station_commissioning_hello", self._peer.signing_key.public_key())
+        _exact(facts, self._hello_facts_v1(self._execution))
+        return facts
+
+    def confirm_v1(self, action, proof, native_completion_ref):
         self.require_unconsumed_v1(action)
+        self._bound_preview_v1(action, native_completion_ref)
         deadline = min(self._deadline_v1(), time.monotonic_ns() + action.preview["expires_ns"] - time.time_ns())
         expires = min(action.preview["expires_ns"], self._settings["expires_ns"],
                       time.time_ns() + deadline - time.monotonic_ns())
@@ -1855,6 +2179,12 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
             self._current_v1()
             _record(self.source_ledger, "source_confirmation", signed)
             self._execution = signed
+            _require(_read_record(self.source_ledger, "source_confirmation") == signed,
+                     "STATION_REHEARSAL_CONFIRMATION_CHANGED")
+            hello = _signed("station_commissioning_hello", self._hello_facts_v1(signed), self._peer.signing_key)
+            _record(self.source_ledger, "source_commissioning_hello", hello)
+            self._hello_wire = hello
+            self._read_hello_v1()
         self._binding["expires_ns"] = expires
         return deadline
 
@@ -1865,39 +2195,496 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
             _record(self.source_ledger, "source_withdrawal",
                     _signed("station_rehearsal_withdrawal", self._scope, self._peer.signing_key))
 
+    def _before_release_v1(self, channel, proof, frame):
+        with _hold_candidate_heads_v1(self.source_ledger):
+            self._read_claims_v1(channel)
+            _require(_read_record(self.source_ledger, "source_ready") == channel.claims[1],
+                     "CANDIDATE_CLAIM_READBACK_FAILED")
+            self._current_transaction_v1(channel.deadline_ns)
+            proof.current_v1()
+            _require(type(self._payload_observer) is _CommissioningPayloadWitnessV1,
+                     "STATION_COMMISSIONING_OBSERVER_UNVERIFIED")
+            self._ready_proof = proof
+            self._ready_verified_sequence = self._payload_observer.next()
+            self._payload_observer.expected["release_frame"] = len(frame) + 1
+            if self._intent == "STOP_AFTER_READY":
+                action = self._owner_action
+                _require(channel.process.poll() is None, "CHANNEL_CLOSED")
+                _require(action.disposition == "RUNNING" and not action.cancelled.is_set(),
+                         "TREASURY_ACTION_CANCELLED")
+                self._controller._cancel_treasury_v1("TREASURY_ACTION_CANCELLED")
+                _require(action.cancelled.is_set(), "STATION_COMMISSIONING_CANCELLATION_UNVERIFIED")
+                self._stop_sequence = self._payload_observer.next()
+                raise TreasuryTransportError("TREASURY_ACTION_CANCELLED")
+
+    def _require_release_status_v1(self, ready, proof):
+        _require(ready is not None and ready is self._ready_proof and proof.facts["purpose"] == "release"
+                 and ready.facts["challenge"] != proof.facts["challenge"], "STATION_COMMISSIONING_RELEASE_UNVERIFIED")
+        proof.current_v1()
+        self._release_proof = proof
+
+    @staticmethod
+    def _child_reaped_v1(channel):
+        process = channel.process
+        return (type(process.returncode) is int and process.stdin.closed and process.stdout.closed
+                and not channel.reader.is_alive())
+
+    def _close_exchange_v1(self, channel):
+        try:
+            channel.close()
+            self._exchange_reaped = self._child_reaped_v1(channel)
+            _require(self._exchange_reaped, "SYNTHETIC_CLEANUP_UNVERIFIED")
+        finally:
+            self._exchange_exit = channel.process.returncode
+
+    def _publish_station_visibility_v1(self, receipt):
+        proof = self._publication_proof
+        _require(self._intent == "OBSERVE_SUCCESS" and self._transport_released and self._exchange_reaped
+                 and self._exchange_exit == 0 and not self._custody_exit_unverified
+                 and type(self._payload_observer) is _CommissioningPayloadWitnessV1
+                 and self._payload_observer.fully_written()
+                 and type(self._ready_proof) is _CandidateStatusV1 and type(proof) is _CandidateStatusV1
+                 and proof is self._release_proof,
+                 "STATION_COMMISSIONING_OBSERVER_UNVERIFIED")
+        with ExitStack() as fence:
+            with self._write_custody_v1():
+                fence.enter_context(_hold_candidate_heads_v1(self.source_ledger))
+                self._read_prepared_release_v1(receipt.dispatch_ref, receipt.terminal_ref, receipt.claim)
+                rows = self._commissioning_source_rows_v1()
+                exchange = self._exchange_report_v1(receipt, rows)
+                self._verify_exchange_report_v1(exchange, before_visibility=True)
+                self._require_exchanged_bytes_v1(exchange, rows["source_release"])
+                self._read_commissioning_status_material_v1(
+                    self._proof_material_v1(ready=self._ready_proof, release=proof), exchange, rows["source_claim"])
+                self._current_transaction_v1(self._owner_action.deadline_ns)
+                proof.current_v1()
+            _require(time.monotonic_ns() < self._owner_action.deadline_ns, "CANDIDATE_TIMEOUT")
+            proof.current_v1()
+            self._visibility_state = "unknown"
+            try:
+                super()._make_visible_v1(receipt)
+            finally:
+                if self._owner_action.receipt is receipt:
+                    self._exposure = True
+                    self._visibility_state = "present"
+                    self._visibility_sequence = self._payload_observer.next()
+            _require(self._exposure, "STATION_COMMISSIONING_VISIBILITY_UNVERIFIED")
+
+    @staticmethod
+    def _commissioning_rejection_v1(receipt, exc):
+        reason = str(exc) if type(exc) is TreasuryTransportError else "STATION_REHEARSAL_CUSTODY_UNVERIFIED"
+        if receipt is None:
+            return SyntheticTreasuryHandoffReceiptV1("BLOCKED", reason)
+        return SyntheticTreasuryHandoffReceiptV1(
+            "BLOCKED", reason, receipt.dispatch_ref, receipt.terminal_ref,
+            last_proved_stage="VALIDATED" if receipt.disposition == "GROUNDED" else receipt.last_proved_stage,
+            delivery=receipt.delivery)
+
     def _run_v1(self):
         from ..stage1_prediction_markets.qku_computation_control_plane.errors import ComputationControlPlaneError
 
+        failures = (ValueError, TypeError, KeyError, ComputationControlPlaneError, OSError, RuntimeError, sqlite3.Error)
         receipt = None
+        self._attempt_started = True
         try:
             with self._argv.hold_v1():
                 receipt = super()._run_v1()
-            if receipt.disposition == "GROUNDED":
-                with self._authority._lock, ExitStack() as fence:
-                    with self._write_custody_v1():
-                        fence.enter_context(_hold_candidate_heads_v1(self.source_ledger))
-                        self._read_prepared_release_v1(receipt.dispatch_ref, receipt.terminal_ref, receipt.claim)
-                        self._current_transaction_v1(self._owner_action.deadline_ns)
-                        self._publication_proof.current_v1()
-                    _require(time.monotonic_ns() < self._owner_action.deadline_ns, "CANDIDATE_TIMEOUT")
-                    self._publication_proof.current_v1()
-                    super()._make_visible_v1(receipt)
+            self._transport_released = True
+        except failures as exc:
+            receipt = self._commissioning_rejection_v1(receipt, exc)
+        with self._authority._lock:
+            try:
+                if receipt.disposition == "GROUNDED":
+                    self._publish_station_visibility_v1(receipt)
+                self._retain_commissioning_proof_v1(receipt)
+            except failures as exc:
+                if receipt.disposition == "GROUNDED":
+                    receipt = self._commissioning_rejection_v1(receipt, exc)
+                    self._owner_action.receipt = receipt
+                    self._owner_action.disposition = receipt.disposition
+                    self._owner_action.reason = receipt.reason
+                    try:
+                        self._retain_commissioning_proof_v1(receipt)
+                    except failures:
+                        pass
+            self._attempt_finalized = True
             return receipt
-        except (TreasuryTransportError, ComputationControlPlaneError, OSError, RuntimeError, sqlite3.Error) as exc:
-            reason = str(exc) if type(exc) is TreasuryTransportError else "STATION_REHEARSAL_CUSTODY_UNVERIFIED"
-            if receipt is None:
-                return SyntheticTreasuryHandoffReceiptV1("BLOCKED", reason)
-            return SyntheticTreasuryHandoffReceiptV1(
-                "BLOCKED", reason, receipt.dispatch_ref, receipt.terminal_ref,
-                last_proved_stage="VALIDATED" if receipt.disposition == "GROUNDED" else receipt.last_proved_stage,
-                delivery=receipt.delivery)
 
     def _make_visible_v1(self, receipt):
         # The station result needs the transport pin's successful exit as well.
         pass
 
+    def _admission_report_v1(self):
+        hello = self._read_hello_v1()
+        return {**{name: hello[name] for name in ("intent_fingerprint", "preview_ref", "operation",
+                                                  "verification_outcome", "confirmation_fingerprint")},
+                "assignment_ref": self._scope["assignment"], "mode": self._scope["mode"],
+                "configuration_fingerprint": self._scope["configuration_fingerprint"],
+                "intent": self._intent, "hello_fingerprint": fingerprint_v1(self._hello_wire),
+                "source_role_binding": fingerprint_v1(self._source_binding), "receiver_role_binding": None,
+                "initial_ledger_state": "requires_private_verification", "owner_authorization": "native_attestation_verified",
+                "confirmation_state": "durable_readback",
+                "authorized_limits": {"model_calls": 0, "model_loads": 0, "generated_tokens": 0,
+                                      "external_fees_usd": 0, "worker_seconds": _CANDIDATE_WORKER_SECONDS,
+                                      "request_body_bytes": len(SYNTHETIC_CANDIDATE_REQUEST_V1),
+                                      "reply_body_bytes": self._reply_limit},
+                "clock_evidence_ref": None, "admission_state": "native_verified"}
+
+    @staticmethod
+    def _status_observation_v1(proof):
+        if proof is None:
+            return {"proof_fingerprint": None, "challenge_fingerprint": None, "expiry": None}
+        _require(type(proof) is _CandidateStatusV1 and _nonce(proof.facts.get("challenge"))
+                 and type(proof.facts.get("proof_expires_ns")) is int, "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+        return {"proof_fingerprint": fingerprint_v1(proof.wire),
+                "challenge_fingerprint": fingerprint_v1(proof.facts["challenge"].encode("ascii")),
+                "expiry": proof.facts["proof_expires_ns"]}
+
+    def _commissioning_source_rows_v1(self):
+        return {purpose: _read_record(self.source_ledger, purpose) for purpose in _COMMISSIONING_SOURCE_ROWS}
+
+    def _exchange_report_v1(self, receipt, rows):
+        ready = self._status_observation_v1(self._ready_proof)
+        release = self._status_observation_v1(self._release_proof)
+        audit = self._status_observation_v1(self._failure_audit)
+        latest = self._release_proof or self._failure_audit or self._ready_proof
+        receiver = {} if latest is None else latest.facts
+        report = {name + "_fingerprint": None if value is None else fingerprint_v1(value)
+                  for name, value in rows.items()}
+        for name in ("source_claim", "source_release"):
+            report[name + "_state"] = "absent" if rows[name] is None else "present"
+        for name in ("claim", "body", "result"):
+            observed = receiver.get(name + "_fingerprint")
+            # Readiness certifies the earlier ledger view before later writes.
+            absent = latest is not None and latest is not self._ready_proof
+            report["receiver_" + name + "_fingerprint"] = observed
+            report["receiver_" + name + "_state"] = "present" if observed else "absent" if absent else "unknown"
+        stopped = self._stop_sequence is not None
+        cleanup = self._exchange_reaped and self._transport_released and not self._custody_exit_unverified
+        if self._failure_audit_attempted:
+            cleanup = cleanup and self._failure_audit_exit == 0 and self._failure_audit_cleanup
+        reason = receipt.reason
+        if reason is not None and reason not in _COMMISSIONING_REASON_CODES:
+            reason = "STATION_COMMISSIONING_REJECTED"
+        observer = self._payload_observer
+        lost = type(observer) is not _CommissioningPayloadWitnessV1
+        if lost:
+            observer = _CommissioningPayloadWitnessV1()
+            observer.phases.clear()
+        return {**report, "dispatch_ref": receipt.dispatch_ref, "terminal_ref": receipt.terminal_ref,
+                "receiver_ready_state": "verified" if self._ready_proof is not None else "unknown",
+                "receiver_response_state": "verified" if self._release_proof is not None else "unknown",
+                "ready_proof_fingerprint": ready["proof_fingerprint"],
+                "ready_challenge_fingerprint": ready["challenge_fingerprint"], "ready_proof_expiry": ready["expiry"],
+                "ready_verified_sequence": self._ready_verified_sequence,
+                "controlled_stop_state": "applied" if stopped else "unproved",
+                "controlled_stop_sequence": self._stop_sequence,
+                "cancellation_reason": "TREASURY_ACTION_CANCELLED" if stopped else None,
+                "release_frame_writes": observer.report("release_frame", self._exchange_reaped and not lost),
+                "request_body_writes": observer.report("request_body", self._exchange_reaped and not lost),
+                "release_challenge_fingerprint": release["challenge_fingerprint"],
+                "release_status_fingerprint": release["proof_fingerprint"],
+                "release_status_state": ("retained" if rows["source_receiver_status"] is not None else
+                                         "observed" if self._release_proof is not None else "unknown"),
+                "exchange_exit": self._exchange_exit, "audit_exit": self._failure_audit_exit,
+                "cleanup_state": "complete" if cleanup else "unknown",
+                "publication_prepared_fingerprint": report["source_publication_prepared_fingerprint"],
+                "visibility_state": self._visibility_state, "visibility_sequence": self._visibility_sequence,
+                "known_exposure": None if self._visibility_state == "unknown" else self._exposure,
+                "owner_disposition": receipt.disposition, "last_proved_stage": receipt.last_proved_stage,
+                "delivery": receipt.delivery, "withholding_reason": reason,
+                "failure_audit_state": "verified" if self._failure_audit is not None else "unknown",
+                "failure_audit_proof_fingerprint": audit["proof_fingerprint"],
+                "failure_audit_challenge_fingerprint": audit["challenge_fingerprint"],
+                "annotation_state": "unattempted", "annotation_proof_fingerprint": None}
+
+    def _proof_report_v1(self, *, exchange=None, restart=None):
+        return {"schema_id": _COMMISSIONING_PROOF_SCHEMA, "specification_id": _COMMISSIONING_SPECIFICATION,
+                "baseline_tree": _COMMISSIONING_BASELINE_TREE, "windows_release_ref": None,
+                "receiver_release_ref": None, "independent_verification": "pending",
+                "admission": self._admission_report_v1(), "exchange": exchange, "restart": restart}
+
+    @staticmethod
+    def _proof_material_v1(**proofs):
+        return {purpose: {"request": proof.request.hex(), "proof": proof.wire.hex()}
+                for purpose, proof in proofs.items() if proof is not None}
+
+    def _retain_commissioning_proof_v1(self, receipt):
+        with self._write_custody_v1():
+            with _hold_candidate_heads_v1(self.source_ledger):
+                rows = self._commissioning_source_rows_v1()
+                exchange = self._exchange_report_v1(receipt, rows)
+                originals = self._proof_material_v1(ready=self._ready_proof, release=self._release_proof,
+                                                     failure_audit=self._failure_audit)
+                self._verify_exchange_report_v1(exchange)
+                self._read_commissioning_status_material_v1(originals, exchange, rows["source_claim"])
+                self._verify_commissioning_source_rows_v1(rows, exchange)
+                report = self._proof_report_v1(exchange=exchange)
+                witness = _signed("station_commissioning_proof", {"report": report, "originals": originals},
+                                  self._peer.signing_key)
+                self._attempt_pending_witness = witness
+            _record(self.source_ledger, "source_commissioning_proof", witness)
+            _require(_read_record(self.source_ledger, "source_commissioning_proof") == witness,
+                     "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+        self._attempt_proof_fingerprint = fingerprint_v1(witness)
+        self._attempt_proof_written = True
+
+    def _read_commissioning_proof_v1(self):
+        witness = _read_record(self.source_ledger, "source_commissioning_proof")
+        if witness is None:
+            return None, None
+        source = self._peer.signing_key.public_key()
+        facts = _verified(witness, "station_commissioning_proof", source)
+        _exact(facts, {}, ("report", "originals"))
+        report, originals = facts["report"], facts["originals"]
+        _require(type(report) is dict and type(originals) is dict and type(report.get("exchange")) is dict
+                 and report == self._proof_report_v1(exchange=report["exchange"]), "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+        exchange = report["exchange"]
+        self._verify_exchange_report_v1(exchange)
+        rows = self._commissioning_source_rows_v1()
+        for purpose, raw in rows.items():
+            _require(exchange[purpose + "_fingerprint"] == (None if raw is None else fingerprint_v1(raw)),
+                     "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+        self._read_commissioning_status_material_v1(originals, exchange, rows["source_claim"])
+        self._verify_commissioning_source_rows_v1(rows, exchange)
+        return witness, report
+
+    @staticmethod
+    def _verify_phase_report_v1(phase, record):
+        reason = "STATION_COMMISSIONING_PROOF_UNVERIFIED"
+        _require(type(record) is dict and set(record) == {"count_state", "observed_bytes", "events", "invocation_state",
+                                                         "invocation_sequence", "end_sequence"}, reason)
+        size, events, start, end = (record[key] for key in ("observed_bytes", "events", "invocation_sequence", "end_sequence"))
+        limit = FRAME_LIMIT if phase == "release_frame" else len(SYNTHETIC_CANDIDATE_REQUEST_V1)
+        _require(type(size) is int and 0 <= size <= limit and type(events) is list and len(events) <= size
+                 and record["count_state"] in ("complete", "unknown"), reason)
+        if record["invocation_state"] == "unstarted":
+            _require(start is None and end is None and size == 0, reason)
+            return ()
+        if record["invocation_state"] == "unknown":
+            _require(record["count_state"] == "unknown" and start is None and end is None and size == 0, reason)
+            return ()
+        _require(record["invocation_state"] in ("finished", "interrupted")
+                 and type(start) is int and type(end) is int and 0 < start < end, reason)
+        sequence = [start]
+        total = 0
+        for event in events:
+            _require(type(event) is dict and set(event) == {"phase", "sequence", "bytes"}
+                     and event["phase"] == phase and type(event["sequence"]) is int
+                     and sequence[-1] < event["sequence"] < end and type(event["bytes"]) is int
+                     and 0 < event["bytes"] <= limit, reason)
+            sequence.append(event["sequence"])
+            total += event["bytes"]
+        _require(total == size, reason)
+        return (*sequence, end)
+
+    def _verify_exchange_report_v1(self, report, *, before_visibility=False):
+        reason = "STATION_COMMISSIONING_PROOF_UNVERIFIED"
+        references = {purpose + "_fingerprint" for purpose in _COMMISSIONING_SOURCE_ROWS} | {
+            "receiver_claim_fingerprint", "receiver_body_fingerprint", "receiver_result_fingerprint",
+            "dispatch_ref", "terminal_ref", "ready_proof_fingerprint", "ready_challenge_fingerprint",
+            "release_challenge_fingerprint", "release_status_fingerprint", "publication_prepared_fingerprint",
+            "failure_audit_proof_fingerprint", "failure_audit_challenge_fingerprint", "annotation_proof_fingerprint"}
+        states = {"source_claim_state": ("present", "absent"), "source_release_state": ("present", "absent"),
+                  "receiver_claim_state": ("present", "absent", "unknown"),
+                  "receiver_body_state": ("present", "absent", "unknown"),
+                  "receiver_result_state": ("present", "absent", "unknown"),
+                  "receiver_ready_state": ("verified", "unknown"), "receiver_response_state": ("verified", "unknown"),
+                  "controlled_stop_state": ("applied", "unproved"), "release_status_state": ("retained", "observed", "unknown"),
+                  "cleanup_state": ("complete", "unknown"), "visibility_state": ("present", "absent", "unknown"),
+                  "owner_disposition": ("BLOCKED", "FAIL", "GROUNDED"),
+                  "last_proved_stage": ("NO_NEW_CLAIM", "SOURCE_CLAIM_UNKNOWN", "SOURCE_CLAIM", "RECEIVER_READY",
+                                        "RECEIVER_BODY", "RECEIVER_RESULT", "VALIDATED", "PUBLISHED"),
+                  "delivery": ("NOT_ATTEMPTED", "UNKNOWN", "RECEIVED"), "failure_audit_state": ("verified", "unknown"),
+                  "annotation_state": ("unattempted",), "cancellation_reason": (None, "TREASURY_ACTION_CANCELLED"),
+                  "withholding_reason": (None, "STATION_COMMISSIONING_REJECTED", *_COMMISSIONING_REASON_CODES)}
+        integers = {"ready_proof_expiry", "ready_verified_sequence", "controlled_stop_sequence", "visibility_sequence",
+                    "exchange_exit", "audit_exit"}
+        _require(set(report) == references | states.keys() | integers | {
+            "known_exposure", "release_frame_writes", "request_body_writes"}, reason)
+        _require(all(report[key] is None or _nonce(report[key]) for key in references)
+                 and all(report[key] in allowed for key, allowed in states.items())
+                 and all(report[key] is None or type(report[key]) is int for key in integers)
+                 and report["known_exposure"] is {"present": True, "absent": False, "unknown": None}[report["visibility_state"]],
+                 reason)
+        ready, stop, visible = (report[name] for name in ("ready_verified_sequence", "controlled_stop_sequence", "visibility_sequence"))
+        frame = self._verify_phase_report_v1("release_frame", report["release_frame_writes"])
+        body = self._verify_phase_report_v1("request_body", report["request_body_writes"])
+        ordered = tuple(value for value in (ready, stop, *frame, *body, visible) if value is not None)
+        _require(all(value > 0 for value in ordered) and tuple(sorted(set(ordered))) == ordered
+                 and (stop is None or self._intent == "STOP_AFTER_READY" and ready is not None and not frame and not body)
+                 and (report["controlled_stop_state"] == "applied") == (stop is not None)
+                 and (report["ready_proof_fingerprint"] is not None) == (ready is not None)
+                 and (report["visibility_state"] == "present") == (visible is not None)
+                 and (not frame or ready is not None)
+                 and (not body or frame or report["release_frame_writes"]["invocation_state"] == "unknown")
+                 and report["annotation_proof_fingerprint"] is None, reason)
+        if report["owner_disposition"] == "GROUNDED":
+            _require(self._intent == "OBSERVE_SUCCESS" and report["cleanup_state"] == "complete"
+                     and report["exchange_exit"] == 0 and report["known_exposure"] is (not before_visibility)
+                     and report["last_proved_stage"] == "PUBLISHED" and report["delivery"] == "RECEIVED"
+                     and report["release_status_state"] == "retained" and report["terminal_ref"] is not None
+                     and ordered == tuple(range(1, len(ordered) + 1))
+                     and all(report[phase]["count_state"] == "complete" and report[phase]["invocation_state"] == "finished"
+                             for phase in ("release_frame_writes", "request_body_writes")), reason)
+
+    @staticmethod
+    def _require_exchanged_bytes_v1(report, release_wire):
+        _require(type(release_wire) is bytes and report["release_frame_writes"]["observed_bytes"] == len(release_wire) + 1
+                 and report["request_body_writes"]["observed_bytes"] == len(SYNTHETIC_CANDIDATE_REQUEST_V1),
+                 "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+
+    def _verify_commissioning_source_rows_v1(self, rows, report):
+        reason = "STATION_COMMISSIONING_PROOF_UNVERIFIED"
+        for purpose in ("source_claim", "source_release"):
+            _require((report[purpose + "_state"] == "present") == (rows[purpose] is not None), reason)
+        if rows["source_claim"] is None:
+            _require(all(value is None for value in rows.values()) and report["dispatch_ref"] is None, reason)
+            return
+        source, recipient = self._peer.signing_key.public_key(), self._peer.peer_key
+        offer = _verified(rows["source_claim"], "synthetic_candidate_offer", source)
+        _exact(offer, {**self._scope, "endorsement_fingerprint": fingerprint_v1(self._endorsement),
+                       "execution_fingerprint": fingerprint_v1(self._execution)}, ("dispatch", "expires_ns", "receiver_nonce"))
+        _require(_nonce(offer["dispatch"]) and report["dispatch_ref"] in (None, offer["dispatch"]), reason)
+        ready = rows["source_ready"]
+        if ready is not None:
+            _exact(_verified(ready, "synthetic_candidate_ready", recipient), offer)
+        release = _candidate_release_facts_v1(offer)
+        release_wire = rows["source_release"]
+        if release_wire is not None:
+            _exact(_verified(release_wire, "synthetic_candidate_release", source), release)
+        result = rows["source_result"]
+        if result is not None:
+            _exact(_verified(result, "synthetic_candidate_result", recipient), _candidate_result_facts_v1(release, self._response))
+        retained = rows["source_receiver_status"]
+        if retained is not None:
+            _require(ready is not None and release_wire is not None and result is not None, reason)
+            status = _verified(retained, "synthetic_candidate_status", recipient)
+            _require(fingerprint_v1(retained) == report["release_status_fingerprint"]
+                     and status["result_fingerprint"] == fingerprint_v1(result)
+                     and status["claim_fingerprint"] == fingerprint_v1(ready) and _nonce(status["body_fingerprint"]), reason)
+        terminal = rows["source_terminal"]
+        prepared = rows["source_publication_prepared"]
+        if terminal is not None:
+            _require(retained is not None, reason)
+            terminal_facts = _verified(terminal, "synthetic_candidate_terminal", source)
+            joined = {**self._scope, "dispatch": offer["dispatch"], "result_fingerprint": fingerprint_v1(result),
+                      "claim_fingerprint": terminal_facts["claim_fingerprint"]}
+            _exact(terminal_facts, {**joined, "disposition": "GROUNDED", "scope": "VALIDATION_ONLY"})
+            if prepared is not None:
+                _exact(_verified(prepared, "synthetic_candidate_publication_prepared", source),
+                       {**joined, "terminal_fingerprint": fingerprint_v1(terminal), "scope": "PREPARATION_ONLY"})
+        if report["owner_disposition"] == "GROUNDED":
+            _require(terminal is not None and prepared is not None and report["terminal_ref"] == fingerprint_v1(terminal), reason)
+            self._require_exchanged_bytes_v1(report, release_wire)
+        withheld = rows["source_withheld"]
+        if withheld is not None:
+            facts = _verified(withheld, "synthetic_candidate_withheld", source)
+            _exact(facts, {**self._scope, "dispatch": offer["dispatch"]},
+                   ("disposition", "reason", "last_proved_stage", "delivery", "validated_terminal_fingerprint"))
+            _require(report["owner_disposition"] == facts["disposition"] and report["delivery"] == facts["delivery"]
+                     and report["last_proved_stage"] == facts["last_proved_stage"] and report["terminal_ref"] ==
+                     facts["validated_terminal_fingerprint"], reason)
+
+    def _read_commissioning_status_material_v1(self, originals, exchange, offer):
+        fields = {"ready": "ready_proof_fingerprint", "release": "release_status_fingerprint",
+                  "failure_audit": "failure_audit_proof_fingerprint"}
+        _require(set(originals) == {name for name, field in fields.items() if exchange.get(field) is not None},
+                 "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+        if not originals:
+            _require(all(exchange[f"receiver_{name}_fingerprint"] is None and exchange[f"receiver_{name}_state"] == "unknown"
+                         for name in ("claim", "body", "result")), "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+            return
+        source = self._peer.signing_key.public_key()
+        offer_facts = _verified(offer, "synthetic_candidate_offer", source)
+        challenges = set()
+        statuses = {}
+        for name, original in originals.items():
+            purpose = "audit" if name == "failure_audit" else name
+            request_wire, proof_wire = bytes.fromhex(original["request"]), bytes.fromhex(original["proof"])
+            request = _verified(request_wire, "synthetic_candidate_status_request", source)
+            status = _verified(proof_wire, "synthetic_candidate_status", self._peer.peer_key)
+            _exact(request, {"purpose": purpose, "offer": offer.hex()}, ("challenge", "proof_expires_ns"))
+            _exact(status, {**offer_facts, "purpose": purpose, "challenge": request["challenge"],
+                           "proof_expires_ns": request["proof_expires_ns"], "offer_fingerprint": fingerprint_v1(offer),
+                           "input_fingerprint": self._binding["input_fingerprint"]},
+                   ("claim_fingerprint", "body_fingerprint", "result_fingerprint"))
+            _require(_nonce(request["challenge"]) and request["challenge"] not in challenges
+                     and fingerprint_v1(proof_wire) == exchange[fields[name]], "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+            challenge_field = "failure_audit_challenge_fingerprint" if name == "failure_audit" else f"{name}_challenge_fingerprint"
+            _require(exchange[challenge_field] == fingerprint_v1(request["challenge"].encode("ascii"))
+                     and type(request["proof_expires_ns"]) is int and request["proof_expires_ns"] > 0,
+                     "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+            if name == "ready":
+                _require(status["claim_fingerprint"] == exchange["source_ready_fingerprint"] is not None
+                         and status["body_fingerprint"] is None and status["result_fingerprint"] is None
+                         and request["proof_expires_ns"] == exchange["ready_proof_expiry"],
+                         "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+            challenges.add(request["challenge"])
+            statuses[name] = status
+        latest_name = next(name for name in ("release", "failure_audit", "ready") if name in statuses)
+        for name in ("claim", "body", "result"):
+            observed = statuses[latest_name][name + "_fingerprint"]
+            expected = "present" if observed is not None else "unknown" if latest_name == "ready" else "absent"
+            _require(exchange[f"receiver_{name}_fingerprint"] == observed and exchange[f"receiver_{name}_state"] == expected,
+                     "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+
+    def commissioning_proof_v1(self):
+        with self._authority._lock, self._write_custody_v1(), _hold_candidate_heads_v1(self.source_ledger):
+            if self._attempt_started:
+                if not self._attempt_finalized or self._owner_action.worker.is_alive():
+                    return None
+                if not self._attempt_proof_written:
+                    pending = self._attempt_pending_witness
+                    if pending is not None:
+                        facts = _verified(pending, "station_commissioning_proof", self._peer.signing_key.public_key())
+                        observation = facts["report"]
+                        _require(observation["exchange"]["owner_disposition"] != "GROUNDED",
+                                 "STATION_COMMISSIONING_PROOF_UNVERIFIED")
+                        return {**observation, "proof_fingerprint": fingerprint_v1(pending),
+                                "retention_state": "unverified"}
+                    return None
+            witness, report = self._read_commissioning_proof_v1()
+            if witness is not None or self._restart_audit is not None:
+                if witness is None:
+                    report = self._proof_report_v1()
+                result = {**report, "proof_fingerprint": None if witness is None else fingerprint_v1(witness)}
+                result["retention_state"] = "verified_readback" if self._attempt_started else "historical_readback"
+                if self._annotation_attempted and result["exchange"] is not None:
+                    result["exchange"] = {**result["exchange"], **self._annotation_observation_v1()}
+                if self._restart_audit is not None:
+                    restarted = _verified(self._restart_audit, "station_commissioning_proof", self._peer.signing_key.public_key())
+                    result["restart"] = {**restarted["report"]["restart"], "proof_fingerprint": fingerprint_v1(self._restart_audit)}
+                return result
+
+    def _require_annotation_history_v1(self, receipt):
+        with self._write_custody_v1():
+            witness, report = self._read_commissioning_proof_v1()
+            _require(self._attempt_finalized and self._attempt_proof_written and self._exposure and witness is not None
+                     and fingerprint_v1(witness) == self._attempt_proof_fingerprint
+                     and report["exchange"]["owner_disposition"] == "GROUNDED"
+                     and report["exchange"]["known_exposure"] is True
+                     and report["exchange"]["terminal_ref"] == receipt.terminal_ref, "CANDIDATE_ANNOTATION_CHANGED")
+
+    def _retain_annotation_v1(self, receipt, proof):
+        with self._write_custody_v1():
+            self._require_annotation_history_v1(receipt)
+            facts = {"dispatch_ref": receipt.dispatch_ref, "exchange_proof_fingerprint": self._attempt_proof_fingerprint,
+                     "status_fingerprint": fingerprint_v1(proof.wire), "originals": self._proof_material_v1(annotation=proof)}
+            witness = _signed("station_commissioning_proof", facts, self._peer.signing_key)
+        proof.current_v1()
+        self._annotation_proof = witness
+
+    def _annotation_observation_v1(self):
+        if self._annotation_proof is None:
+            return {"annotation_state": "blocked", "annotation_proof_fingerprint": None}
+        facts = _verified(self._annotation_proof, "station_commissioning_proof", self._peer.signing_key.public_key())
+        return {"annotation_state": "verified", "annotation_proof_fingerprint": facts["status_fingerprint"],
+                "annotation_witness_fingerprint": fingerprint_v1(self._annotation_proof)}
+
     def _open_exchange_v1(self):
-        _require(self._owner_action is not None, "STATION_REHEARSAL_CONFIRMATION_REQUIRED")
+        _require(self._owner_action is not None and self._selected_preview is not None,
+                 "STATION_REHEARSAL_CONFIRMATION_REQUIRED")
         return self._spawn_bound_v1("exchange", self._owner_action.deadline_ns)
 
     def _spawn_bound_v1(self, purpose, deadline, offer=None):
@@ -1914,6 +2701,8 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
                                  "CANDIDATE_CLAIM_READBACK_FAILED")
                         if purpose == "annotation":
                             self._current_transaction_v1(deadline)
+                        elif self._active_audit is not None:
+                            self._current_audit_v1()
                 _require(time.monotonic_ns() < deadline, "CANDIDATE_STATUS_STALE")
                 process = _spawn(self._argv)
             return process
@@ -1953,6 +2742,8 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
             with self._authority._lock, self._write_custody_v1(), _hold_candidate_heads_v1(self.source_ledger):
                 if purpose != "audit":
                     self._current_transaction_v1(channel.deadline_ns)
+                elif self._active_audit is not None:
+                    self._current_audit_v1()
                 if channel.source_claim is not None:
                     self._read_claims_v1(channel)
                 return os.write(channel.process.stdin.fileno(), pending)
@@ -1962,27 +2753,46 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
     def _control_status_v1(self, offer, purpose, deadline_ns):
         _require(self._status_slot.acquire(blocking=False), "CANDIDATE_STATUS_BUSY")
         deadline = min(deadline_ns, time.monotonic_ns() + _CANDIDATE_STATUS_NS)
+        audit_action = self._active_audit if purpose == "audit" else None
+        if audit_action is not None:
+            deadline = min(deadline, audit_action.deadline_ns)
+        elif purpose == "audit":
+            self._failure_audit_attempted = True
+
+        def wait_reason():
+            if audit_action is not None and (self._controller._closed or audit_action.cancelled.is_set()):
+                return "TREASURY_ACTION_CANCELLED"
+            return self._wait_reason_v1() if purpose == "annotation" else None
+
         try:
             with self._argv.hold_v1():
                 process = self._spawn_bound_v1(purpose, deadline, offer)
-                channel = _SyntheticCandidateChannelV1(
-                    process, deadline, None, None, self._wait_reason_v1 if purpose == "annotation" else lambda: None,
-                    control_frames=1)
+                channel = _SyntheticCandidateChannelV1(process, deadline, None, None, wait_reason, control_frames=1)
                 try:
                     self._station_open_v1(channel, purpose, time.time_ns() + _CANDIDATE_STATUS_NS)
                     proof = self._status_v1(channel, offer, purpose)
                 finally:
-                    channel.close()
+                    try:
+                        channel.close()
+                        _require(self._child_reaped_v1(channel), "SYNTHETIC_CLEANUP_UNVERIFIED")
+                    finally:
+                        if audit_action is not None:
+                            self._restart_audit_exit = process.returncode
+                        elif purpose == "audit":
+                            self._failure_audit_exit = process.returncode
                 _require(process.returncode == 0, "RECIPIENT_RESULT_READBACK_FAILED")
-                return proof
+            if audit_action is not None:
+                self._restart_audit_cleanup = True
+            elif purpose == "audit":
+                self._failure_audit_cleanup = True
+            return proof
         finally:
             self._status_slot.release()
 
-    def _release_write_begin_v1(self):
-        self._release_write_attempted = True
-
     def _withholding_unavailable_v1(self, reason, delivery):
-        if self._release_write_attempted and delivery != "RECEIVED":
+        observer = self._payload_observer
+        release = observer.phases.get("release_frame") if type(observer) is _CommissioningPayloadWitnessV1 else None
+        if delivery != "RECEIVED" and (release is None or release["invocation_state"] != "unstarted"):
             delivery = "UNKNOWN"
         return reason, delivery
 
@@ -1991,11 +2801,109 @@ class _StationTreasuryHandoffV1(SyntheticTreasuryHandoffV1):
             return None
         try:
             with self._write_custody_v1():
-                _station_confirmation_facts_v1(self._execution, self._peer.signing_key.public_key(),
-                                               self._settings, self._scope)
-                return super()._reconcile_v1()
+                self._read_hello_v1()
+                self._reconciled_proof = None
+                result = super()._reconcile_v1()
+            if result is not None and self._active_audit is None:
+                self._failure_audit = self._reconciled_proof
+            return result
         except (TreasuryTransportError, OSError, sqlite3.Error):
             return None
+
+    def _audit_result_v1(self, proof, dispatch, stage, delivery):
+        prior = (self._ready_proof, self._release_proof)
+        _require(all(previous is None or proof.facts["challenge"] != previous.facts["challenge"] for previous in prior),
+                 "STATION_COMMISSIONING_AUDIT_UNVERIFIED")
+        ready = _read_record(self.source_ledger, "source_ready")
+        _require(ready is None or proof.facts["claim_fingerprint"] == fingerprint_v1(ready),
+                 "CANDIDATE_CLAIM_READBACK_FAILED")
+        result = _read_record(self.source_ledger, "source_result")
+        _require(result is None or proof.facts["result_fingerprint"] == fingerprint_v1(result),
+                 "RECIPIENT_RESULT_READBACK_FAILED")
+        retained = _read_record(self.source_ledger, "source_receiver_status")
+        if retained is not None:
+            past = _verified(retained, "synthetic_candidate_status", self._peer.peer_key)
+            _require(all(proof.facts[key] == past[key] for key in (
+                "claim_fingerprint", "body_fingerprint", "result_fingerprint"))
+                and proof.facts["challenge"] != past["challenge"], "RECIPIENT_RESULT_READBACK_FAILED")
+        self._reconciled_proof = proof
+        return super()._audit_result_v1(proof, dispatch, stage, delivery)
+
+    def _current_audit_v1(self):
+        action = self._active_audit
+        controller = self._controller
+        _require(action is not None and controller._treasury_audit is action and action.handoff is self
+                 and action.disposition == "RUNNING" and not action.cancelled.is_set()
+                 and time.monotonic_ns() < action.deadline_ns and controller._root.operation is None
+                 and controller._root.completion_worker is None and controller._pending_ref is None,
+                 "STATION_COMMISSIONING_AUDIT_UNVERIFIED")
+        self._current_owner_v1()
+
+    def require_audit_consumed_v1(self):
+        with self._authority._lock, self._write_custody_v1(), _hold_candidate_heads_v1(self.source_ledger):
+            self._current_owner_v1()
+            self._read_hello_v1()
+            source = self._peer.signing_key.public_key()
+            confirmed = _station_confirmation_facts_v1(self._execution, source, self._settings, self._scope)
+            _require(confirmed["process"] != self._authority._process_ref, "STATION_COMMISSIONING_RESTART_REQUIRED")
+            offer = _read_record(self.source_ledger, "source_claim")
+            facts = _verified(offer, "synthetic_candidate_offer", source)
+            _exact(facts, {**self._scope, "endorsement_fingerprint": fingerprint_v1(self._endorsement),
+                           "execution_fingerprint": fingerprint_v1(self._execution)},
+                   ("dispatch", "receiver_nonce", "expires_ns"))
+            _require(_nonce(facts["dispatch"]) and _nonce(facts["receiver_nonce"])
+                     and type(facts["expires_ns"]) is int and 0 < facts["expires_ns"] <= confirmed["expires_ns"],
+                     "STATION_COMMISSIONING_AUDIT_UNVERIFIED")
+            return facts["dispatch"]
+
+    def _receipt_snapshot_v1(self):
+        with closing(sqlite3.connect(_ledger_path(self.source_ledger).as_uri() + "?mode=ro", uri=True,
+                                     timeout=0.05)) as database:
+            return tuple((purpose, fingerprint_v1(value)) for purpose, value in database.execute(
+                "SELECT purpose, signed_text FROM receipt ORDER BY purpose"))
+
+    def audit_consumed_v1(self):
+        action = self._controller._treasury_audit
+        self._active_audit = action
+        try:
+            with self._authority._lock, self._write_custody_v1(), _hold_candidate_heads_v1(self.source_ledger):
+                self._current_audit_v1()
+                dispatch = self.require_audit_consumed_v1()
+                before = self._receipt_snapshot_v1()
+            audit = self._reconcile_v1()
+            proof = self._reconciled_proof
+            _require(audit is not None and proof is not None and audit["dispatch_ref"] == dispatch
+                     and self._restart_audit_cleanup and self._restart_audit_exit == 0,
+                     "STATION_COMMISSIONING_AUDIT_UNVERIFIED")
+            with self._authority._lock, ExitStack() as fence:
+                with self._write_custody_v1():
+                    fence.enter_context(_hold_candidate_heads_v1(self.source_ledger))
+                    _require(self.require_audit_consumed_v1() == dispatch and self._receipt_snapshot_v1() == before,
+                             "STATION_COMMISSIONING_AUDIT_UNVERIFIED")
+                    evidence = self._status_observation_v1(proof)
+                    _, original = self._read_commissioning_proof_v1()
+                    if original is not None:
+                        _require(all(evidence["challenge_fingerprint"] != original["exchange"][key] for key in (
+                            "ready_challenge_fingerprint", "release_challenge_fingerprint", "failure_audit_challenge_fingerprint")),
+                            "STATION_COMMISSIONING_AUDIT_UNVERIFIED")
+                    restart = {**audit, "restart_action_state": "verified", "restart_scope_match": True,
+                               "restart_audit_proof_fingerprint": evidence["proof_fingerprint"],
+                               "restart_challenge_fingerprint": evidence["challenge_fingerprint"],
+                               "restart_audit_expiry": evidence["expiry"], "audit_exit": self._restart_audit_exit,
+                               "cleanup_state": "complete", "source_custody_unchanged": True,
+                               "receiver_custody_unchanged": "requires_private_verification",
+                               "redispatch_state": "not_attempted", "recovered_annotation_state": "absent"}
+                    facts = {"report": self._proof_report_v1(restart=restart),
+                             "originals": self._proof_material_v1(restart_audit=proof)}
+                    witness = _signed("station_commissioning_proof", facts, self._peer.signing_key)
+                    _exact(_verified(witness, "station_commissioning_proof", self._peer.signing_key.public_key()), facts)
+                self._current_audit_v1()
+                proof.current_v1()
+                self._restart_audit = witness
+                action.receipt = {**restart, "proof_fingerprint": fingerprint_v1(witness)}
+                return action.receipt
+        finally:
+            self._active_audit = None
 
 
 def _station_rehearsal_handoff_v1(controller):
