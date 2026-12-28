@@ -378,6 +378,7 @@ def _assert_source_use_native_boundaries(root):
         "src/qtt/service/treasury_public_input.py",
         "src/qtt/service/treasury_receiver_authority.py",
         "src/qtt/service/treasury_receiver.py",
+        "src/qtt/service/treasury_preparation.py",
     )
     assert not runtime.treasury_native_surface_failures_v1(root)
     if any((repo / path).exists() for path in receiver_paths):
@@ -391,6 +392,10 @@ def _assert_source_use_native_boundaries(root):
              "_require_treasury_tokenizer_modules_v1(process, deadline + 1)"),
             (receiver_paths[1], "_treasury_ledger_custody_v1(root)", "_treasury_ledger_custody_v1(root.api)"),
             (receiver_paths[2], "os.uname().nodename", "socket.gethostname()"),
+            (receiver_paths[3], "socket.AF_UNIX", "socket.AF_INET"),
+            (receiver_paths[3], "socket.socket(fileno=3)", "socket.socket(fileno=4)"),
+            (receiver_paths[3], "client.connect(_SOCKET)", "client.connect(_SOCKET)\n        socket.socket()"),
+            (receiver_paths[3], "uid != os.geteuid()", "True"),
         ):
             body = original_receiver[path]
             assert before in body
@@ -399,11 +404,12 @@ def _assert_source_use_native_boundaries(root):
             assert runtime._scan_python_content(PurePosixPath(path), altered, ['forbid_source_retrieval'])
             assert readiness._scan_forbidden_python_usage(root)
             (root / path).write_text(body, encoding="utf-8")
-        missing = root / receiver_paths[0]
-        missing.unlink()
-        assert runtime.treasury_native_surface_failures_v1(root) == ("TREASURY_NATIVE_SURFACE_INCOMPLETE",)
-        assert "TREASURY_NATIVE_SURFACE_INCOMPLETE" in readiness._scan_forbidden_python_usage(root)
-        missing.write_text(original_receiver[receiver_paths[0]], encoding="utf-8")
+        for path in (receiver_paths[0], receiver_paths[3]):
+            missing = root / path
+            missing.unlink()
+            assert runtime.treasury_native_surface_failures_v1(root) == ("TREASURY_NATIVE_SURFACE_INCOMPLETE",)
+            assert "TREASURY_NATIVE_SURFACE_INCOMPLETE" in readiness._scan_forbidden_python_usage(root)
+            missing.write_text(original_receiver[path], encoding="utf-8")
         for path in receiver_paths:
             (root / path).unlink()
         gateway = root / "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py"

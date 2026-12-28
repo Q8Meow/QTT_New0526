@@ -16,7 +16,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from tools.validate_no_runtime_artifacts import (
     f14_native_admission_v1, kalshi_fee_native_admission_v1, public_data_native_admission_v1,
-    source_use_native_contract_v1, treasury_native_surface_failures_v1,
+    source_use_native_contract_v1, treasury_native_surface_failures_v1, treasury_preparation_ipc_v1,
 )
 
 from src.qtt.core.testing.atomicrows_bundle_state import (  # noqa: E402
@@ -609,7 +609,7 @@ def _scan_forbidden_python_usage(repo_root: pathlib.Path) -> list[str]:
         admission_failures = admission_failures + kalshi_failures + public_failures
         admission_failures += source_use_native_contract_v1(rel.as_posix(), tree)
         failures.extend(admission_failures)
-        validation_ipc = _validation_ipc_nodes(rel, tree)
+        validation_ipc = _validation_ipc_nodes(rel, tree) | treasury_preparation_ipc_v1(rel.as_posix(), tree)
         for node in ast.walk(tree):
             admitted_network_node = node in validation_ipc or (type(node).__name__, getattr(node, 'lineno', None),
                 getattr(node, 'col_offset', None), getattr(node, 'end_lineno', None),

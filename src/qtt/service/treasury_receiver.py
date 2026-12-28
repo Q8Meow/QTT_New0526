@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import timedelta
@@ -24,6 +25,8 @@ from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 if TYPE_CHECKING:
@@ -1735,16 +1738,23 @@ def _initialize_station_binding_v1(ledger, pending, key, role):
     return fingerprint_v1(signed)
 
 
-def prepare_station_receiver_v1():
-    """Local bottomA package operation. No transport entry and no caller-selected path or key."""
+_STATION_PREPARE_STATE = Path("/var/lib/qtt/l09-station-rehearsal")
+_STATION_PREPARE_HELLO_GRANT = Path("/etc/qtt/l09-station-prepare-hello/authorization.json")
+_STATION_PREPARE_HELLO_UNIT = "qtt-l09-prepare-hello.service"
+
+
+def _station_preparation_identity_v1():
     _require(sys.platform == "linux", "WRONG_STATION_REHEARSAL_RECEIVER")
     import pwd
 
     _require(os.uname().nodename.split(".", 1)[0].lower() == "edgexpert-7aa9"
              and os.geteuid() != 0 and pwd.getpwuid(os.geteuid()).pw_name == "qtt-l09-rehearsal"
-             and not any(name in os.environ for name in ("SSH_ORIGINAL_COMMAND", "SSH_CONNECTION", "SSH_CLIENT")),
+             and not any(name.startswith("SSH_") for name in os.environ),
              "WRONG_STATION_REHEARSAL_RECEIVER")
-    directory = Path("/var/lib/qtt/l09-station-rehearsal")
+
+
+@contextmanager
+def _station_preparation_inputs_v1(directory):
     with ExitStack() as held:
         pins = []
 
@@ -1776,19 +1786,50 @@ def prepare_station_receiver_v1():
         recipient = Ed25519PrivateKey.from_private_bytes(read("recipient.ed25519", 32))
         _require(recipient.public_key().public_bytes_raw().hex() == settings["recipient_key"],
                  "STATION_REHEARSAL_KEY_MISMATCH")
-        custody = directory / "custody"
-        parent = custody.stat()
-        _require(custody.resolve(strict=True) == custody and stat.S_ISDIR(parent.st_mode)
-                 and parent.st_uid == os.geteuid() and not parent.st_mode & 0o077, "RECEIPT_STORAGE_NOT_PRIVATE")
-        check()
-        fresh = custody / settings["fixture"]
-        fresh.mkdir(mode=0o700, exist_ok=False)
-        ledger = fresh / "rehearsal.sqlite"
-        ledger.touch(mode=0o600, exist_ok=False)
-        binding = _initialize_station_binding_v1(ledger, pending, recipient, "receiver")
-        check()
-        _require(os.path.samestat(parent, custody.stat()), "STATION_PREPARATION_CHANGED")
-        return binding
+        yield pending, settings, recipient, check
+
+
+def _station_prepare_custody_v1(directory):
+    custody = directory / "custody"
+    parent = custody.stat()
+    _require(custody.resolve(strict=True) == custody and stat.S_ISDIR(parent.st_mode)
+             and parent.st_uid == os.geteuid() and not parent.st_mode & 0o077, "RECEIPT_STORAGE_NOT_PRIVATE")
+    return custody, parent
+
+
+def _station_prepare_storage_v1(directory, pending, settings, recipient, check):
+    custody, parent = _station_prepare_custody_v1(directory)
+    check()
+    fresh = custody / settings["fixture"]
+    fresh.mkdir(mode=0o700, exist_ok=False)
+    ledger = fresh / "rehearsal.sqlite"
+    ledger.touch(mode=0o600, exist_ok=False)
+    binding = _initialize_station_binding_v1(ledger, pending, recipient, "receiver")
+    check()
+    _require(os.path.samestat(parent, custody.stat()), "STATION_PREPARATION_CHANGED")
+    return binding
+
+
+def prepare_station_receiver_v1():
+    """Legacy local console entry. The Hello deployment retires this entry."""
+    _station_preparation_identity_v1()
+    directory = _STATION_PREPARE_STATE
+
+    def check_console():
+        for path in (_STATION_PREPARE_HELLO_GRANT.parent, directory / "prepare-claims"):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise TreasuryTransportError("STATION_PREPARATION_HELLO_REQUIRED")
+
+    check_console()
+    with _station_preparation_inputs_v1(directory) as (pending, settings, recipient, check):
+        def current():
+            check_console()
+            check()
+
+        return _station_prepare_storage_v1(directory, pending, settings, recipient, current)
 
 
 def _station_confirmation_facts_v1(raw, source, settings, scope):
@@ -1811,6 +1852,345 @@ def _station_commissioning_intent_v1(raw, source, scope):
     _require(type(facts["intent"]) is str and facts["intent"] in _COMMISSIONING_INTENTS,
              "STATION_COMMISSIONING_INTENT_INVALID")
     return facts
+
+
+_STATION_PREPARE_HELLO_SCHEMA = "QTT_L09_STATION_PREPARE_HELLO_AUTHORIZATION_V1"
+_STATION_PREPARE_HELLO_PURPOSE = "BOTTOMA_PREPARE_RECEIVER_ONCE"
+_STATION_PREPARE_HELLO_ORIGIN = "https://localhost"
+_STATION_PREPARE_HELLO_RP = "localhost"
+_STATION_PREPARE_HELLO_CLOCK_SKEW_NS = 2_000_000_000
+_STATION_PREPARE_HELLO_BINDINGS = (
+    "schema_version", "purpose", "role", "assignment", "fixture", "configuration_fingerprint",
+    "source_intent_fingerprint", "release_digest", "grant_ref",
+)
+_STATION_PREPARE_HELLO_RESPONSE_FIELDS = ("credential_id", "client_data", "authenticator_data", "signature")
+
+
+def _station_prepare_hello_b64_v1(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _station_prepare_hello_unb64_v1(value, minimum, maximum):
+    _require(type(value) is str and 0 < len(value) <= (maximum * 4 + 2) // 3,
+             "STATION_PREPARATION_HELLO_ENCODING_INVALID")
+    raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+    _require(minimum <= len(raw) <= maximum and _station_prepare_hello_b64_v1(raw) == value,
+             "STATION_PREPARATION_HELLO_ENCODING_INVALID")
+    return raw
+
+
+def _station_prepare_hello_public_key_v1(grant):
+    return ec.EllipticCurvePublicNumbers(int(grant["public_key_x"], 16), int(grant["public_key_y"], 16),
+                                         ec.SECP256R1()).public_key()
+
+
+def _station_prepare_hello_grant_v1(grant_wire, pending, intent_wire, release_digest):
+    """Validate the narrow protected owner grant and the exact signed source intent."""
+    _require(type(grant_wire) is bytes and 0 < len(grant_wire) <= FRAME_LIMIT and _nonce(release_digest),
+             "STATION_PREPARATION_HELLO_GRANT_INVALID")
+    parsed = _station_rehearsal_manifest_v1(pending)
+    _require(parsed is not None, "STATION_PREPARATION_HELLO_GRANT_INVALID")
+    settings, scope = parsed
+    _station_rehearsal_current_v1(settings)
+    source = Ed25519PublicKey.from_public_bytes(bytes.fromhex(settings["source_key"]))
+    _station_commissioning_intent_v1(intent_wire, source, scope)
+    grant = json.loads(grant_wire)
+    _require(type(grant) is dict and _canonical(grant) == grant_wire, "STATION_PREPARATION_HELLO_GRANT_INVALID")
+    _exact(grant, {"schema_version": _STATION_PREPARE_HELLO_SCHEMA, "state": "ACTIVE",
+                   "purpose": _STATION_PREPARE_HELLO_PURPOSE, "role": "receiver",
+                   "assignment": scope["assignment"], "fixture": scope["fixture"],
+                   "configuration_fingerprint": scope["configuration_fingerprint"],
+                   "source_intent_fingerprint": fingerprint_v1(intent_wire), "release_digest": release_digest,
+                   "enrollment_ref": settings["enrollment_ref"], "owner_ref": settings["owner_ref"]},
+           ("grant_ref", "credential_id", "public_key_x", "public_key_y", "backup_eligible", "counter_floor",
+            "issued_ns", "expires_ns"))
+    _require(all(_nonce(grant[key]) for key in ("grant_ref", "public_key_x", "public_key_y"))
+             and type(grant["backup_eligible"]) is bool and type(grant["counter_floor"]) is int
+             and 0 <= grant["counter_floor"] <= 2**32 - 1
+             and type(grant["issued_ns"]) is int and type(grant["expires_ns"]) is int
+             and settings["issued_ns"] <= grant["issued_ns"] <= time.time_ns() < grant["expires_ns"]
+             <= settings["expires_ns"], "STATION_PREPARATION_HELLO_GRANT_INVALID")
+    _station_prepare_hello_unb64_v1(grant["credential_id"], 1, 1024)
+    _station_prepare_hello_public_key_v1(grant)
+    return grant
+
+
+def _station_prepare_hello_bindings_v1(grant, grant_wire):
+    return {**{field: grant[field] for field in _STATION_PREPARE_HELLO_BINDINGS},
+            "authorization_fingerprint": fingerprint_v1(grant_wire)}
+
+
+def _station_prepare_hello_remote_current_v1(issued_ns, expires_ns):
+    now = time.time_ns()
+    _require(type(issued_ns) is int and type(expires_ns) is int and now < expires_ns
+             and issued_ns <= now + _STATION_PREPARE_HELLO_CLOCK_SKEW_NS
+             and 0 < expires_ns - issued_ns <= _WINDOW_NS, "WINDOW_CLOSED")
+
+
+def _station_prepare_hello_challenge_facts_v1(challenge_wire, recipient_public_key, pending, intent_wire,
+                                              release_digest, grant_wire):
+    grant = _station_prepare_hello_grant_v1(grant_wire, pending, intent_wire, release_digest)
+    settings, _ = _station_rehearsal_manifest_v1(pending)
+    _require(recipient_public_key.public_bytes_raw().hex() == settings["recipient_key"],
+             "STATION_REHEARSAL_KEY_MISMATCH")
+    facts = _verified(challenge_wire, "station_prepare_hello_challenge", recipient_public_key)
+    _exact(facts, _station_prepare_hello_bindings_v1(grant, grant_wire), ("receiver_nonce", "issued_ns", "expires_ns"))
+    _require(_nonce(facts["receiver_nonce"]) and type(facts["issued_ns"]) is int and type(facts["expires_ns"]) is int
+             and grant["issued_ns"] <= facts["issued_ns"] < facts["expires_ns"] <= grant["expires_ns"],
+             "STATION_PREPARATION_HELLO_CHALLENGE_INVALID")
+    _station_prepare_hello_remote_current_v1(facts["issued_ns"], facts["expires_ns"])
+    return facts
+
+
+def _station_prepare_hello_client_data_v1(challenge_wire):
+    challenge = bytes.fromhex(fingerprint_v1(b"QTT/L09/BOTTOMA/PREPARE_HELLO/CHALLENGE/V1\0" + challenge_wire))
+    return json.dumps({"type": "webauthn.get", "challenge": _station_prepare_hello_b64_v1(challenge),
+                       "origin": _STATION_PREPARE_HELLO_ORIGIN, "crossOrigin": False},
+                      separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def _station_prepare_hello_assertion_v1(raw):
+    _require(raw.operation == "GET", "STATION_PREPARATION_HELLO_ASSERTION_INVALID")
+    return _canonical({"credential_id": _station_prepare_hello_b64_v1(raw.key_id),
+                       "client_data": _station_prepare_hello_b64_v1(raw.client_data),
+                       "authenticator_data": _station_prepare_hello_b64_v1(raw.authenticator_data),
+                       "signature": _station_prepare_hello_b64_v1(raw.signature)})
+
+
+def _station_prepare_hello_response_v1(assertion_wire):
+    _require(type(assertion_wire) is bytes and 0 < len(assertion_wire) < FRAME_LIMIT,
+             "STATION_PREPARATION_HELLO_ASSERTION_INVALID")
+    response = json.loads(assertion_wire)
+    _require(type(response) is dict and set(response) == set(_STATION_PREPARE_HELLO_RESPONSE_FIELDS)
+             and _canonical(response) == assertion_wire, "STATION_PREPARATION_HELLO_ASSERTION_INVALID")
+    return (_station_prepare_hello_unb64_v1(response["credential_id"], 1, 1024),
+            _station_prepare_hello_unb64_v1(response["client_data"], 1, 512),
+            _station_prepare_hello_unb64_v1(response["authenticator_data"], 37, 37),
+            _station_prepare_hello_unb64_v1(response["signature"], 8, 72))
+
+
+def _verify_station_prepare_hello_assertion_v1(assertion_wire, challenge_wire, grant):
+    credential_id, client_data, authenticator_data, signature = _station_prepare_hello_response_v1(assertion_wire)
+    flags = authenticator_data[32]
+    counter = int.from_bytes(authenticator_data[33:], "big")
+    _require(credential_id == _station_prepare_hello_unb64_v1(grant["credential_id"], 1, 1024)
+             and client_data == _station_prepare_hello_client_data_v1(challenge_wire)
+             and authenticator_data[:32] == sha256(_STATION_PREPARE_HELLO_RP.encode("ascii")).digest()
+             and flags & 0x05 == 0x05 and flags & ~0x1d == 0 and bool(flags & 0x08) is grant["backup_eligible"]
+             and (not flags & 0x10 or bool(flags & 0x08))
+             and (counter > grant["counter_floor"] or counter == grant["counter_floor"] == 0),
+             "STATION_PREPARATION_HELLO_ASSERTION_INVALID")
+    try:
+        key = _station_prepare_hello_public_key_v1(grant)
+        key.verify(signature, authenticator_data + sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        raise TreasuryTransportError("STATION_PREPARATION_HELLO_ASSERTION_INVALID") from None
+    return counter
+
+
+def _station_prepare_hello_result_facts_v1(result_wire, recipient_public_key, challenge_wire, assertion_wire):
+    challenge = _verified(challenge_wire, "station_prepare_hello_challenge", recipient_public_key)
+    _station_prepare_hello_remote_current_v1(challenge["issued_ns"], challenge["expires_ns"])
+    _, client_data, authenticator_data, _ = _station_prepare_hello_response_v1(assertion_wire)
+    _require(client_data == _station_prepare_hello_client_data_v1(challenge_wire),
+             "STATION_PREPARATION_HELLO_RESULT_INVALID")
+    facts = _verified(result_wire, "station_prepare_hello_result", recipient_public_key)
+    _exact(facts, {**challenge, "state": "PREPARED", "challenge_fingerprint": fingerprint_v1(challenge_wire),
+                   "assertion_fingerprint": fingerprint_v1(assertion_wire),
+                   "counter": int.from_bytes(authenticator_data[33:], "big")},
+           ("claim_fingerprint", "station_binding_fingerprint", "prepared_ns"))
+    _require(_nonce(facts["claim_fingerprint"]) and _nonce(facts["station_binding_fingerprint"])
+             and type(facts["prepared_ns"]) is int and challenge["issued_ns"] <= facts["prepared_ns"]
+             < challenge["expires_ns"], "STATION_PREPARATION_HELLO_RESULT_INVALID")
+    return facts
+
+
+@contextmanager
+def _hold_station_prepare_hello_grant_v1(path):
+    group = os.getegid()
+    _require(group != 0, "STATION_PREPARATION_HELLO_GRANT_UNPROTECTED")
+
+    def protected_stat():
+        for parent in path.parent.parents:
+            state = parent.lstat()
+            _require(stat.S_ISDIR(state.st_mode) and state.st_uid == state.st_gid == 0
+                     and not state.st_mode & 0o022, "STATION_PREPARATION_HELLO_GRANT_UNPROTECTED")
+        directory = path.parent.lstat()
+        _require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0 and directory.st_gid == group
+                 and stat.S_IMODE(directory.st_mode) == 0o750, "STATION_PREPARATION_HELLO_GRANT_UNPROTECTED")
+        state = path.lstat()
+        _require(stat.S_ISREG(state.st_mode) and state.st_nlink == 1 and state.st_uid == 0 and state.st_gid == group
+                 and stat.S_IMODE(state.st_mode) == 0o640 and 0 < state.st_size <= FRAME_LIMIT,
+                 "STATION_PREPARATION_HELLO_GRANT_UNPROTECTED")
+        return state
+
+    initial = protected_stat()
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(descriptor, "rb") as stream:
+        grant_wire = stream.read(FRAME_LIMIT + 1)
+
+        def current():
+            stream.seek(0)
+            same_bytes = stream.read(FRAME_LIMIT + 1) == grant_wire
+            opened, named = os.fstat(stream.fileno()), protected_stat()
+            _require(same_bytes and initial.st_size == len(grant_wire)
+                     and os.path.samestat(initial, opened) and os.path.samestat(initial, named)
+                     and initial.st_ctime_ns == opened.st_ctime_ns == named.st_ctime_ns,
+                     "STATION_PREPARATION_HELLO_GRANT_WITHDRAWN")
+
+        current()
+        yield grant_wire, current
+
+
+@contextmanager
+def _station_prepare_hello_claims_v1(path):
+    _require(path.resolve(strict=True) == path, "STATION_PREPARATION_HELLO_CLAIMS_UNPROTECTED")
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        initial = os.fstat(descriptor)
+
+        def current():
+            named = path.lstat()
+            _require(stat.S_ISDIR(named.st_mode) and named.st_uid == os.geteuid()
+                     and stat.S_IMODE(named.st_mode) == 0o700 and path.resolve(strict=True) == path
+                     and os.path.samestat(initial, named), "STATION_PREPARATION_HELLO_CLAIMS_UNPROTECTED")
+
+        current()
+        yield descriptor, current
+    finally:
+        os.close(descriptor)
+
+
+def _station_prepare_hello_require_unspent_v1(claim_directory, fixture):
+    for suffix in ("claim", "result"):
+        try:
+            os.stat(f"{fixture}.{suffix}", dir_fd=claim_directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise TreasuryTransportError("STATION_PREPARATION_HELLO_ALREADY_CONSUMED")
+
+
+def _station_prepare_hello_retain_v1(claim_directory, fixture, purpose, wire):
+    name = f"{fixture}.{purpose}"
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(name, flags, 0o600, dir_fd=claim_directory)
+    except FileExistsError:
+        raise TreasuryTransportError("STATION_PREPARATION_HELLO_ALREADY_CONSUMED") from None
+    # Preserve even an incomplete file. A fresh release or grant cannot reset the fixture's claim.
+    with os.fdopen(descriptor, "w+b") as stream:
+        state = os.fstat(stream.fileno())
+        _require(stat.S_ISREG(state.st_mode) and state.st_nlink == 1 and state.st_uid == os.geteuid()
+                 and stat.S_IMODE(state.st_mode) == 0o600, "STATION_PREPARATION_HELLO_CLAIMS_UNPROTECTED")
+        _write(stream, wire)
+        os.fsync(stream.fileno())
+        os.fsync(claim_directory)
+        stream.seek(0)
+        named = os.stat(name, dir_fd=claim_directory, follow_symlinks=False)
+        _require(stream.read(len(wire) + 1) == wire and os.path.samestat(state, named) and named.st_nlink == 1,
+                 "STATION_PREPARATION_HELLO_CLAIM_READBACK_FAILED")
+
+
+def _station_prepare_hello_sync_binding_v1(directory, fixture):
+    custody = directory / "custody"
+    for path in (custody / fixture, custody):
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+@contextmanager
+def _station_prepare_hello_watchdog_v1(deadline_ns):
+    remaining = (deadline_ns - time.monotonic_ns()) / 1_000_000_000
+    _require(remaining > 0, "WINDOW_CLOSED")
+    watchdog = threading.Timer(remaining, os._exit, args=(124,))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+        watchdog.join(timeout=0.1)
+
+
+def _serve_station_prepare_hello_streams_v1(directory, release_digest, grant_wire, claim_directory,
+                                            check_authorization, incoming, outgoing):
+    with _station_preparation_inputs_v1(directory) as (pending, settings, recipient, check_inputs):
+        intent_wire = _read_line(incoming)
+        grant = _station_prepare_hello_grant_v1(grant_wire, pending, intent_wire, release_digest)
+        fixture = grant["fixture"]
+        _station_prepare_hello_require_unspent_v1(claim_directory, fixture)
+        custody, initial_custody = _station_prepare_custody_v1(directory)
+        try:
+            (custody / fixture).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise TreasuryTransportError("STATION_FRESH_STORAGE_REQUIRED")
+        issued_ns = time.time_ns()
+        _require(grant["issued_ns"] <= issued_ns < grant["expires_ns"], "WINDOW_CLOSED")
+        expires_ns = min(grant["expires_ns"], issued_ns + _WINDOW_NS)
+        deadline_ns = time.monotonic_ns() + expires_ns - issued_ns
+        facts = {**_station_prepare_hello_bindings_v1(grant, grant_wire), "receiver_nonce": secrets.token_hex(32),
+                 "issued_ns": issued_ns, "expires_ns": expires_ns}
+        challenge = _signed("station_prepare_hello_challenge", facts, recipient)
+
+        def current():
+            check_inputs()
+            check_authorization()
+            _, current_custody = _station_prepare_custody_v1(directory)
+            _require(os.path.samestat(initial_custody, current_custody), "STATION_PREPARATION_CHANGED")
+            _require(issued_ns <= time.time_ns() < expires_ns and time.monotonic_ns() < deadline_ns,
+                     "WINDOW_CLOSED")
+
+        with _station_prepare_hello_watchdog_v1(deadline_ns):
+            current()
+            _write_line(outgoing, challenge)
+            assertion = _read_line(incoming)
+            _require(incoming.read(1) == b"", "STATION_PREPARATION_HELLO_TRAILING_INPUT")
+            current()
+            counter = _verify_station_prepare_hello_assertion_v1(assertion, challenge, grant)
+            deadline_ns = min(deadline_ns, time.monotonic_ns() + _CANDIDATE_WORKER_SECONDS * 1_000_000_000)
+            assertion_facts = {**facts, "challenge_fingerprint": fingerprint_v1(challenge),
+                               "assertion_fingerprint": fingerprint_v1(assertion), "counter": counter}
+            with _station_prepare_hello_watchdog_v1(deadline_ns):
+                current()
+                claim = _signed("station_prepare_hello_claim", assertion_facts, recipient)
+                _station_prepare_hello_retain_v1(claim_directory, fixture, "claim", claim)
+                current()
+                binding = _station_prepare_storage_v1(directory, pending, settings, recipient, current)
+                _station_prepare_hello_sync_binding_v1(directory, fixture)
+                current()
+                result = _signed("station_prepare_hello_result", {**assertion_facts, "state": "PREPARED",
+                                 "claim_fingerprint": fingerprint_v1(claim), "station_binding_fingerprint": binding,
+                                 "prepared_ns": time.time_ns()}, recipient)
+                _station_prepare_hello_retain_v1(claim_directory, fixture, "result", result)
+                current()
+                _write_line(outgoing, result)
+
+
+def serve_station_prepare_hello_v1(release_digest, incoming, outgoing):
+    """Run one fixed preparation through the verified local system-manager unit."""
+    _station_preparation_identity_v1()
+    invocation = os.environ.get("INVOCATION_ID", "")
+    _require(os.getppid() == 1 and not any(os.isatty(fd) for fd in (0, 1, 2))
+             and not any(name in os.environ for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"))
+             and len(invocation) == 32 and all(char in "0123456789abcdef" for char in invocation)
+             and os.environ.get("SYSTEMD_EXEC_PID") == str(os.getpid()), "WRONG_STATION_PREPARATION_HELLO_UNIT")
+    with Path("/proc/self/cgroup").open("r", encoding="ascii") as cgroup:
+        _require(cgroup.read(4096).splitlines() == ["0::/system.slice/" + _STATION_PREPARE_HELLO_UNIT],
+                 "WRONG_STATION_PREPARATION_HELLO_UNIT")
+    directory = _STATION_PREPARE_STATE
+    with (_hold_station_prepare_hello_grant_v1(_STATION_PREPARE_HELLO_GRANT) as (grant_wire, check_grant),
+          _station_prepare_hello_claims_v1(directory / "prepare-claims") as (claim_directory, check_claims)):
+        def check_authorization():
+            check_grant()
+            check_claims()
+
+        _serve_station_prepare_hello_streams_v1(directory, release_digest, grant_wire, claim_directory,
+                                                check_authorization, incoming, outgoing)
 
 
 class _CommissioningPayloadWitnessV1:

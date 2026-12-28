@@ -179,8 +179,245 @@ def test_public_gateway_blocks_uncommissioned_source_before_any_transport(
 
 
 def test_station_commissioning_custody_and_scope(monkeypatch, tmp_path):
+    _assert_disabled_proof_transport(monkeypatch, tmp_path)
     with _enrolled_station_rehearsal(monkeypatch, tmp_path / "station", verify_native_custody=True) as station:
         _assert_station_scope_denials(station)
+
+
+def _assert_disabled_proof_transport(monkeypatch, tmp_path):
+    """Use in-memory pipes only. No executable, SSH connection or Linux service."""
+    from src.qtt.service import treasury_preparation as bridge, treasury_receiver_authority as authority
+
+    station = tmp_path / "protected station"
+    with monkeypatch.context() as patch:
+        patch.setattr(authority, "_ssh_argv", lambda path, windows: (
+            "pinned-ssh", "-o", "StrictHostKeyChecking=yes", "-i",
+            str(path / "ssh-identity"), "other@bottomA", "other"))
+        argv = bridge._proof_argv_v1(station)
+        assert argv[:3] == ("pinned-ssh", "-o", "StrictHostKeyChecking=yes")
+        assert argv[-4:] == ("-i", str(station / "proof-identity"), "qtt-l09-proof@bottomA", "qtt-l09-prepare-proof")
+        assert "PreferredAuthentications=publickey" in argv and "ControlPath=none" in argv
+    env = {"SSH_ORIGINAL_COMMAND": "qtt-l09-prepare-proof", "SSH_CLIENT": "10.250.0.1 54321 22",
+           "SSH_CONNECTION": "10.250.0.1 54321 10.250.0.2 22"}
+    bridge._proof_route_v1(env)
+    for altered in ({"SSH_TTY": "1"}, {"SSH_ORIGINAL_COMMAND": "qtt-l09-station-rehearsal"},
+                    {"SSH_ORIGINAL_COMMAND": "qtt-l09-prepare-proof extra"}, {"SSH_CLIENT": "10.250.0.1 54320 22"},
+                    {"SSH_CONNECTION": "10.250.0.1 54321 10.250.0.3 22"}):
+        with pytest.raises(ValueError):
+            bridge._proof_route_v1({**env, **altered})
+
+    def relay(raw, reply, observed):
+        request, output = io.BytesIO(), io.BytesIO()
+        try:
+            bridge._relay_frames_v1(io.BytesIO(raw), output, io.BytesIO(reply), request,
+                                    lambda: observed.append("eof"))
+        finally:
+            observed.extend([request.getvalue(), output.getvalue()])
+
+    sent, received = b"intent\nproof\n", b"challenge\nresult\n"
+    events = []
+    relay(sent, received, events)
+    assert events == ["eof", sent, received]
+    for invalid in (sent + b"extra\n", sent[:-1], b"intent\n" + b"x" * 4096 + b"\n"):
+        events = []
+        with pytest.raises(ValueError):
+            relay(invalid, received, events)
+        assert events == [b"intent\n", b"challenge\n"]
+    events = []
+    with pytest.raises(ValueError):
+        relay(sent, received + b"extra", events)
+    assert events == ["eof", sent, b"challenge\n"]
+
+    class Sink(io.BytesIO):
+        def close(self):
+            if not self.closed:
+                self.snapshot = self.getvalue()
+            super().close()
+
+    for outcome in ("approved", "withdrawn", "late_stop", "bad_exit", "trailing"):
+        sink = Sink()
+        output = received + (b"x" if outcome == "trailing" else b"")
+        child = SimpleNamespace(stdin=sink, stdout=io.BytesIO(output),
+                                wait=lambda timeout: int(outcome == "bad_exit"), poll=lambda: 0)
+        withdrawn = Event()
+        channel = bridge._ProofChannel(child, time.monotonic_ns() + 10_000_000_000,
+                                       withdrawn.is_set, lambda: None)
+        with pytest.raises(ValueError):
+            channel.submit_v1(b"proof", before_write=lambda: None)
+        assert channel.challenge_v1(b"intent") == b"challenge"
+        with pytest.raises(ValueError):
+            channel.challenge_v1(b"intent")
+
+        def decide():
+            if outcome == "withdrawn":
+                raise ValueError("withdrawn")
+            if outcome == "late_stop":
+                withdrawn.set()
+
+        if outcome == "approved":
+            assert channel.submit_v1(b"proof", before_write=decide) == b"result"
+            assert sink.snapshot == sent
+        else:
+            with pytest.raises(ValueError):
+                channel.submit_v1(b"proof", before_write=decide)
+            if outcome in ("withdrawn", "late_stop"):
+                assert sink.getvalue() == b"intent\n"
+        with pytest.raises(ValueError):
+            channel.submit_v1(b"proof", before_write=lambda: None)
+        sink.close()
+
+
+def _assert_bottoma_preparation(patch, root, path, files, pending, intent, private, peer, expected, target, windows):
+    """Connect the actual preview, FIDO verifiers and disabled gate using in-memory pipes."""
+    import ctypes
+    from queue import Queue
+    from src.qtt.service import owner_source_use, owner_source_use_windows as native, treasury_preparation as bridge
+    from tests.stage1_prediction_markets.qku_computation_control_plane.security.test_deserialization_safety import (
+        _source_use_signed_response,
+    )
+
+    settings, scope = receiver._station_rehearsal_manifest_v1(pending)
+    slot = path / "handoff" / scope["fixture"] / "bottoma-preparation.json"
+    policy = path / "bottoma-preparation-grant.json"
+    public = private.public_key().public_numbers()
+    grant = {"schema_version": receiver._STATION_PREPARE_HELLO_SCHEMA, "state": "ACTIVE",
+             "purpose": "BOTTOMA_PREPARE_RECEIVER_ONCE", "role": "receiver", "assignment": scope["assignment"],
+             "fixture": scope["fixture"], "configuration_fingerprint": scope["configuration_fingerprint"],
+             "source_intent_fingerprint": receiver.fingerprint_v1(intent), "release_digest": "b" * 64,
+             "grant_ref": "a" * 64, "enrollment_ref": settings["enrollment_ref"], "owner_ref": settings["owner_ref"],
+             "credential_id": root.enrollment.key_id_b64, "public_key_x": f"{public.x:064x}",
+             "public_key_y": f"{public.y:064x}", "backup_eligible": False, "counter_floor": 0,
+             "issued_ns": settings["issued_ns"], "expires_ns": settings["expires_ns"]}
+    original = receiver._canonical(grant)
+    files.update({slot: b"", policy: original, path / "commissioning-intent.json": intent,
+                  path / "proof-identity": b"synthetic, never used"})
+    (target / "custody").mkdir(parents=True)
+    controller = owner_source_use._create_owner_source_use_controller_v1(root)
+    for changes in ({"release_digest": ""}, {"purpose": "USE_ADMIT"}, {"configuration_fingerprint": "f" * 64},
+                    {"state": "WITHDRAWN"}, {"expires_ns": settings["issued_ns"]}, {"credential_id": "bad"}):
+        files[policy] = receiver._canonical({**grant, **changes})
+        with pytest.raises((ValueError, RuntimeError)):
+            controller.preview_treasury_bottoma_preparation_v1()
+        assert not files[slot] and root.operation is None
+    files[policy] = original
+    claims, starts, failures = {}, [], []
+
+    def retain(store, fixture, purpose, data):
+        assert store is claims and fixture == scope["fixture"]
+        assert (fixture, purpose) not in claims
+        claims[fixture, purpose] = data
+
+    def fresh(store, fixture):
+        if (fixture, "claim") in store:
+            raise receiver.TreasuryTransportError("SPENT")
+
+    def start(directory, raw, plan, signer, current):
+        current()
+        assert signer is peer and plan == settings and raw == pending
+        claim = receiver._verified(claims[scope["fixture"], "claim"], "station_prepare_hello_claim", peer.public_key())
+        assert claim["counter"] == 1 and not starts
+        starts.append(claim)
+        ledger = directory / "custody" / plan["fixture"] / "rehearsal.sqlite"
+        ledger.parent.mkdir(mode=0o700)
+        ledger.touch(mode=0o600)
+        return receiver._initialize_station_binding_v1(ledger, raw, signer, "receiver")
+
+    class Pipe:
+        def __init__(self):
+            self.lines = Queue()
+            self.frames = []
+
+        def write(self, data):
+            self.frames.append(bytes(data))
+            self.lines.put(bytes(data))
+            return len(data)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.lines.put(b"")
+
+        def readline(self, size):
+            return self.lines.get(timeout=5)
+
+        read = readline
+
+    sent, received = Pipe(), Pipe()
+
+    def gate():
+        try:
+            receiver._serve_station_prepare_hello_streams_v1(target, grant["release_digest"], original, claims,
+                                                              lambda: None, sent, received)
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            received.close()
+
+    service = Thread(target=gate, daemon=True)
+
+    def wait(timeout):
+        service.join(timeout)
+        assert not service.is_alive()
+        return int(bool(failures))
+
+    def spawn(argv):
+        assert argv[-4:] == ("-i", str(path / "proof-identity"), "qtt-l09-proof@bottomA", "qtt-l09-prepare-proof")
+        service.start()
+        return SimpleNamespace(stdin=sent, stdout=received, wait=wait, kill=sent.close,
+                               poll=lambda: None if service.is_alive() else int(bool(failures)))
+
+    patch.setattr(receiver, "_station_preparation_inputs_v1",
+                  lambda directory: nullcontext((pending, settings, peer, lambda: None)))
+    patch.setattr(receiver, "_station_prepare_hello_retain_v1", retain)
+    patch.setattr(receiver, "_station_prepare_custody_v1",
+                  lambda directory: (directory / "custody", (directory / "custody").stat()))
+    patch.setattr(receiver, "_station_prepare_hello_require_unspent_v1", fresh)
+    patch.setattr(receiver, "_station_prepare_storage_v1", start)
+    patch.setattr(receiver, "_station_prepare_hello_sync_binding_v1", lambda *_: None)
+    patch.setattr(receiver, "_station_prepare_hello_watchdog_v1", lambda _: nullcontext())
+    patch.setattr(receiver, "_spawn", spawn)
+    patch.setattr(bridge, "os", SimpleNamespace(environ={"SystemRoot": str(windows)}))
+    patch.setattr(native, "_webauthn_table_v1", lambda actual: (
+        SimpleNamespace(WebAuthNGetCancellationId=lambda _: 0, WebAuthNCancelCurrentOperation=lambda _: 0),
+        SimpleNamespace(GUID=ctypes.c_uint64)))
+    patch.setattr(native, "_acquire_native_response_v1", lambda actual, operation: (
+        _source_use_signed_response(private, operation.authentication, handle=b"u" * 32), root.sid, root.sid))
+    preview = controller.preview_treasury_bottoma_preparation_v1()
+    assert preview["release_digest"] == grant["release_digest"] and not service.is_alive()
+    controller.start_treasury_bottoma_preparation_v1(preview["preview_ref"])
+    action = controller._bottoma_preparation
+    try:
+        deadline = time.monotonic() + 5
+        while root.operation is None and action.worker.is_alive() and time.monotonic() < deadline:
+            controller._advance_bottoma_preparation_v1()
+            time.sleep(0.005)
+        assert root.operation is not None
+        root.operation.worker.join(5)
+        reference, response, error = native._take_native_completion_v1(root)
+        assert error is None
+        controller.complete_action_v1(reference, response)
+        action.worker.join(5)
+    finally:
+        if action.worker.is_alive():
+            controller.cancel_v1()
+            sent.close()
+            action.worker.join(5)
+    assert not failures and not service.is_alive() and not action.worker.is_alive()
+    assert controller.read_treasury_bottoma_preparation_status_v1()["disposition"] == "PREPARED"
+    assert len(starts) == 1 and files[slot] == claims[scope["fixture"], "result"]
+    assert receiver._verified(files[slot], "station_prepare_hello_result", peer.public_key())[
+        "station_binding_fingerprint"] == expected
+    assert len(sent.frames) == len(received.frames) == 2
+    assertion = sent.frames[1].rstrip(b"\n")
+    assert set(json.loads(assertion)) == {"credential_id", "authenticator_data", "client_data", "signature"}
+    with pytest.raises(receiver.TreasuryTransportError):
+        receiver._verify_station_prepare_hello_assertion_v1(assertion, b"another challenge", grant)
+    with pytest.raises(receiver.TreasuryTransportError):
+        receiver._verify_station_prepare_hello_assertion_v1(intent, received.frames[0].rstrip(b"\n"), grant)
+    with pytest.raises((ValueError, RuntimeError)):
+        controller.preview_treasury_bottoma_preparation_v1()
+    assert len(starts) == 1
 
 
 def test_read_only_operational_custody_requires_current_independent_originals():
@@ -676,7 +913,8 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
     with _synthetic_source_use_root(enrollment=enrollment, private=private) as protected:
         if verify_native_custody:
             with monkeypatch.context() as boundary:
-                _assert_station_native_custody(boundary, protected.root, tmp_path, manifest, source_key, settings.intent)
+                _assert_station_native_custody(boundary, protected.root, tmp_path, manifest, source_key, settings.intent,
+                                               private)
         argv_type = treasury_receiver_authority._StationRehearsalArgvV1
         station.argv = argv_type(
             ("test-station-stdio",), protected.root, source_directory.parent.parent,
@@ -767,7 +1005,7 @@ def _enrolled_station_rehearsal(monkeypatch, tmp_path, *, verify_native_custody=
         assert not recipient_access
 
 
-def _assert_station_native_custody(monkeypatch, root, directory, manifest, source_key, intent):
+def _assert_station_native_custody(monkeypatch, root, directory, manifest, source_key, intent, private):
     import ctypes
 
     from src.qtt.service import owner_source_use, owner_source_use_windows as native, treasury_receiver_authority as authority
@@ -813,7 +1051,8 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
 
     def open_slot(name, access, sharing, security, creation, flags, template):
         member = Path(name)
-        assert member == handoff_directory / ledger.parent.name / "source-preparation.json"
+        assert member.parent == handoff_directory / ledger.parent.name
+        assert member.name in ("source-preparation.json", "bottoma-preparation.json")
         assert (access, sharing, security, creation, flags, template) == (0x120083, 0, None, 3, 0x200000, None)
         slot_events.append(("open", member))
         if member not in files:
@@ -1011,6 +1250,12 @@ def _assert_station_native_custody(monkeypatch, root, directory, manifest, sourc
         assert purpose == "station_binding" and receiver.fingerprint_v1(signed) == digest
         assert receiver._verified(signed, "station_rehearsal_ledger", signer.public_key()) == {**scope, "role": role}
     _assert_receiver_preparation(monkeypatch, directory / "receiver-package", disabled, pending, peer_key, peer_binding)
+    with monkeypatch.context() as gate:
+        _assert_bottoma_preparation(gate, root, path, files, pending, signed_intent, private, peer_key,
+                                    peer_binding, directory / "offline-target", windows)
+    assert files[slot] == exact and files[path / "station.json"] == disabled
+    assert receiver._read_record(ledger, "source_claim") is None
+    assert receiver._read_record(ledger, "source_confirmation") is None
 
     _, _, uncertain = reserve_fixture(receiver._canonical({**manifest, "fixture": "d" * 64}))
     files[uncertain] = b""
@@ -1117,6 +1362,9 @@ def _assert_receiver_preparation(monkeypatch, directory, disabled, pending, peer
 
     with monkeypatch.context() as local:
         local.setattr(receiver, "Path", fixture_path)
+        local.setattr(receiver, "_STATION_PREPARE_STATE", PrivatePath(directory))
+        grant = directory / "protected-policy" / "authorization.json"
+        local.setattr(receiver, "_STATION_PREPARE_HELLO_GRANT", grant)
         local.setattr(receiver, "sys", SimpleNamespace(platform="linux"))
         local.setitem(sys.modules, "pwd", SimpleNamespace(getpwuid=lambda uid: role))
         local.setattr(receiver, "os", SimpleNamespace(
@@ -1131,6 +1379,13 @@ def _assert_receiver_preparation(monkeypatch, directory, disabled, pending, peer
             receiver.prepare_station_receiver_v1()
         assert not list((directory / "custody").iterdir())
         role.pw_name = "qtt-l09-rehearsal"
+        # A withdrawn or missing grant under headless policy never falls back
+        # to the legacy console path, even for a correctly identified role.
+        grant.parent.mkdir()
+        with pytest.raises(receiver.TreasuryTransportError, match="^STATION_PREPARATION_HELLO_REQUIRED$"):
+            receiver.prepare_station_receiver_v1()
+        assert not list((directory / "custody").iterdir())
+        grant.parent.rmdir()
         assert receiver.prepare_station_receiver_v1() == expected
         with pytest.raises(FileExistsError):
             receiver.prepare_station_receiver_v1()
