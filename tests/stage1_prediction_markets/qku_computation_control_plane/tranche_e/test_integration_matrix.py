@@ -468,11 +468,15 @@ def _exercise_lp08_svc1_cold_acceptance(tmp_path, *, missing_gate_only=False):
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import LP08ResearchStoreV1, _lp08_ref_v1
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.service import _read_public_agent_policy_evaluation_v1
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.sqlite_reference import _SQLiteReferenceTransactionV1
-    from tests.source_evidence.test_s1_pit_data_phase_a_01 import _assert_lp02_kalshi_native_translation
+    from tests.source_evidence.test_s1_pit_data_phase_a_01 import (
+        _LP08_COLD_ACCEPTANCE_CAPTURE_SECONDS, _assert_lp02_kalshi_native_translation,
+        _exercise_lp08_contemporary_kalshi_source,
+    )
     from tests.stage1_prediction_markets.qku_computation_control_plane.tranche_b.test_service_operations import (
         FORMULA_INPUT_AUTHORITY_BY_MATH_ID, OwnerValuePacketV1, PointInTimeClocksV1, _common, _context, _text_record,
     )
 
+    reservation_lifetime_seconds = 20 if missing_gate_only else 40
     observed = []
 
     def run(publication, *, venue_owner=None):
@@ -511,8 +515,6 @@ def _exercise_lp08_svc1_cold_acceptance(tmp_path, *, missing_gate_only=False):
         registry = input_resolver._join_public_owner_dependencies_v1(registry=registry, dependencies=payout_registry)
         if missing_gate_only:
             return study(publication, venue_owner, context, registry, active_started)
-        from tests.source_evidence.test_s1_pit_data_phase_a_01 import _exercise_lp08_contemporary_kalshi_source
-
         def foreign_original(foreign_publication, *, venue_owner):
             foreign = _require_public_publication_handle_v1(publication=foreign_publication)
             assert foreign[10] == entry[10] and foreign[4][0].metadata_id != entry[4][0].metadata_id
@@ -540,7 +542,7 @@ def _exercise_lp08_svc1_cold_acceptance(tmp_path, *, missing_gate_only=False):
         origin = "SYN::LP08::OWNER_DIRECTION"
         decision_ref = store.admit_research_intent_v1(publication=publication, operation_context=context,
             proposed_specification=proposal, origin_ref=origin, hypothesis_id="LP08::MEASURE_FULL_SPREAD",
-            expires_utc_ns=base_clock() + 20_000_000_000, owner_context=contexts.owner)
+            expires_utc_ns=base_clock() + reservation_lifetime_seconds * 1_000_000_000, owner_context=contexts.owner)
         with store._database_v1(read_only=True) as reader:
             _, intent = store._read_v1(reader, "WORKFLOW_RESERVATION", _lp08_ref_v1("WORKFLOW_RESERVATION", decision_ref))
         peer_ref = next(iter(policy_store().snapshot.agent_orch_receipt_refs_by_candidate_id.values()))
@@ -959,17 +961,20 @@ def _exercise_lp08_svc1_cold_acceptance(tmp_path, *, missing_gate_only=False):
                 submission=ResearchSubmissionV1("LP08::SECONDARY_INTAKE", ResearchSubmissionKindV1.FORMULA,
                     review_ref, "MATH-04", "1.1R1", "Independent intake cites the original spread reconstruction"),
                 candidate=research_candidate, reader_principal="commander_agent", reader_bundle_ref=producers[1].bundle_id,
-                context_ref=context.context_id, expires_at=at + timedelta(seconds=45), owner_context=contexts.owner,
+                context_ref=context.context_id, expires_at=at + timedelta(seconds=_LP08_COLD_ACCEPTANCE_CAPTURE_SECONDS),
+                owner_context=contexts.owner,
                 author_bundle_ref=intake_author.bundle_id,
             )
             reservation_ref = _lp08_ref_v1("WORKFLOW_RESERVATION", decision_ref)
             with store._database_v1(read_only=True) as adapter:
                 original_reservation = store._read_v1(adapter, "WORKFLOW_RESERVATION", reservation_ref)
             def admit_supplement(ref):
+                expires = base_clock() + reservation_lifetime_seconds * 1_000_000_000
+                assert expires > original_reservation[0].expires_utc_ns
                 return store.admit_research_intent_v1(
                     publication=publication, operation_context=context, proposed_specification=proposal,
                     origin_ref=ref, hypothesis_id="LP08::MEASURE_FULL_SPREAD",
-                    expires_utc_ns=base_clock() + 40_000_000_000, owner_context=contexts.owner,
+                    expires_utc_ns=expires, owner_context=contexts.owner,
                 )
 
             before_supplement = row_counts()
@@ -1157,6 +1162,7 @@ else:
         assert child.returncode == 0 and child.stdout.strip() == "LP08_DISCONNECTED_SOURCE_OWNER_DENIED", child.stderr
         expiry_clock = [None]
         _, expiry_context, expiry_reader = open_cold_reader(lambda: base_clock() if expiry_clock[0] is None else expiry_clock[0])
+        assert accepted.expires_utc_ns <= original_reservation[0].expires_utc_ns < trust.expires_utc_ns
         expiry_clock[0] = accepted.expires_utc_ns
         with pytest.raises(ComputationControlPlaneError, match="AUTHORITY_CLOCK_EXPIRED"):
             expiry_reader.read_research_proposal_v1(item_ref, reader_context=expiry_context)
@@ -1169,7 +1175,11 @@ else:
 
     with pytest.MonkeyPatch.context() as temporary_root:
         temporary_root.setattr(tempfile, "tempdir", str(tmp_path))
-        _assert_lp02_kalshi_native_translation(research_case=run, fresh_matching=not missing_gate_only)
+        if missing_gate_only:
+            _assert_lp02_kalshi_native_translation(research_case=run)
+        else:
+            # LP03 prepares the method before LP08 starts its 60-second enrollment.
+            _exercise_lp08_contemporary_kalshi_source(run, cold_acceptance=True)
     assert len(observed) == 1
 
 

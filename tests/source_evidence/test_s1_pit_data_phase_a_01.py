@@ -4237,13 +4237,17 @@ def _assert_lp02_kalshi_trade(contract,source,metadata,request,wall,*,research_c
     _assert_lp02_public_references(contract,source,metadata,request,catalog_requests,catalog_bodies,wall)
 
 
-def _exercise_lp08_contemporary_kalshi_source(callback, *, alternative_grid=False):
+_LP08_COLD_ACCEPTANCE_CAPTURE_SECONDS = 90
+
+
+def _exercise_lp08_contemporary_kalshi_source(callback, *, alternative_grid=False, cold_acceptance=False):
     """One original activated/reopened offline publication using actual local clocks."""
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import (
         PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1, _PUBLIC_LP08_MATCHED_OWNER_CONSUMERS_V1,
     )
 
-    assert callable(callback)
+    assert callable(callback) and type(cold_acceptance) is bool
+    assert not (cold_acceptance and alternative_grid)
     moment = datetime.now(UTC)
     contract, binding, metadata, stream, wall = _lp02_kalshi_seed(capture_moment=moment)
     source, metadata, catalog, catalog_bodies = _assert_lp02_kalshi_metadata(contract, binding, metadata, stream, wall)
@@ -4288,6 +4292,7 @@ def _exercise_lp08_contemporary_kalshi_source(callback, *, alternative_grid=Fals
         tuple(json.dumps(row) for row in bodies),
         expected_book=("0.495","0.51","0.5025","0.015",(2,67)),
         research_case=callback, matching_capture_moment=moment,
+        lp08_cold_acceptance=cold_acceptance,
     )
 
 
@@ -22231,7 +22236,7 @@ def _assert_lp02_https_deadline(permission,request):
                 session.close_v1()
 
 
-def _assert_lp02_publication_service(contract,source_binding,metadata,requests,http_bodies,ws_bodies,*,expected_price=None,expected_book=None,expected_lifecycle_blocked=False,expected_reference=None,expected_preliminary='UNSELECTED',expected_sequence_unavailable=False,fee_case=None,expected_capture_denial=None,separate_refresh_sources=False,continuity_failure=None,exercise_https_deadline=False,terminal_case=None,research_case=None,matching_capture_moment=None):
+def _assert_lp02_publication_service(contract,source_binding,metadata,requests,http_bodies,ws_bodies,*,expected_price=None,expected_book=None,expected_lifecycle_blocked=False,expected_reference=None,expected_preliminary='UNSELECTED',expected_sequence_unavailable=False,fee_case=None,expected_capture_denial=None,separate_refresh_sources=False,continuity_failure=None,exercise_https_deadline=False,terminal_case=None,research_case=None,matching_capture_moment=None,lp08_cold_acceptance=False):
     """Original synthetic transport through real file commits, issuance and service."""
     import time
     from types import MappingProxyType, SimpleNamespace
@@ -22250,10 +22255,15 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
         _assert_lp02_scalar_service, _assert_lp02_book_services)
 
     moment=(_T0+timedelta(seconds=1) if terminal_case is None else terminal_case['moment'])
+    assert type(lp08_cold_acceptance) is bool and (matching_capture_moment is not None or not lp08_cold_acceptance)
     if matching_capture_moment is not None:
         assert research_case is not None and terminal_case is None and fee_case is None
         moment = matching_capture_moment
     wall=_native_utc_nanoseconds(moment.isoformat())
+    capture_seconds = _LP08_COLD_ACCEPTANCE_CAPTURE_SECONDS if lp08_cold_acceptance else 45
+    retention_seconds = capture_seconds + 15
+    retention_ns = retention_seconds * 1_000_000_000
+    retention_expiry_ns = wall + retention_ns
     operations=tuple(dict.fromkeys(row.operation_id for row in requests))
     authenticated=any(op in {'K_WS','P_WS'} for op in operations)
     account_required=authenticated or fee_case is not None
@@ -22262,7 +22272,7 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
         # A finite local clock grade for this fixture only. Every real response
         # fence rechecks the bracket. Reserve the grade inside both deadlines.
         uncertainty = reserve = 100_000
-        budget_deadline = time.monotonic_ns() + 60_000_000_000 - reserve
+        budget_deadline = time.monotonic_ns() + retention_ns - reserve
     budget=PublicCaptureBudgetV1(len(requests),len(http_bodies)+len(ws_bodies),65536,8192,1,64,262144,
         1_000_000_000,1_000_000_000,1_000_000_000,30_000_000_000,0,min(4,len(http_bodies)+len(ws_bodies)),0,
         uncertainty,budget_deadline)
@@ -22273,12 +22283,20 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
         contract.source_contract_version,source_binding.source_ids,source_binding.allowed_operation_ids,(metadata.instrument_id,),
         'PHASE_A_PUBLIC_DATA_INTERNAL','BOUNDED_LOCAL_DURABLE','NO_REDISTRIBUTION_NO_EXTERNAL_AI_FORWARDING',
         'SYN::SCALAR_ACCOUNT' if account_required else None,'SYN::SCALAR_ALIAS' if authenticated else None,
-        'SYN::SCALAR_ROOT',wall+60_000_000_000,source_binding.permitted_consumer_ids,budget,2,receive_scopes)
+        'SYN::SCALAR_ROOT',retention_expiry_ns,source_binding.permitted_consumer_ids,budget,2,receive_scopes)
     capture=PublicCaptureRequestV1(requests[0].capture_request_ref,scope,(source_binding.binding_id,),
-        'SYN::SCALAR_ACCOUNT_QUALIFICATION' if account_required else None,wall+45_000_000_000-reserve,operations,
+        'SYN::SCALAR_ACCOUNT_QUALIFICATION' if account_required else None,
+        wall + capture_seconds * 1_000_000_000 - reserve,operations,
         (metadata.instrument_id,),'SYN::SCALAR_SESSION','PHASE_A_PUBLIC_CAPTURE')
     _,review,review_facts,declaration=_source_use_action_proposals(
         moment if terminal_case is None else terminal_case['terms_reviewed_at'])
+    if lp08_cold_acceptance:
+        retention_expiry = moment + timedelta(seconds=retention_seconds)
+        review = replace(review, claimed_expires_at_utc=retention_expiry)
+        review_facts = replace(review_facts, source_expires_at_utc=retention_expiry)
+        declaration = replace(declaration, claimed_expires_at_utc=retention_expiry)
+        source_binding = replace(source_binding, expires_at_ns=retention_expiry_ns)
+        metadata = replace(metadata, expires_at_ns=retention_expiry_ns)
     qualified=()
     additional_sources=()
     if fee_case is not None:
@@ -22404,7 +22422,7 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
             event_id_or_none=metadata.event_id_or_none, series_id_or_none=metadata.series_id_or_none,
             product_class=metadata.product_class, price_orientation=metadata.price_orientation,
             payout_amount_or_none="1", payout_basis_or_none="USD_PER_CONTRACT",
-            effective_from_ns=0, effective_until_ns=wall+60_000_000_000, generation=1,
+            effective_from_ns=0, effective_until_ns=retention_expiry_ns, generation=1,
             grid_rules_or_none=dict(price_origin_or_none=None, quantity_origin_or_none=None,
                                    quantity_increment_or_none=metadata.quantity_increment_or_none),
             resolution_or_none=None)]
@@ -22444,15 +22462,15 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
             patch.setattr(time,'monotonic_ns',sample_mono)
         with _synthetic_source_use_root() as h:
             resources=MappingProxyType(dict(configuration=object(),configuration_generation=1,storage_root=object(),
-                alias=None,expires_at_ns=wall+90_000_000_000,native_qualified=False))
+                alias=None,expires_at_ns=retention_expiry_ns+30_000_000_000,native_qualified=False))
             patch.setattr(native,'_public_scope_resources_v1',lambda root,selected:resources)
             patch.setattr(native,'_public_resources_resident_v1',lambda root,selected,now:None)
             tag='PUBLIC_SOURCE_USE_ACTION_V1'
             first=h.sign(dict(schema_version=tag,action='REVIEW_ACCEPT',scope=scope,original=review,
                 review_facts=review_facts,requested_expires_at_utc=min(
-                    moment+timedelta(seconds=60), review_facts.source_expires_at_utc)))
+                    moment+timedelta(seconds=retention_seconds), review_facts.source_expires_at_utc)))
             second=h.sign(dict(schema_version=tag,action='USE_ADMIT',scope=scope,original=declaration,
-                expected_review_ref=first.review.record_id,requested_expires_at_utc=moment+timedelta(seconds=55)))
+                expected_review_ref=first.review.record_id,requested_expires_at_utc=moment+timedelta(seconds=retention_seconds-5)))
             third=h.sign(dict(schema_version=tag,action='OBSERVE_ONCE',scope=scope,capture=capture,
                 expected_declaration_ref=second.declaration.record_id,expected_review_ref=second.review.record_id))
             controls=tuple(h.authority._adapter._tables['receipt_records'].values())
@@ -22468,10 +22486,10 @@ def _assert_lp02_publication_service(contract,source_binding,metadata,requests,h
                 root=terminal_case['storage_root']
             rate=source.PublicRequestRateBindingV1('SYN::SCALAR_RATE',scope.profile_id,operations,'SYN::SCALAR_COUNTER',
                 source_binding.source_ids if additional_sources else source_binding.original_evidence_refs,
-                0,wall+60_000_000_000,'SYN::SCALAR_ALLOCATION',len(requests),
+                0,retention_expiry_ns,'SYN::SCALAR_ALLOCATION',len(requests),
                 1_000_000_000,1,None,None,(),1,())
             applicability=(source.SelectedAccountApplicabilityV1(scope.profile_id,scope.account_scope_ref_or_none,
-                'BINARY' if fee_case is not None else source_binding.legal_product_ref,0,wall+60_000_000_000,wall-1,source_binding.source_receipt_refs,
+                'BINARY' if fee_case is not None else source_binding.legal_product_ref,0,retention_expiry_ns,wall-1,source_binding.source_receipt_refs,
                 capture.account_applicability_ref_or_none,1,None,None,None,None,None,('SYN::MISSING_ACCOUNT_FEES',))
                 if account_required else None)
             if fee_case is not None:
