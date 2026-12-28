@@ -1,12 +1,14 @@
 """Read-only, separately commissioned custody for the public inert receiver."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import time
+from types import SimpleNamespace
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
@@ -295,8 +297,35 @@ def _retain_station_restart_audit_v1(root, audit):
     return proof
 
 
+def _bottoma_preparation_grant_v1(root, grant_raw, pending, intent):
+    from .owner_source_use import _source_use_b64_v1, _validate_public_key_v1
+
+    try:
+        release = json.loads(grant_raw)["release_digest"]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise wire.TreasuryTransportError("BOTTOMA_PREPARATION_GRANT_INVALID") from None
+    grant = wire._station_prepare_hello_grant_v1(grant_raw, pending, intent, release)
+    enrollment = root.enrollment
+    key = _validate_public_key_v1(_source_use_b64_v1(enrollment.key_data_b64, maximum=4096))
+    wire._require(grant["enrollment_ref"] == enrollment.enrollment_ref
+                  and grant["owner_ref"] == enrollment.owner_ref and grant["credential_id"] == enrollment.key_id_b64
+                  and grant["public_key_x"] == key.public_key[-2].hex()
+                  and grant["public_key_y"] == key.public_key[-3].hex()
+                  and grant["backup_eligible"] is enrollment.key_backup_eligible
+                  and grant["counter_floor"] >= enrollment.initial_counter,
+                  "BOTTOMA_PREPARATION_GRANT_ENROLLMENT_MISMATCH")
+    return grant
+
+
 @contextmanager
-def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
+def _bottoma_preparation_custody_v1(root):
+    with _station_rehearsal_custody_v1(root, authorize_bottoma=True) as custody:
+        wire._require(custody is not None, "BOTTOMA_PREPARATION_CUSTODY_UNAVAILABLE")
+        yield custody
+
+
+@contextmanager
+def _station_rehearsal_custody_v1(root, *, prepare_disabled=False, authorize_bottoma=False):
     """Read and pin the separate Windows rehearsal enrollment and assignment ledger."""
     from .owner_source_use_windows import (
         _check_acl_v1, _check_principal_v1, _check_public_data_acl_v1, _object_state_v1, _observe_acl_v1,
@@ -305,8 +334,9 @@ def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
     )
 
     _require_native_root_v1(root)
-    wire._require(type(prepare_disabled) is bool, "STATION_PREPARATION_INVALID")
-    if prepare_disabled:
+    wire._require(type(prepare_disabled) is bool and type(authorize_bottoma) is bool
+                  and not (prepare_disabled and authorize_bottoma), "STATION_PREPARATION_INVALID")
+    if prepare_disabled or authorize_bottoma:
         wire._require(root.enrollment.root_state == "ACTIVE" and root.enrollment.approval_sid == root.sid
                       and root.operation is None and root.completion_worker is None,
                       "STATION_PREPARATION_NOT_IDLE")
@@ -319,17 +349,20 @@ def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
     wire._require(_check_principal_v1(_observe_principal_v1(api)) == sid, "STATION_REHEARSAL_PRINCIPAL_CHANGED")
     retained = []
     try:
-        _open_control_object_v1(api, path, True, sid, retained)
+        path_handle, path_state = _open_control_object_v1(api, path, True, sid, retained)
+        controls = [(path, path_handle, path_state, True)]
 
         def read(name, maximum):
             member = path / name
             handle, state = _open_control_object_v1(api, member, False, sid, retained)
             raw = _read_control_bytes_v1(api, handle, state[3], maximum)
             wire._require(_object_state_v1(api, handle, member, False) == state, "STATION_REHEARSAL_CUSTODY_CHANGED")
+            if authorize_bottoma:
+                controls.append((member, handle, state, False))
             return raw
 
         raw = read("station.json", wire.FRAME_LIMIT)
-        if prepare_disabled:
+        if prepare_disabled or authorize_bottoma:
             disabled = raw
             pending = read("pending-station.json", wire.FRAME_LIMIT)
             enabled = wire._pending_station_v1(disabled, pending)
@@ -352,7 +385,12 @@ def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
         intent = _read_control_bytes_v1(api, intent_handle, intent_state[3], wire.FRAME_LIMIT)
         wire._require(_object_state_v1(api, intent_handle, intent_path, False) == intent_state,
                       "STATION_REHEARSAL_INTENT_CHANGED")
-        if not prepare_disabled:
+        if authorize_bottoma:
+            intent_facts = wire._station_commissioning_intent_v1(intent, source, scope)
+            controls.append((intent_path, intent_handle, intent_state, False))
+            grant_raw = read("bottoma-preparation-grant.json", wire.FRAME_LIMIT)
+            grant = _bottoma_preparation_grant_v1(root, grant_raw, raw, intent)
+        elif not prepare_disabled:
             wire._station_commissioning_intent_v1(intent, source, scope)
             pins = tuple((name, wire.fingerprint_v1(read(name, 8192))) for name in ("known_hosts", "ssh-identity"))
             public_argv = _ssh_argv(path, os.environ.get("SystemRoot"))
@@ -360,14 +398,59 @@ def _station_rehearsal_custody_v1(root, *, prepare_disabled=False):
                 (*public_argv[:-2], "qtt-l09-rehearsal@bottomA", "qtt-l09-station-rehearsal"), root, path, pins,
                 intent_state[:2], wire.fingerprint_v1(intent))
         custody = path / "custody"
-        _open_control_object_v1(api, custody, True, sid, retained)
+        custody_handle, custody_state = _open_control_object_v1(api, custody, True, sid, retained)
         directory = custody / settings["fixture"]
         ledger = directory / "rehearsal.sqlite"
         directory_handle, directory_state = _open_retained_public_data_object_v1(
             root, directory, True, retained, pin_rename=True)
         ledger_handle, ledger_state = _open_retained_public_data_object_v1(
             root, ledger, False, retained, pin_rename=True)
-        if prepare_disabled:
+        if authorize_bottoma:
+            controls.append((custody, custody_handle, custody_state, True))
+
+            def check():
+                _require_native_root_v1(root)
+                wire._pending_station_v1(disabled, raw)
+                now = time.time_ns()
+                wire._require(settings["issued_ns"] <= now and grant["issued_ns"] <= now < grant["expires_ns"]
+                              and _check_principal_v1(_observe_principal_v1(api)) == sid,
+                              "BOTTOMA_PREPARATION_CUSTODY_CHANGED")
+                for member, handle, state, is_directory in controls:
+                    _check_acl_v1(_observe_acl_v1(api, handle), sid, is_directory)
+                    wire._require(_object_state_v1(api, handle, member, is_directory) == state,
+                                  "BOTTOMA_PREPARATION_CUSTODY_CHANGED")
+                for member, handle, state, is_directory in (
+                    (directory, directory_handle, directory_state, True), (ledger, ledger_handle, ledger_state, False),
+                ):
+                    _check_public_data_acl_v1(_observe_acl_v1(api, handle), sid, is_directory)
+                    wire._require(_object_state_v1(api, handle, member, is_directory) == state,
+                                  "BOTTOMA_PREPARATION_CUSTODY_CHANGED")
+
+            wire._require(list(directory.iterdir()) == [ledger], "BOTTOMA_PREPARATION_SOURCE_NOT_FRESH")
+            with closing(sqlite3.connect(wire._ledger_path(ledger).as_uri() + "?mode=ro", uri=True, timeout=0)) as database:
+                database.execute("BEGIN")
+                rows = database.execute("SELECT purpose, signed_text FROM receipt LIMIT 2").fetchall()
+                wire._require(database.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+                              and len(rows) == 1 and rows[0][0] == "station_binding",
+                              "BOTTOMA_PREPARATION_SOURCE_NOT_FRESH")
+                signed_binding = rows[0][1]
+                wire._exact(wire._verified(signed_binding, "station_rehearsal_ledger", source), {**scope, "role": "source"})
+                with _station_evidence_handoff_v1(root, scope["fixture"], "bottoma-preparation.json") as retain:
+                    check()
+                    binding = wire.fingerprint_v1(signed_binding)
+                    identity = (raw, intent, grant_raw, binding, *(state[:2] for _, _, state, _ in controls),
+                                directory_state[:2], ledger_state[:2])
+                    yield SimpleNamespace(identity=identity, check=check, retain=retain, pending=raw, intent=intent,
+                        grant=grant_raw, recipient=Ed25519PublicKey.from_public_bytes(bytes.fromhex(settings["recipient_key"])),
+                        expires_ns=min(settings["expires_ns"], grant["expires_ns"]), preview={
+                            "action": "BOTTOMA_PREPARE_RECEIVER_ONCE", "assignment": scope["assignment"],
+                            "recipient": scope["recipient"], "configuration_fingerprint": scope["configuration_fingerprint"],
+                            "intent": intent_facts["intent"], "source_intent_fingerprint": wire.fingerprint_v1(intent),
+                            "source_binding_fingerprint": binding, "release_digest": grant["release_digest"],
+                            "authorization_fingerprint": wire.fingerprint_v1(grant_raw),
+                        })
+                    check()
+        elif prepare_disabled:
             wire._require(ledger_state[3] == 0, "STATION_FRESH_STORAGE_REQUIRED")
             with _station_evidence_handoff_v1(root, scope["fixture"], "source-preparation.json") as retain:
                 signed_intent, binding = _prepare_source_binding_v1(

@@ -401,7 +401,8 @@ def _station_evidence_handoff_v1(root, fixture, name):
     """Write and read back a pre-provisioned, assignment-local evidence file."""
     from .treasury_receiver import FRAME_LIMIT, _nonce
 
-    limits = {"source-preparation.json": 8192, "restart-audit.json": 4 * FRAME_LIMIT + 8192}
+    limits = {"source-preparation.json": 8192, "restart-audit.json": 4 * FRAME_LIMIT + 8192,
+              "bottoma-preparation.json": FRAME_LIMIT}
     _require_native_root_v1(root)
     _require(_nonce(fixture) and type(name) is str and name in limits)
     api, sid = root.api, root.sid
@@ -1329,7 +1330,8 @@ def _run_local_window_v1(root, controller):
 
     window = SimpleNamespace(root=root, user=user, hwnd=None, controls={}, closing=False, failed=False,
                              completion=None, completion_error=None, result_procedure=None,
-                             treasury_preview_ref=None, audit_offer=None)
+                             treasury_preview_ref=None, audit_offer=None, bottoma_preview_ref=None,
+                             bottoma_result_displayed=False)
     root.window = window
 
     def set_text(control, text):
@@ -1340,6 +1342,10 @@ def _run_local_window_v1(root, controller):
 
     def enable_inputs():
         idle = not busy() and not window.closing and not controller._closed
+        bottoma_preview = window.bottoma_preview_ref is not None
+        bottoma_enabled = (idle and controller._authority is not None and controller._pending_ref is None
+                           and window.treasury_preview_ref is None)
+        idle = idle and not bottoma_preview
         treasury_enabled = idle and controller._authority is not None and controller._pending_ref is None
         # The timer refreshes controls every 100 ms. Probe the prior session
         # once. The explicit audit still reopens and verifies current custody.
@@ -1348,7 +1354,8 @@ def _run_local_window_v1(root, controller):
         audit_enabled = treasury_enabled and window.audit_offer
         for control, enabled in ((10, idle), (11, idle), (12, idle), (16, idle),
                                  (23, audit_enabled), (24, treasury_enabled),
-                                 (25, treasury_enabled and window.treasury_preview_ref is None)):
+                                 (25, treasury_enabled and window.treasury_preview_ref is None),
+                                 (26, bottoma_enabled and not bottoma_preview), (27, bottoma_enabled and bottoma_preview)):
             user.EnableWindow(window.controls[control], enabled)
         enabled = idle
         user.EnableWindow(window.controls[12], enabled and controller._pending_ref is not None)
@@ -1359,13 +1366,19 @@ def _run_local_window_v1(root, controller):
     def treasury_status():
         facts = controller.read_treasury_status_v1()
         audit = controller.read_treasury_audit_status_v1()
+        bottoma = controller.read_treasury_bottoma_preparation_status_v1()
         lines = []
+        if bottoma["disposition"] != "IDLE":
+            lines.append("bottomA preparation " + bottoma["disposition"].replace("_", " "))
+        if bottoma["disposition"] == "PREPARED" and not window.bottoma_result_displayed:
+            set_text(13, json.dumps(dict(bottoma), ensure_ascii=True, indent=2))
+            window.bottoma_result_displayed = True
         if facts["disposition"] != "IDLE":
             lines.append("Treasury " + facts["disposition"])
             if facts["reason"] is not None:
-                lines[0] += " — " + facts["reason"]
+                lines[-1] += " — " + facts["reason"]
             if facts["mode"] == "STATION_REHEARSAL":
-                lines[0] += " / " + facts["last_proved_stage"] + " / " + facts["delivery"]
+                lines[-1] += " / " + facts["last_proved_stage"] + " / " + facts["delivery"]
             if facts["dispatch_ref"] is not None:
                 lines.append("Dispatch " + facts["dispatch_ref"])
             if facts["terminal_ref"] is not None:
@@ -1383,6 +1396,7 @@ def _run_local_window_v1(root, controller):
     def stop(closing):
         window.closing = window.closing or closing
         window.treasury_preview_ref = None
+        window.bottoma_preview_ref = None
         try:
             controller.stop_v1()
         except BaseException:
@@ -1437,6 +1451,7 @@ def _run_local_window_v1(root, controller):
                 except BaseException:
                     set_text(15, "RESULT_NOT_CURRENT; no new result display authorized")
         set_text(15, json.dumps(dict(controller.read_status_v1()), ensure_ascii=True))
+        controller._advance_bottoma_preparation_v1()
         treasury_status()
         enable_inputs()
         if window.closing and not busy():
@@ -1450,6 +1465,7 @@ def _run_local_window_v1(root, controller):
         elif control == 19:
             controller.cancel_v1()
             window.treasury_preview_ref = None
+            window.bottoma_preview_ref = None
             treasury_status()
             enable_inputs()
         elif control == 11:
@@ -1524,6 +1540,25 @@ def _run_local_window_v1(root, controller):
                 prepared = controller.prepare_treasury_station_source_v1()
                 set_text(13, json.dumps(dict(prepared), ensure_ascii=True, indent=2))
                 enable_inputs()
+        elif control == 26:
+            _require(not busy() and window.bottoma_preview_ref is window.treasury_preview_ref is None)
+            preview = dict(controller.preview_treasury_bottoma_preparation_v1())
+            window.bottoma_preview_ref = preview.pop("preview_ref")
+            window.bottoma_result_displayed = False
+            preview["expires_utc"] = datetime.fromtimestamp(preview["expires_ns"] / 1_000_000_000, UTC).isoformat()
+            preview["effect"] = "Authorize one preparation of the bottomA receiver while the Treasury rehearsal is disabled."
+            set_text(13, json.dumps(preview, ensure_ascii=True, indent=2))
+            treasury_status()
+            enable_inputs()
+        elif control == 27:
+            reference = window.bottoma_preview_ref
+            _require(not busy() and reference is not None and window.treasury_preview_ref is None)
+            if user.MessageBoxW(window.hwnd, "Use Windows Hello to authorize the displayed bottomA receiver preparation?",
+                                "QTT Treasury", 0x24) == 6:
+                controller.start_treasury_bottoma_preparation_v1(reference)
+                window.bottoma_preview_ref = None
+                treasury_status()
+                enable_inputs()
 
     @callback_type
     def procedure(hwnd, message, wparam, lparam):
@@ -1536,7 +1571,7 @@ def _run_local_window_v1(root, controller):
                         set_text(13, "Input changed; prepare and confirm the complete new action.")
                         enable_inputs()
                     return 0
-                if control in (20, 21, 23, 24, 25) and (wparam >> 16 != 0 or lparam != window.controls.get(control)):
+                if control in (20, 21, 23, 24, 25, 26, 27) and (wparam >> 16 != 0 or lparam != window.controls.get(control)):
                     return 0
                 command(control)
                 return 0
@@ -1555,6 +1590,7 @@ def _run_local_window_v1(root, controller):
             try:
                 controller.cancel_v1()
                 window.treasury_preview_ref = None
+                window.bottoma_preview_ref = None
                 if window.controls:
                     set_text(15, "LOCAL_ACTION_REJECTED")
                     enable_inputs()
@@ -1587,6 +1623,8 @@ def _run_local_window_v1(root, controller):
             (23, "BUTTON", "Audit consumed Treasury rehearsal", 400, 220, 275, 30, 0),
             (24, "BUTTON", "Read rehearsal evidence", 685, 220, 230, 30, 0),
             (25, "BUTTON", "Prepare disabled Treasury rehearsal source", 15, 260, 330, 30, 0),
+            (26, "BUTTON", "Preview bottomA preparation", 355, 260, 245, 30, 0),
+            (27, "BUTTON", "Authorize bottomA with Hello", 610, 260, 270, 30, 0),
             (13, "EDIT", "Review all displayed source facts, scope, times and financial inputs before confirmation.", 15, 300, 950, 165, 0x003018C4),
             (22, "STATIC", "Treasury idle", 15, 470, 950, 105, 0),
             (14, "EDIT", "No observation result.", 15, 580, 950, 135, 0x003018C4),

@@ -16,6 +16,7 @@ import logging
 import re
 import secrets
 from threading import Event, Thread
+import time
 from types import MappingProxyType
 
 from ..stage1_prediction_markets.qku_computation_control_plane.receipts import (
@@ -335,18 +336,21 @@ def _new_fido_server_v1():
     return server
 
 
-def _begin_source_use_authentication_v1(enrollment: PublicSourceUseEnrollmentV1, *, operation: str):
+def _begin_source_use_authentication_v1(enrollment: PublicSourceUseEnrollmentV1, *, operation: str,
+                                       challenge: bytes | None = None):
     from fido2.webauthn import (AuthenticatorAttachment, PublicKeyCredentialUserEntity,
                                ResidentKeyRequirement, UserVerificationRequirement)
 
     enrollment = PublicSourceUseEnrollmentV1(**_source_use_fields_v1(enrollment, PublicSourceUseEnrollmentV1))
     _source_use_require_v1(type(operation) is str and operation in {"CREATE", "GET"}
-                           and enrollment.root_state != "DISABLED")
+                           and enrollment.root_state != "DISABLED"
+                           and (challenge is None or operation == "GET" and type(challenge) is bytes and len(challenge) == 32))
     server = _new_fido_server_v1()
     if operation == "GET":
         _source_use_require_v1(enrollment.root_state == "ACTIVE")
         key = _validate_public_key_v1(_source_use_b64_v1(enrollment.key_data_b64, maximum=4096))
-        options, state = server.authenticate_begin([key], user_verification=UserVerificationRequirement.REQUIRED)
+        options, state = server.authenticate_begin([key], challenge=challenge,
+                                                   user_verification=UserVerificationRequirement.REQUIRED)
     else:
         _source_use_require_v1(enrollment.root_state == "ENROLLMENT_ONLY")
         options, state = server.register_begin(
@@ -442,6 +446,7 @@ def _create_owner_source_use_controller_v1(root):
     controller._treasury_action = None
     controller._treasury_audit = None
     controller._source_preparation = None
+    controller._bottoma_preparation = None
     controller._enrollment_pending = controller._enrollment_candidate = None
     controller._enrollment_stage = None
     controller._closed = False
@@ -475,6 +480,22 @@ class _TreasuryOwnerAuditV1:
     disposition: str = "BLOCKED"
     receipt: object = None
     reason: str | None = None
+
+
+@dataclass(slots=True)
+class _BottomAPreparationActionV1:
+    identity: tuple = field(repr=False)
+    preview: MappingProxyType
+    expires_ns: int
+    deadline_ns: int
+    disposition: str = "PREVIEWED"
+    cancelled: Event = field(default_factory=Event)
+    ready: Event = field(default_factory=Event)
+    worker: Thread | None = None
+    authentication: _SourceUseAuthenticationV1 | None = field(default=None, repr=False)
+    proof_wire: bytes | None = field(default=None, repr=False)
+    released: bool = False
+    receipt: MappingProxyType | None = None
 
 
 class OwnerSourceUseControllerV1:
@@ -513,6 +534,7 @@ class OwnerSourceUseControllerV1:
                                    and self._source_preparation is None and not self._treasury_busy_v1())
             if self._treasury_action is not None and self._treasury_action.disposition == "PREVIEWED":
                 self._cancel_treasury_v1("TREASURY_PREVIEW_SUPERSEDED")
+            self._cancel_bottoma_preparation_v1()
             preparation = self._source_preparation = Event()
         try:
             request, preview = authority.prepare_action_v1(raw_proposal)
@@ -530,14 +552,17 @@ class OwnerSourceUseControllerV1:
     def _treasury_busy_v1(self):
         action = self._treasury_action
         audit = self._treasury_audit
-        if audit is not None and audit.worker is not None and audit.worker.is_alive():
+        bottoma = self._bottoma_preparation
+        if any(work is not None and work.worker is not None and work.worker.is_alive() for work in (audit, bottoma)):
             return True
         return action is not None and (action.disposition == "AUTHENTICATING" or
                                        action.worker is not None and action.worker.is_alive())
 
-    def _require_treasury_idle_v1(self):
+    def _require_treasury_idle_v1(self, *, bottoma_preview=None):
+        bottoma = self._bottoma_preparation
         _source_use_require_v1(not self._closed and not self._treasury_busy_v1()
                                and self._source_preparation is None
+                               and (bottoma is None or bottoma.disposition != "PREVIEWED" or bottoma is bottoma_preview)
                                and self._root.operation is None and self._root.completion_worker is None
                                and self._pending_ref is None and self._authority._pending is None
                                and self._authority._completion_pending is None)
@@ -559,6 +584,209 @@ class OwnerSourceUseControllerV1:
             return MappingProxyType({"assignment": intent["assignment"],
                 "configuration_fingerprint": intent["configuration_fingerprint"], "intent": intent["intent"],
                 "intent_fingerprint": fingerprint_v1(signed_intent), "binding_fingerprint": binding})
+
+    def preview_treasury_bottoma_preparation_v1(self):
+        """Show the exact disabled assignment before asking for bottomA authorization."""
+        from .owner_source_use_windows import _check_owned_window_v1
+        from .treasury_receiver import _WINDOW_NS
+        from .treasury_receiver_authority import _bottoma_preparation_custody_v1
+
+        _check_owned_window_v1(self._root)
+        authority = self._authority
+        _source_use_require_v1(authority is not None)
+        with authority._lock:
+            self._require_treasury_idle_v1()
+            _source_use_require_v1(self._treasury_action is None or self._treasury_action.disposition != "PREVIEWED")
+            with _bottoma_preparation_custody_v1(self._root) as custody:
+                now, mono = authority._live_v1()
+                wall = time.time_ns()
+                remaining = min(_WINDOW_NS, custody.expires_ns - wall, authority._deadline - mono,
+                                (authority._expires - now) // timedelta(microseconds=1) * 1_000)
+                _source_use_require_v1(remaining >= 1_000_000)
+                expires = wall + remaining
+                preview = MappingProxyType({**custody.preview, "expires_ns": expires,
+                                             "preview_ref": secrets.token_hex(32)})
+                action = _BottomAPreparationActionV1(custody.identity, preview, expires, mono + remaining)
+            self._bottoma_preparation = action
+            return preview
+
+    def start_treasury_bottoma_preparation_v1(self, preview_ref):
+        """Receive the fresh bottomA challenge on a bounded worker."""
+        from .owner_source_use_windows import _check_owned_window_v1
+
+        _check_owned_window_v1(self._root)
+        authority = self._authority
+        _source_use_require_v1(authority is not None)
+        with authority._lock:
+            action = self._bottoma_preparation
+            self._require_treasury_idle_v1(bottoma_preview=action)
+            _source_use_require_v1(action is not None and action.disposition == "PREVIEWED"
+                                   and type(preview_ref) is str and preview_ref == action.preview["preview_ref"])
+            try:
+                self._bottoma_preparation_current_v1(action)
+                action.disposition = "REQUESTING_CHALLENGE"
+                action.worker = Thread(target=self._run_bottoma_preparation_v1, args=(action,),
+                                       name="QTT-bottoma-preparation", daemon=False)
+                action.worker.start()
+            except Exception:
+                action.worker, action.disposition = None, "BLOCKED"
+
+    def _bottoma_preparation_current_v1(self, action):
+        now, mono = self._authority._live_v1()
+        _source_use_require_v1(self._bottoma_preparation is action and not self._closed
+                               and not action.cancelled.is_set() and mono < action.deadline_ns
+                               and time.time_ns() < action.expires_ns)
+        return now, mono
+
+    def _run_bottoma_preparation_v1(self, action):
+        authority = self._authority
+
+        def wait_reason():
+            if action.cancelled.is_set() or time.monotonic_ns() >= action.deadline_ns or time.time_ns() >= action.expires_ns:
+                return "BOTTOMA_PREPARATION_WITHDRAWN_OR_EXPIRED"
+            return None
+
+        receipt = None
+        try:
+            from . import treasury_receiver as receiver
+            from .owner_source_use_windows import _check_owned_window_v1
+            from .treasury_preparation import open_preparation_v1
+            from .treasury_receiver_authority import _bottoma_preparation_custody_v1
+
+            with _bottoma_preparation_custody_v1(self._root) as custody:
+                with authority._lock:
+                    self._bottoma_preparation_current_v1(action)
+                    _source_use_require_v1(custody.identity == action.identity)
+
+                def before_write():
+                    _check_owned_window_v1(self._root)
+                    custody.check()
+                    with authority._lock:
+                        self._bottoma_preparation_current_v1(action)
+                        _source_use_require_v1(action.disposition == "ASSERTION_VERIFIED" and not action.released)
+                        action.released = True
+                        action.disposition = "VERIFYING_RESULT"
+
+                evidence = None
+                retain_attempted = False
+                try:
+                    with open_preparation_v1(self._root, deadline_ns=action.deadline_ns, wait_reason=wait_reason) as channel:
+                        challenge_wire = channel.challenge_v1(custody.intent)
+                        challenge = receiver._station_prepare_hello_challenge_facts_v1(
+                            challenge_wire, custody.recipient, custody.pending, custody.intent,
+                            action.preview["release_digest"], custody.grant)
+                        client = receiver._station_prepare_hello_client_data_v1(challenge_wire)
+                        challenge_code = _source_use_b64_v1(_closed_json_v1(client, 512)["challenge"], minimum=32, maximum=32)
+                        authentication = _begin_source_use_authentication_v1(self._root.enrollment, operation="GET",
+                                                                              challenge=challenge_code)
+                        custody.check()
+                        with authority._lock:
+                            _, mono = self._bottoma_preparation_current_v1(action)
+                            _source_use_require_v1(action.disposition == "REQUESTING_CHALLENGE"
+                                                   and authentication.client_data == client)
+                            action.expires_ns = min(action.expires_ns, challenge["expires_ns"])
+                            action.deadline_ns = min(action.deadline_ns, mono + action.expires_ns - time.time_ns())
+                            self._bottoma_preparation_current_v1(action)
+                            action.authentication = authentication
+                            action.disposition = "CHALLENGE_READY"
+                        action.ready.wait(max(0, action.deadline_ns - time.monotonic_ns()) / 1_000_000_000)
+                        with authority._lock:
+                            self._bottoma_preparation_current_v1(action)
+                            proof_wire, action.proof_wire = action.proof_wire, None
+                            _source_use_require_v1(action.disposition == "ASSERTION_VERIFIED" and proof_wire is not None)
+                        result = channel.submit_v1(proof_wire, before_write=before_write)
+                        facts = receiver._station_prepare_hello_result_facts_v1(result, custody.recipient,
+                                                                                challenge_wire, proof_wire)
+                        evidence = result
+                    custody.check()
+                    with authority._lock:
+                        self._bottoma_preparation_current_v1(action)
+                        _source_use_require_v1(action.released)
+                    retain_attempted = True
+                    _source_use_require_v1(custody.retain(evidence) == evidence)
+                    receipt = MappingProxyType({name: facts[name] for name in (
+                        "challenge_fingerprint", "claim_fingerprint", "station_binding_fingerprint",
+                    )} | {"result_fingerprint": receiver.fingerprint_v1(evidence)})
+                except Exception:
+                    if action.released and not retain_attempted:
+                        custody.retain(receiver._canonical({"state": "SUBMISSION_UNCONFIRMED",
+                            "assignment": action.preview["assignment"],
+                            "authorization_fingerprint": action.preview["authorization_fingerprint"],
+                            "challenge_fingerprint": receiver.fingerprint_v1(challenge_wire),
+                            "observed_result_fingerprint": None if evidence is None else receiver.fingerprint_v1(evidence)}))
+                    raise
+        except Exception:
+            receipt = None
+        finally:
+            with authority._lock:
+                action.authentication = action.proof_wire = None
+                action.receipt = receipt
+                action.disposition = ("PREPARED" if receipt is not None else "SUBMISSION_UNCONFIRMED" if action.released
+                                      else "CANCELLED" if action.cancelled.is_set() else "BLOCKED")
+
+    def _advance_bottoma_preparation_v1(self):
+        """Start the original native GET from the protected window's event loop."""
+        from .owner_source_use_windows import _start_native_operation_v1
+
+        authority = self._authority
+        if authority is not None:
+            with authority._lock:
+                action = self._bottoma_preparation
+                if action is not None and action.disposition == "CHALLENGE_READY" and not action.cancelled.is_set():
+                    try:
+                        _, mono = self._bottoma_preparation_current_v1(action)
+                        _source_use_require_v1(action.authentication is not None and action.deadline_ns - mono >= 1_000_000
+                                               and self._root.operation is self._root.completion_worker is None)
+                        _start_native_operation_v1(self._root, action.preview["preview_ref"],
+                                                   action.authentication, action.deadline_ns)
+                        action.disposition = "AUTHENTICATING"
+                    except Exception:
+                        self._cancel_bottoma_preparation_v1()
+
+    def _complete_bottoma_preparation_v1(self, action, reference, raw):
+        from .owner_source_use_windows import _require_completed_operation_v1
+        from .treasury_receiver import _station_prepare_hello_assertion_v1
+
+        authority = self._authority
+        try:
+            with authority._lock:
+                now, _ = self._bottoma_preparation_current_v1(action)
+                _source_use_require_v1(action.disposition == "AUTHENTICATING" and action.authentication is not None
+                                       and reference == action.preview["preview_ref"])
+                authentication, action.authentication = action.authentication, None
+            _require_completed_operation_v1(self._root, reference, raw)
+            verified = _verify_source_use_response_v1(authentication, raw, verified_at_utc=now)
+            with authority._lock:
+                if (authority._counter != 0 or verified.counter != 0) and verified.counter <= authority._counter:
+                    authority.stop_v1()
+                    _source_use_require_v1(False)
+                authority._counter = verified.counter
+                self._bottoma_preparation_current_v1(action)
+                action.proof_wire = _station_prepare_hello_assertion_v1(raw)
+                action.disposition = "ASSERTION_VERIFIED"
+                action.ready.set()
+        except Exception:
+            with authority._lock:
+                self._cancel_bottoma_preparation_v1()
+
+    def _cancel_bottoma_preparation_v1(self):
+        action = self._bottoma_preparation
+        if action is not None and action.disposition not in {"PREPARED", "SUBMISSION_UNCONFIRMED", "BLOCKED", "CANCELLED"}:
+            action.cancelled.set()
+            action.authentication = action.proof_wire = None
+            action.ready.set()
+            if action.disposition == "PREVIEWED":
+                action.disposition = "CANCELLED"
+
+    def read_treasury_bottoma_preparation_status_v1(self):
+        if self._authority is None:
+            return MappingProxyType({"disposition": "IDLE"})
+        with self._authority._lock:
+            action = self._bottoma_preparation
+            if action is None:
+                return MappingProxyType({"disposition": "IDLE"})
+            facts = {} if action.receipt is None else dict(action.receipt)
+            return MappingProxyType({"disposition": action.disposition, **facts})
 
     def preview_treasury_action_v1(self, handoff=None):
         """Freeze the protected station decision or the inactive public preview."""
@@ -873,8 +1101,12 @@ class OwnerSourceUseControllerV1:
             _source_use_require_v1(not self._closed and self._authority is not None)
             with self._authority._lock:
                 treasury = self._treasury_action
+                bottoma = self._bottoma_preparation
                 station = (treasury is not None and treasury.preview["mode"] == "STATION_REHEARSAL"
                            and type(pending_ref) is str and pending_ref == treasury.preview["preview_ref"])
+            if bottoma is not None and type(pending_ref) is str and pending_ref == bottoma.preview["preview_ref"]:
+                self._complete_bottoma_preparation_v1(bottoma, pending_ref, raw_response)
+                return self.read_treasury_bottoma_preparation_status_v1()
             if station:
                 return self._complete_station_treasury_v1(treasury, pending_ref, raw_response)
             self._pending_ref = self._preview = None
@@ -973,6 +1205,7 @@ class OwnerSourceUseControllerV1:
             with self._authority._lock:
                 if self._source_preparation is not None:
                     self._source_preparation.set()
+                self._cancel_bottoma_preparation_v1()
                 self._cancel_treasury_v1("TREASURY_ACTION_CANCELLED")
                 if self._treasury_audit is not None:
                     self._treasury_audit.cancelled.set()
@@ -989,6 +1222,7 @@ class OwnerSourceUseControllerV1:
             with self._authority._lock:
                 if self._source_preparation is not None:
                     self._source_preparation.set()
+                self._cancel_bottoma_preparation_v1()
                 self._cancel_treasury_v1("TREASURY_ACTION_STOPPED")
                 if self._treasury_audit is not None:
                     self._treasury_audit.cancelled.set()

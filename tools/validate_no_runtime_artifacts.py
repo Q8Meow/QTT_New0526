@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from hashlib import sha256
+from hashlib import blake2b, sha256
 from dataclasses import dataclass
 import os
 import pathlib
@@ -1068,6 +1068,7 @@ _SOURCE_USE_NATIVE_PATH = "src/qtt/service/owner_source_use_windows.py"
 _TREASURY_PUBLIC_INPUT_PATH_V1 = "src/qtt/service/treasury_public_input.py"
 _TREASURY_RECEIVER_AUTHORITY_PATH_V1 = "src/qtt/service/treasury_receiver_authority.py"
 _TREASURY_RECEIVER_PATH_V1 = "src/qtt/service/treasury_receiver.py"
+_TREASURY_PREPARATION_PATH_V1 = "src/qtt/service/treasury_preparation.py"
 
 # Bind reviewed operations on both sides of the native owner boundary.
 _TREASURY_NATIVE_AST_V1 = {
@@ -1075,7 +1076,7 @@ _TREASURY_NATIVE_AST_V1 = {
         "_check_acl_v1": "5a8fa2bc2239de533a04c3a48bc185f7a7c0df7e822805951b7a107eb9dfc8cb",
         "_check_station_evidence_acl_v1": "6c9e62c5c521ca8a821c0993651b013276797da7dff11476e95ff8573f6da7f0",
         "_check_protected_acl_v1": "bcdeed25cdf23f6561b93c7381498019c565057d23dcfc7a5e71b79ab46d3a56",
-        "_station_evidence_handoff_v1": "f9c0a3241647f2cf7d61eab6f54cb3182824b2aec68ee035bf4ca07317f831ab",
+        "_station_evidence_handoff_v1": "3acdc1f9a41afc8851c46f37e16414f941257b865d90f81cd9a3e92982e4e85f",
         "_observe_principal_v1": "907b6cadd53f3bd3110fea5423c676e0a3277c061f92481b20a8dea8a6d43e22",
         "_treasury_system_directories_v1": "a073f487767399d981c6adf8a78d94c5cd0951cb36ddb1179b60f3370de72303",
         "_require_treasury_tokenizer_modules_v1": "2896e80582049fe50fa99e9eb32d777b18b5240f0dab210786f8293499b8e9de",
@@ -1090,7 +1091,7 @@ _TREASURY_NATIVE_AST_V1 = {
         "_retain_station_restart_audit_v1": "ecae8cfe8b5d0fd8aba4f44d8e8e5188b552cc3230fb222b8b7e2e3277d10ac8",
         "_ssh_argv": "9db4f3fecb15d0b4889753ed1f6ccfd5b46e4fa0e65f8800fd3b82ef68f9b37e",
         "run_public_preflight": "84190cf25dbe5cf96e6a2c022b39bea393dba6e4d4ee9fa41570b35eba3fe402",
-        "_station_rehearsal_custody_v1": "bba8390489970232b997cc6e557038a6712bedfed8da0de46545aa113c62c7cd",
+        "_station_rehearsal_custody_v1": "c412add93ff1ba57e33c16adad76621b85aef61e0f35a391b30ee1c8b43a7fc9",
     },
     _TREASURY_RECEIVER_PATH_V1: {
         "_serve_commissioned_receiver": "4432100419d60746d24a99cd454113c5d639724a0df77a8409d89dcd03e832ee",
@@ -1105,6 +1106,8 @@ _TREASURY_NATIVE_CALLERS_V1 = {
     "_station_evidence_handoff_v1": {
         (_TREASURY_RECEIVER_AUTHORITY_PATH_V1, "_station_rehearsal_custody_v1",
          "_station_evidence_handoff_v1(root, scope['fixture'], 'source-preparation.json')"),
+        (_TREASURY_RECEIVER_AUTHORITY_PATH_V1, "_station_rehearsal_custody_v1",
+         "_station_evidence_handoff_v1(root, scope['fixture'], 'bottoma-preparation.json')"),
         (_TREASURY_RECEIVER_AUTHORITY_PATH_V1, "_retain_station_restart_audit_v1",
          "_station_evidence_handoff_v1(root, handoff._scope['fixture'], 'restart-audit.json')"),
     },
@@ -1136,6 +1139,7 @@ def treasury_native_surface_failures_v1(root: pathlib.Path) -> tuple[str, ...]:
     """Require the complete receiver module set wherever any receiver module exists."""
     receiver = tuple(root / relative for relative in (
         _TREASURY_PUBLIC_INPUT_PATH_V1, _TREASURY_RECEIVER_AUTHORITY_PATH_V1, _TREASURY_RECEIVER_PATH_V1,
+        _TREASURY_PREPARATION_PATH_V1,
     ))
     gateway = root / "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py"
     attached_gateway = False
@@ -1224,6 +1228,7 @@ _SOURCE_USE_NATIVE_CALLS = (
     ("_station_evidence_handoff_v1.write", "api.kernel.SetFilePointerEx(handle, 0, ctypes.byref(position), 0)"),
     ("_station_evidence_handoff_v1", "api.kernel.CloseHandle(handle)"),
     ("_run_local_window_v1.command", "user.MessageBoxW(window.hwnd, 'Initialize the protected ledger for the pending disabled Treasury rehearsal assignment?', 'QTT Treasury', 36)"),
+    ("_run_local_window_v1.command", "user.MessageBoxW(window.hwnd, 'Use Windows Hello to authorize the displayed bottomA receiver preparation?', 'QTT Treasury', 36)"),
     ("_run_local_window_v1.set_text", "user.SetWindowTextW(window.controls[control], _display_text_v1(text))"),
     ("_run_local_window_v1.enable_inputs", "user.EnableWindow(window.controls[control], enabled)"),
     ("_run_local_window_v1.enable_inputs", "user.EnableWindow(window.controls[12], enabled and controller._pending_ref is not None)"),
@@ -1303,6 +1308,21 @@ def _lp03_native_ctypes_nodes_v1(relpath: str, tree: ast.Module) -> frozenset[in
     return frozenset(admitted)
 
 
+def _preparation_digest_v1(node):
+    return blake2b(ast.dump(node, include_attributes=False).encode("utf-8"), digest_size=32).hexdigest()
+
+
+def treasury_preparation_ipc_v1(relpath: str, tree: ast.Module) -> frozenset[ast.AST]:
+    """Only the reviewed AF_UNIX relay and inherited local listener, including peer and role checks."""
+    if relpath != _TREASURY_PREPARATION_PATH_V1 or _preparation_digest_v1(tree) != (
+            "1f181bc697f8f3a0f44a003b5a60e53c8e7976330aa1d64dba5c77cdca592e2d"):
+        return frozenset()
+    return frozenset(node for node in ast.walk(tree)
+                     if (isinstance(node, ast.Import) and ast.unparse(node) == "import socket")
+                     or (isinstance(node, ast.Call) and ast.unparse(node) in {
+                         "socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)", "socket.socket(fileno=3)"}))
+
+
 def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, ...]:
     """Check explicit native entry and consequential source-use call sites."""
     failures = []
@@ -1321,6 +1341,19 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
             parents[id(child)] = node
             visit(child, owner)
     visit(tree)
+    if relpath == _TREASURY_PREPARATION_PATH_V1 and len(treasury_preparation_ipc_v1(relpath, tree)) != 4:
+        failures.append("TREASURY_PREPARATION_TRANSPORT_CHANGED")
+    hello_calls = set()
+    if controller:
+        # Freeze the event loop's precise additional GET, including its deadline and cancellation.
+        methods = [n for n, scope in located if scope == "OwnerSourceUseControllerV1._advance_bottoma_preparation_v1"
+                   and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        if len(methods) == 1 and _preparation_digest_v1(methods[0]) == (
+                "a4cc3eb1bcbe84461a4045634d2415311dca1ada39724285666e983f83d26a33"):
+            hello_calls = {n for n in ast.walk(methods[0]) if isinstance(n, ast.Call)
+                           and ast.unparse(n.func) == "_start_native_operation_v1"}
+        if len(hello_calls) != 1:
+            failures.append("TREASURY_PREPARATION_HELLO_CALLER_CHANGED")
     expected_treasury_owners = _TREASURY_NATIVE_AST_V1.get(relpath, {})
     exact_treasury_owners = set()
     if expected_treasury_owners:
@@ -1530,7 +1563,7 @@ def source_use_native_contract_v1(relpath: str, tree: ast.Module) -> tuple[str, 
                 failures.append("TREASURY_NATIVE_CALLER:" + leaf)
             if leaf in public_callers and (relpath, owner) not in public_callers[leaf]:
                 failures.append("PUBLIC_DATA_NATIVE_CALLER:" + leaf)
-            if leaf == "_start_native_operation_v1" and not (controller and owner in {
+            if leaf == "_start_native_operation_v1" and node not in hello_calls and not (controller and owner in {
                     "OwnerSourceUseControllerV1._confirm_prepared_v1",
                     "OwnerSourceUseControllerV1._begin_enrollment_v1",
                     "OwnerSourceUseControllerV1._complete_enrollment_v1"}):
@@ -1713,6 +1746,7 @@ def _scan_python_content(path: pathlib.Path, text: str, enabled_flags: list[str]
     )
     admission_failures += parity_failures
     validation_ipc = _validation_ipc_socket_call(path.as_posix(), tree)
+    preparation_ipc = treasury_preparation_ipc_v1(path.as_posix(), tree)
     found_by_flag = {flag: set[str]() for flag in enabled_flags}
     source_retrieval_imports = {
         "http.client": "http.client import/use",
@@ -1747,7 +1781,7 @@ def _scan_python_content(path: pathlib.Path, text: str, enabled_flags: list[str]
 
         if isinstance(node, ast.Call):
             labels = set(_call_labels(node))
-            if node is validation_ipc:
+            if node is validation_ipc or node in preparation_ipc:
                 labels.discard("socket client")
             if node in offline_parity:
                 labels.discard("model predict call")
