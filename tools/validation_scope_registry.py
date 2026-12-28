@@ -45,6 +45,9 @@ from tools.ci_branch_context import (
     L09_OWNER_INTEGRATION_BRANCH,
     L09_OWNER_INTEGRATION_GOVERNANCE_BRANCH,
     L09_OWNER_INTEGRATION_GOVERNANCE_PATHS,
+    L09_BOTTOMA_HELLO_BRANCH,
+    L09_BOTTOMA_HELLO_GOVERNANCE_BRANCH,
+    L09_BOTTOMA_HELLO_GOVERNANCE_PATHS,
     L09_WINDOWS_BOOTSTRAP_REPAIR_BRANCH,
     L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_BRANCH,
     L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_PATHS,
@@ -231,6 +234,27 @@ L09_OWNER_INTEGRATION_POSTIMAGES = MappingProxyType({
     "tools/validate_no_runtime_artifacts.py": ("M", "b3fe0f80e28cea073ee190bb5c5f10efa49595fb"),
 })
 
+L09_BOTTOMA_HELLO_POSTIMAGES = MappingProxyType({
+    "docs/master_plan/generated/PR152_GrandGlobalDebugLogicalConsistencyAuditEntireQTTRepo.report.json": (
+        "M", "d15709908b7e297b5c2877248d75687463b2921e",
+    ),
+    "src/qtt/service/owner_source_use.py": ("M", "0e99979622881830296f9349ae741d7db22a246f"),
+    "src/qtt/service/owner_source_use_windows.py": ("M", "237803cb2ee2789d889c8b589ac5e1e2ddc29570"),
+    "src/qtt/service/treasury_preparation.py": ("A", "957eadecf676ed40ced146c1806e7ba100df960e"),
+    "src/qtt/service/treasury_receiver.py": ("M", "8d2f2f69389d35bb9f0a16bab9a3872de25d7bfc"),
+    "src/qtt/service/treasury_receiver_authority.py": ("M", "4c4dbdbeba2681c8b500dfa403f1e9f27f4390e6"),
+    "tests/source_evidence/test_source_fact_binding_connector_semantic_readiness_static.py": (
+        "M", "2100c2e851f85965cd7f8df754a300e62794f679",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
+        "M", "e8263cdb65cac7a64ab2d520ea94fde74e8d850d",
+    ),
+    "tools/validate_no_runtime_artifacts.py": ("M", "8aa752a1a2a5eff14cc1511adab1a169bc7d357d"),
+    "tools/validate_source_fact_binding_connector_semantic_readiness_static.py": (
+        "M", "dcd03fa93291f5490a63d32ff93a444234124891",
+    ),
+})
+
 _L09_PAIRED_SCOPES = {
     L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_BRANCH: (
         "L09-MAIN-VALIDATION-FIXTURE-REPAIR-921", L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_PATHS,
@@ -288,6 +312,10 @@ _L09_PAIRED_SCOPES = {
     ),
     L09_OWNER_INTEGRATION_GOVERNANCE_BRANCH: (
         "L09-OWNER-INTEGRATION-GOVERNANCE", L09_OWNER_INTEGRATION_GOVERNANCE_PATHS,
+    ),
+    L09_BOTTOMA_HELLO_BRANCH: ("L09-BOTTOMA-HELLO", L09_BOTTOMA_HELLO_POSTIMAGES),
+    L09_BOTTOMA_HELLO_GOVERNANCE_BRANCH: (
+        "L09-BOTTOMA-HELLO-GOVERNANCE", L09_BOTTOMA_HELLO_GOVERNANCE_PATHS,
     ),
     L09_SYNTHETIC_HANDOFF_BRANCH: ("L09-SYNTHETIC-HANDOFF", L09_SYNTHETIC_HANDOFF_POSTIMAGES),
     L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH: (
