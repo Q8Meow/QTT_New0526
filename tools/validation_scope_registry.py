@@ -48,6 +48,9 @@ from tools.ci_branch_context import (
     L09_BOTTOMA_HELLO_BRANCH,
     L09_BOTTOMA_HELLO_GOVERNANCE_BRANCH,
     L09_BOTTOMA_HELLO_GOVERNANCE_PATHS,
+    L09_DEDICATED_OFFLINE_BRANCH,
+    L09_DEDICATED_OFFLINE_GOVERNANCE_BRANCH,
+    L09_DEDICATED_OFFLINE_GOVERNANCE_PATHS,
     L09_WINDOWS_BOOTSTRAP_REPAIR_BRANCH,
     L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_BRANCH,
     L09_WINDOWS_BOOTSTRAP_REPAIR_GOVERNANCE_PATHS,
@@ -255,6 +258,28 @@ L09_BOTTOMA_HELLO_POSTIMAGES = MappingProxyType({
     ),
 })
 
+L09_DEDICATED_OFFLINE_POSTIMAGES = MappingProxyType({
+    "docs/master_plan/generated/PR152_GrandGlobalDebugLogicalConsistencyAuditEntireQTTRepo.report.json": (
+        "M", "a4bb8c6c04df8986d8a42f2222a8fe1212d78557",
+    ),
+    "src/qtt/service/treasury_dedicated_gate.py": ("A", "58d125de2b6bb52f48fc44a5379b09925096a347"),
+    "src/qtt/service/treasury_dedicated_routine.py": ("A", "90eb5d66ade6cb132dc79581a6d08e0367b93753"),
+    "src/qtt/service/treasury_dedicated_service.py": ("A", "d293ef95a8f84695fcc63856d11f08bcf8fd6fec"),
+    "src/qtt/service/treasury_dedicated_transport.py": ("A", "a435ea21a3acf781410c46e2f16bac3806ef75d2"),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_dedicated_gate.py": (
+        "A", "bdd4e04e3bd82a9f90dbcef4dde10fa197b1c0e1",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_dedicated_routine.py": (
+        "A", "3c92fc4ca50785119ad004fb1c3ff10861a3149b",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_dedicated_service.py": (
+        "A", "f638738c7f46df995da3834826916e78cd6d07e0",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_dedicated_transport.py": (
+        "A", "b336732d0a5b35352afeed383093a16f82a9c93c",
+    ),
+})
+
 _L09_PAIRED_SCOPES = {
     L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_BRANCH: (
         "L09-MAIN-VALIDATION-FIXTURE-REPAIR-921", L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_PATHS,
@@ -316,6 +341,10 @@ _L09_PAIRED_SCOPES = {
     L09_BOTTOMA_HELLO_BRANCH: ("L09-BOTTOMA-HELLO", L09_BOTTOMA_HELLO_POSTIMAGES),
     L09_BOTTOMA_HELLO_GOVERNANCE_BRANCH: (
         "L09-BOTTOMA-HELLO-GOVERNANCE", L09_BOTTOMA_HELLO_GOVERNANCE_PATHS,
+    ),
+    L09_DEDICATED_OFFLINE_BRANCH: ("L09-DEDICATED-OFFLINE", L09_DEDICATED_OFFLINE_POSTIMAGES),
+    L09_DEDICATED_OFFLINE_GOVERNANCE_BRANCH: (
+        "L09-DEDICATED-OFFLINE-GOVERNANCE", L09_DEDICATED_OFFLINE_GOVERNANCE_PATHS,
     ),
     L09_SYNTHETIC_HANDOFF_BRANCH: ("L09-SYNTHETIC-HANDOFF", L09_SYNTHETIC_HANDOFF_POSTIMAGES),
     L09_SYNTHETIC_HANDOFF_GOVERNANCE_BRANCH: (
