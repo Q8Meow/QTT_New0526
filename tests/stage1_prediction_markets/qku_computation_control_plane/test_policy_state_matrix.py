@@ -1067,9 +1067,10 @@ def _assert_lp08_genuine_archive_scan(tmp_path) -> None:
         grant, publication=publication, terms=terms, owner_context=contexts.owner,
     )
     observed, _ = current()
+    # Allow bounded headroom for the genuine scan's durable SQLite commit on hosted Windows.
     profile = MarketAlphaStageProfileV1(
         profile_ref, epoch, "STAGE_1_PREDICTION_MARKETS", ("KALSHI_US_DCM_DIRECT",),
-        tuple(route.value for route in ResearchScanRouteV1), 1, 4, now, expires, 2_000_000_000,
+        tuple(route.value for route in ResearchScanRouteV1), 1, 4, now, expires, 5_000_000_000,
         "prediction_market",
     )
     candidate = ResearchCandidateKeyV1(
