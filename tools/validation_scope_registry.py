@@ -51,6 +51,9 @@ from tools.ci_branch_context import (
     L09_DEDICATED_OFFLINE_BRANCH,
     L09_DEDICATED_OFFLINE_GOVERNANCE_BRANCH,
     L09_DEDICATED_OFFLINE_GOVERNANCE_PATHS,
+    L09_TREASURY_PAIR_964_BRANCH,
+    L09_TREASURY_PAIR_964_GOVERNANCE_BRANCH,
+    L09_TREASURY_PAIR_964_GOVERNANCE_PATHS,
     L09_DEDICATED_OFFLINE_959_BRANCH,
     L09_DEDICATED_OFFLINE_959_GOVERNANCE_BRANCH,
     L09_DEDICATED_OFFLINE_959_GOVERNANCE_PATHS,
@@ -312,6 +315,25 @@ L09_DEDICATED_OFFLINE_959_POSTIMAGES = MappingProxyType({
 })
 
 
+L09_TREASURY_PAIR_964_POSTIMAGES = MappingProxyType({
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py": (
+        "M", "e71e2ce125522c03130ce039fd1d59ae6d5f1cec",
+    ),
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/persistence.py": (
+        "M", "a84954ab4a31719c8a2a83686c9de385088c66a4",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_treasury_receiver.py": (
+        "M", "8a259294a58c947a03a74eb46e0536322e1d3a3b",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_b/test_service_operations.py": (
+        "M", "bec667e94db4b3e2e5d27305b6a244a8e8c02921",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_model_risk_llm_matrix.py": (
+        "M", "2df290cfc8433531c4a569d104657dd958972417",
+    ),
+})
+
+
 _L09_PAIRED_SCOPES = {
     L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_BRANCH: (
         "L09-MAIN-VALIDATION-FIXTURE-REPAIR-921", L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_PATHS,
@@ -377,6 +399,10 @@ _L09_PAIRED_SCOPES = {
     L09_DEDICATED_OFFLINE_BRANCH: ("L09-DEDICATED-OFFLINE", L09_DEDICATED_OFFLINE_POSTIMAGES),
     L09_DEDICATED_OFFLINE_GOVERNANCE_BRANCH: (
         "L09-DEDICATED-OFFLINE-GOVERNANCE", L09_DEDICATED_OFFLINE_GOVERNANCE_PATHS,
+    ),
+    L09_TREASURY_PAIR_964_BRANCH: ("L09-TREASURY-PAIR-964", L09_TREASURY_PAIR_964_POSTIMAGES),
+    L09_TREASURY_PAIR_964_GOVERNANCE_BRANCH: (
+        "L09-TREASURY-PAIR-964-GOVERNANCE", L09_TREASURY_PAIR_964_GOVERNANCE_PATHS,
     ),
     L09_DEDICATED_OFFLINE_959_BRANCH: ("L09-DEDICATED-OFFLINE-959", L09_DEDICATED_OFFLINE_959_POSTIMAGES),
     L09_DEDICATED_OFFLINE_959_GOVERNANCE_BRANCH: (
