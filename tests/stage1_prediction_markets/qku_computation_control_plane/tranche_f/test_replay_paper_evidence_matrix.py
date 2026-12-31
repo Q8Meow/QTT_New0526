@@ -4973,6 +4973,11 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                                           private26_cut=None, published_kelly_source=None,
                                           measured_edge_source=None, measured_decay_fit=None, cold_native_writer=False,
                                           matched_lp08=None):
+    if attempt_cut == "failure_suspended_hard_stop":
+        import gc
+
+        # Retire cycles from earlier fixture cases before starting the fresh seal and signed attempt.
+        gc.collect()
     import json
     import pytest
     from dataclasses import fields, replace
@@ -14404,6 +14409,33 @@ def _assert_lp03_prelaunch_capacity_denial(case, grant, supervisor, svc, store, 
         consumed=registration.consumed)))
 
 
+def _lp03_suspended_hard_stop_diagnostics(audit, errors):
+    failures = []
+    type_name = type.__dict__["__qualname__"].__get__
+    for entry in errors[:4]:
+        operands = {}
+        traceback = entry[5]
+        for _ in range(16):
+            if traceback is None:
+                break
+            frame = traceback.tb_frame
+            if frame.f_code.co_name == "_room_v1":
+                values = frame.f_locals
+                operands = {name: values[name] for name in ("totals", "retained", "operations", "attempt_cpu_start",
+                                                           "registration_start", "increments") if name in values}
+                break
+            traceback = traceback.tb_next
+        failures.append({"stage": entry[2], "type": entry[9][1], "reason": entry[9][2],
+                         "args": tuple(arg[:240] if type(arg) is str else type_name(type(arg)) for arg in entry[4][:4]),
+                         "cause_type": type_name(type(entry[6])) if entry[6] is not None else None,
+                         "room_operands": operands})
+    return {"phase": audit.phase, "failures": failures, "failure_count": len(errors),
+            "audit_started": audit.started, "failure_observed": audit.entry_failure_observation,
+            "attempt_bounds": audit.attempt.failure_bounds, "prefix": audit.prefix,
+            "failure_wall_reserve_ns": audit.attempt.limits.reserved_failure_wall_ns,
+            "failure_cpu_reserve_ns": audit.attempt.limits.reserved_failure_cpu_ns}
+
+
 def _assert_lp03_native_failure_audit_cut(case, grant, supervisor, svc, store, registration, *, lane_platform=None):
     """Original CONTROL/native custody with finite, explicitly injected cuts."""
     import json
@@ -14802,7 +14834,13 @@ def _assert_lp03_native_failure_audit_cut(case, grant, supervisor, svc, store, r
         assert not any(entry is audit.trigger_original for entry in supervisor._failure_trigger_originals)
     elif case in ("failure_after_resume", "failure_suspended_hard_stop"):
         assert native.resumed is (case == "failure_after_resume") and native._terminal_original is not None
-        assert audit.phase == "COMMITTED_QUARANTINED" and audit.record is None and attempt.current_state is initial_state
+        try:
+            assert audit.phase == "COMMITTED_QUARANTINED" and audit.record is None and attempt.current_state is initial_state
+        except AssertionError:
+            if case == "failure_suspended_hard_stop":
+                details = _lp03_suspended_hard_stop_diagnostics(audit, audit_errors)
+                print("LP03_SUSPENDED_HARD_STOP_AUDIT_FAILURE=" + json.dumps(details, sort_keys=True, separators=(",", ":")))
+            raise
         assert audit.body["lifecycle_disposition"] == "ORIGINAL_PREDECESSOR_RETAINED"
         assert audit.body["custody"]["kind"] == "TERMINAL" and "FAILED_TO_START" not in audit.body["reason_codes"]
         assert supervisor._active is native and supervisor._unresolved and attempt.terminal_proof is None
