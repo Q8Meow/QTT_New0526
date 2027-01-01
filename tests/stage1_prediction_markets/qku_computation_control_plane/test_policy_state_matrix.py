@@ -1425,10 +1425,60 @@ def _assert_lp08_genuine_archive_scan(tmp_path) -> None:
                 state=replace(state, admitted_receipt_refs=(stopped_ref,), observed_at=current()[0]),
                 prior_terminal_ref=stopped_ref, evi_inputs=funded_evi, owner_context=contexts.owner,
             )
-            recovered = read_result(service.submit_candidate_proposal(
-                prepare(replace(material, decision_at=current()[0]), "EQUAL_LATER_POSITIVE", recovered_view)
-            ), blocked=False)
+            equal_operation = prepare(replace(material, decision_at=current()[0]), "EQUAL_LATER_POSITIVE", recovered_view)
+            assert _evaluate_launch_agent_evi_v2(funded_evi) > 0
+            equal_claim = _lp08_ref_v1(
+                "SCAN_TERMINAL", store._enrollment, candidate.candidate_ref, condition_ref, "MATERIAL_RETEST", "WORK_CLAIM",
+            )
+            equal_holder = _lp08_ref_v1("SCANNER_LOCK", equal_operation.source_candidate_refs[0], candidate.candidate_ref)
+            equal_terminal = _lp08_ref_v1(
+                "SCAN_TERMINAL", store._enrollment, TEST_PRINCIPAL_ID, operation, equal_operation.idempotency_key,
+            )
+            with store._database_v1(read_only=True) as reader:
+                assert store._read_v1(reader, "SCAN_TERMINAL", equal_claim, allow_missing=True) is None
+
+            # Exercise recovery of an admitted retest interrupted after its durable claim and before material work.
+            reserve = store._reserve_lp08_scan_depth_v1
+            interruption = PersistenceContractError(ReasonCode.PERSISTENCE_UNAVAILABLE, "injected after equal retest claim")
+
+            def interrupt_equal_claim(*args, **kwargs):
+                assert kwargs["holder_ref"] == equal_holder
+                reserved = reserve(*args, **kwargs)
+                assert reserved == equal_claim
+                raise interruption
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(store, "_reserve_lp08_scan_depth_v1", interrupt_equal_claim)
+                with pytest.raises(PersistenceContractError) as interrupted:
+                    service.submit_candidate_proposal(equal_operation)
+                assert interrupted.value is interruption
+            with store._database_v1(read_only=True) as reader:
+                _, claim = store._read_v1(reader, "SCAN_TERMINAL", equal_claim)
+                assert claim["holder_ref"] == equal_holder and claim["depth"] == "MATERIAL_RETEST"
+                assert claim["reserved_compute_units"] == store._limits["component_cost_units"]
+                assert store._read_v1(reader, "SCAN_TERMINAL", equal_terminal, allow_missing=True) is None
+            assert store._load_lp08_scan_work_v1(equal_claim, equal_holder) is None
+            assert store._read_lp08_scan_memory_v1(candidate.candidate_ref, condition_ref).retests_consumed == 0
+
+            equal_response = service.submit_candidate_proposal(equal_operation)
+            if equal_response.status is not OperationStatusV1.SUCCEEDED:
+                with store._database_v1(read_only=True) as reader:
+                    _, refused = store._read_v1(reader, "SCAN_TERMINAL", equal_terminal)
+                pytest.fail(f"Equal-later retest returned {equal_response.status.value}, reasons {refused['reason_codes']!r}")
+            recovered = read_result(equal_response, blocked=False)
+            assert equal_response.receipt_refs[0] == equal_terminal and not recovered["reason_codes"]
             assert recovered["prior_disposition"] == "RETEST" and recovered["condition_memory_ref"] is not None
+            duration, outcome = store._load_lp08_scan_work_v1(equal_claim, equal_holder)
+            assert 0 < duration < store._limits["active_local_processing_elapsed_ns"]
+            assert not outcome["deadline_exhausted"] and outcome["failure"] is None
+            assert outcome["value"]["failure"] is None and recovered["origins"] == outcome["value"]["origins"]
+            assert claim["source_bindings"] == recovered["source_bindings"] == outcome["value"]["witnessed"]
+            origin, = recovered["origins"]
+            assert origin["origin_ref"] == original_use._grant.grant_ref
+            billing = safe_json_loads(recovered["policy_evidence_json"])["budget"]
+            assert billing["child_reservation_refs"] == [equal_claim] and billing["duration_consumed_ns"] == duration
+            assert dict(billing["consumed_units"])["local_compute_units"] == store._limits["component_cost_units"]
+            assert store._read_lp08_scan_memory_v1(candidate.candidate_ref, condition_ref).retests_consumed == 1
 
     reopen_intent = reopened_intent("1")
     reopen_operation = prepare(reopen_intent, "REOPEN", lifecycle)
