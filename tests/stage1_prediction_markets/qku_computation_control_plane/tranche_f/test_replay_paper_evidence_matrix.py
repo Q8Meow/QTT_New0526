@@ -5281,6 +5281,16 @@ def _assert_lp03_original_snapshot_and_seal(tmp_path, fixture_keys, envelope, me
                 # Hosted MATH-06 used 52.265625s at AGENT_ORCH1 acceptance readback.
                 # Hosted MATH-07 used 53.09375s at SVC1 ACK readback. Keep 36s reserved through closeout.
                 aggregate_cpu_ns = 104_000_000_000
+            if (original_positive and selected_math == "MATH-06"
+                    and requested_case == ("MATH-06", None, False, False)
+                    and register is True and cold_native_writer is False and requested_fixture_cut is None
+                    and baseline_currency == "USD" and envelope.component_closure == ("MATH-06",)
+                    and envelope.assembly_scope.origin is m.EvidenceOriginV1.SOFTWARE_CONFORMANCE
+                    and all(value is None for value in (published_kelly_source, measured_edge_source, measured_decay_fit, matched_lp08))):
+                # Keep 2s failure CPU in each lane. Both 24s reservations remain charged
+                # alongside up to 80s of measured work through closeout.
+                execution = replace(execution, max_cpu_ns=24_000_000_000)
+                aggregate_cpu_ns = 128_000_000_000
             if selected_math == "MATH-21" and review_cut is None:
                 # 36s retained + 51.546875s at PRETRADE1 + 2.5 times the 7.59375s local tail.
                 aggregate_cpu_ns = 112_000_000_000
