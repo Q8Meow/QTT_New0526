@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from threading import Event, Thread, get_ident
 import time
@@ -2010,13 +2011,41 @@ def test_station_commissioning_visibility_failure_is_retained(monkeypatch, tmp_p
         controller, pipe, ledger = station.controller, station.pipe, station.ledger
         preview = controller.preview_treasury_action_v1()
         handoff = controller._treasury_action.handoff
+        send_control = handoff._send_control_v1
+        fault_reached = False
+
+        def send_control_with_release_fence(channel, data, expires_ns, purpose):
+            send_control(channel, data, expires_ns, purpose)
+            if purpose != "release":
+                return
+            read = channel.read
+
+            def read_final_status():
+                frame = read()
+                # Deliver the final frame after the test child retires within the original status window.
+                # The receiver still verifies the signed frame, closes the channel and checks the actual exit.
+                remaining_ns = min(expires_ns - receiver.time.time_ns(),
+                                   channel.deadline_ns - receiver.time.monotonic_ns())
+                if remaining_ns <= 0:
+                    raise receiver.TreasuryTransportError("CANDIDATE_STATUS_STALE")
+                try:
+                    channel.process.wait(timeout=remaining_ns / 1_000_000_000)
+                except subprocess.TimeoutExpired as error:
+                    raise receiver.TreasuryTransportError("CANDIDATE_STATUS_STALE") from error
+                return frame
+
+            monkeypatch.setattr(channel, "read", read_final_status)
+
+        monkeypatch.setattr(handoff, "_send_control_v1", send_control_with_release_fence)
         if observed_exposure:
             publish = receiver.SyntheticTreasuryHandoffV1._make_visible_v1
 
             def expose_then_fail(actual, receipt):
+                nonlocal fault_reached
                 assert actual is handoff and handoff._authority._lock._is_owned()
                 publish(actual, receipt)
                 assert actual._owner_action.receipt is receipt
+                fault_reached = True
                 raise OSError("fixture failure after receipt assignment")
 
             monkeypatch.setattr(receiver.SyntheticTreasuryHandoffV1, "_make_visible_v1", expose_then_fail)
@@ -2024,6 +2053,7 @@ def test_station_commissioning_visibility_failure_is_retained(monkeypatch, tmp_p
             publish = handoff._publish_station_visibility_v1
 
             def lose_write_events(receipt):
+                nonlocal fault_reached
                 observer = handoff._payload_observer
                 with monkeypatch.context() as lost_phases:
                     lost_phases.setattr(observer, "phases", {})
@@ -2033,6 +2063,7 @@ def test_station_commissioning_visibility_failure_is_retained(monkeypatch, tmp_p
                 assert release["observed_bytes"] == observer.expected["release_frame"] > 0
                 assert sum(event["bytes"] for event in events) == release["observed_bytes"]
                 release["events"] = []
+                fault_reached = True
                 try:
                     return publish(receipt)
                 finally:
@@ -2042,7 +2073,10 @@ def test_station_commissioning_visibility_failure_is_retained(monkeypatch, tmp_p
 
         station.start(preview)
         finished = _wait_for_treasury_action(controller)
-        assert finished.disposition == "BLOCKED" and finished.delivery == "RECEIVED"
+        assert (finished.disposition, finished.delivery, fault_reached) == ("BLOCKED", "RECEIVED", True), (
+            f"reason={finished.reason!r:.80}, last_proved_stage={finished.last_proved_stage!r:.40}, "
+            f"exchange_exit={handoff._exchange_exit!r}, exchange_reaped={handoff._exchange_reaped!r}"
+        )
         if not observed_exposure:
             assert finished.reason == "STATION_COMMISSIONING_PROOF_UNVERIFIED"
         assert pipe.read(ledger, "source_publication_prepared") is not None

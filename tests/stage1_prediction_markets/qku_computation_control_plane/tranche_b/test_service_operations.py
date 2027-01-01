@@ -3034,7 +3034,9 @@ def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import (
         LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1,
     )
-    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import LP08ResearchStoreV1
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import (
+        LP08ResearchStoreV1, _lp08_ref_v1,
+    )
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.receipts import (
         PUBLIC_LP08_OFFLINE_RESEARCH_CONSUMER_V1,
     )
@@ -3148,11 +3150,33 @@ def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
 
         custody_key = dict(assignment_ref="TEST::TREASURY::ASSIGNMENT", case_ref="TEST::TREASURY::PUBLIC",
                            candidate_arm_ref="TEST::TREASURY::RECORDED")
-        dispatch_body = dict(
+        legacy_body = dict(
             endorsement_ref="TEST::TREASURY::ENDORSEMENT", packet_sha256="a" * 64,
             execution_grant_ref="TEST::TREASURY::GRANT", recipient_ref="TEST::TREASURY::LOCAL",
             task_ref="TEST::TREASURY::TASK", advisory_cutoff=advisory_cutoff.isoformat(),
             numeric_result_ref=numeric.result_ref, numeric_review_ref=numeric.review_ref,
+        )
+        dispatch_body = dict(
+            legacy_body, fallback_receipt_ref="LP07::TREASURY_OFFLINE_FALLBACK::" + "d" * 64,
+            comparison_blake2b_256="e" * 64,
+        )
+        for invalid in (
+            legacy_body,
+            dict(dispatch_body, fallback_receipt_ref="LP07::ADVISORY::" + "d" * 64),
+            dict(dispatch_body, comparison_blake2b_256="invalid"),
+        ):
+            with pytest.raises(ContractValidationError, match="TREASURY_MODEL_(DISPATCH_BODY|COMPARISON_BINDING)"):
+                store._consume_treasury_model_dispatch_v1(
+                    **custody_key, owner_context=contexts.owner, body=invalid,
+                    expires_at=numeric.valid_until, current=require_numeric,
+                )
+
+        legacy_key = dict(custody_key, candidate_arm_ref="TEST::TREASURY::LEGACY")
+        legacy_values = list(legacy_key.values())
+        legacy_ref = _lp08_ref_v1("TREASURY_MODEL_DISPATCH", legacy_values)
+        legacy_dispatch, _ = store._write_v1(
+            "TREASURY_MODEL_DISPATCH", legacy_ref, legacy_ref, {"key": legacy_values, "dispatch": legacy_body},
+            expires=numeric.expires_utc_ns, current=require_numeric,
         )
 
         def consume():
@@ -3178,7 +3202,17 @@ def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
             response_sha256="b" * 64, release_evidence="VALIDATION_ONLY",
         )
         terminal_inputs = dict(**custody_key, owner_context=contexts.owner, dispatch_ref=dispatch.record_id,
-                               current=require_numeric)
+                               expected_dispatch=dispatch_body, current=require_numeric)
+        with pytest.raises(ContractValidationError, match="TREASURY_MODEL_DISPATCH_BODY"):
+            store._finish_treasury_model_dispatch_v1(
+                **legacy_key, owner_context=contexts.owner, dispatch_ref=legacy_ref, expected_dispatch=legacy_body,
+                body=terminal_body, current=require_numeric,
+            )
+        with pytest.raises(ContractValidationError, match="TREASURY_MODEL_TERMINAL_DISPATCH"):
+            store._finish_treasury_model_dispatch_v1(
+                **dict(terminal_inputs, expected_dispatch=dict(dispatch_body, comparison_blake2b_256="f" * 64)),
+                body=terminal_body,
+            )
         terminal, retained, created = store._finish_treasury_model_dispatch_v1(**terminal_inputs, body=terminal_body)
         assert created and retained == terminal_body
         assert store._finish_treasury_model_dispatch_v1(**terminal_inputs, body=terminal_body) == (
@@ -3207,6 +3241,9 @@ def test_public_treasury_document_review_survives_read_only_restart(tmp_path):
         assert reopened._read_treasury_model_dispatch_v1(
             **custody_key, reader_context=reader_context, evaluated_at=datetime.now(UTC), current=require_numeric,
         ) == (dispatch, dispatch_body, terminal, terminal_body)
+        assert reopened._read_treasury_model_dispatch_v1(
+            **legacy_key, reader_context=reader_context, evaluated_at=datetime.now(UTC), current=require_numeric,
+        ) == (legacy_dispatch, legacy_body, None, None)
         with pytest.raises(ContractValidationError, match="TREASURY_MODEL_RECEIPT_OWNER_REQUIRED"):
             reopened._consume_treasury_model_dispatch_v1(
                 **custody_key, owner_context=writer_context, body=dispatch_body,

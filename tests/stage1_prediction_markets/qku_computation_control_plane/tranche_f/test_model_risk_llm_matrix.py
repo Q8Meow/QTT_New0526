@@ -3626,7 +3626,10 @@ class TestLP07GroundedAdvisoryMatrix:
         from src.qtt.stage1_prediction_markets.qku_computation_control_plane.persistence import InMemoryPersistenceAdapterV1
 
         _assert_lp07_admitted_snapshot_checks_signed_source_text_rights_and_cutoff(InMemoryPersistenceAdapterV1())
-        for scenario in ("paired", "denied", "bad_quote", "revoked", "uncertain", "revoked_at_release"):
+        for scenario in (
+            "paired", "denied", "expired", "bad_quote", "revoked", "uncertain", "revoked_at_release",
+            "expire_during_delivery_check", "expire_during_release_check",
+        ):
             scenario_path = tmp_path / scenario
             scenario_path.mkdir()
             with monkeypatch.context() as scoped_patch:
@@ -3639,18 +3642,20 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
     from hashlib import sha256
     from threading import Barrier
     from time import sleep
+    from types import SimpleNamespace
 
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.errors import (
         ComputationControlPlaneError, ContractValidationError,
     )
-    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import llm_gateway
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane import llm_gateway, source_policy
+    from src.qtt.stage1_prediction_markets.qku_computation_control_plane.context import _native_utc_nanoseconds
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.evidence import (
         ComputationEvidenceServiceV1, IndependentEvidenceReviewV1,
     )
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.llm_gateway import (
         GroundedLLMGatewayV1, LLMAdvisoryTaskV1, LLMGroundedTaskV1, LLMSourceSelectionV1,
         LLMTaskAndToolPolicyV1, LP07AdvisoryDispositionV1, TreasuryOfflineProofReceiverV1,
-        TreasuryOfflineProofReleaseV1,
+        TreasuryOfflineFallbackProofV1, TreasuryOfflineProofReleaseV1,
         execute_treasury_offline_proof_v1, treasury_offline_proof_packet_digest_v1,
     )
     from src.qtt.stage1_prediction_markets.qku_computation_control_plane.parameter_policy import (
@@ -3670,7 +3675,10 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
         tmp_path, profile_ref=LP08_RESEARCH_CONFORMANCE_PROFILE_REF_V1,
     )
     with _synthetic_source_use_root() as harness:
-        authority, snapshots = _signed_treasury_source_v1(harness)
+        alternate_lock = "QTT::LP07::TREASURY::OTHER_LOCK"
+        authority, snapshots = _signed_treasury_source_v1(
+            harness, additional_input_lock=alternate_lock if scenario == "denied" else None,
+        )
         source_cutoff = datetime.now(UTC)
         legacy_head = authority._head
         originals = dict(research_store=store, source_use_authority=authority, source_snapshots=snapshots)
@@ -3694,13 +3702,20 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
         task = LLMGroundedTaskV1(
             "LP07::G1::TREASURY_OFFLINE_PROOF", LLMAdvisoryTaskV1.SUMMARIZE_EVIDENCE, cutoff,
             tuple(LLMSourceSelectionV1(row.evidence_ref, row.redacted_sha256, row.approved_spans[0]) for row in snapshots),
-            LLMTaskAndToolPolicyV1(maximum_wall_ns=1_000_000_000),
+            LLMTaskAndToolPolicyV1(maximum_wall_ns=1_000_000_000, maximum_local_tool_calls=35),
         )
+        expiry_read = {"expire_during_delivery_check": 2, "expire_during_release_check": 4}.get(scenario)
+        if scenario == "expired":
+            expiry = cutoff + timedelta(milliseconds=50)
+        elif expiry_read is not None:
+            expiry = cutoff + timedelta(seconds=10)
+        else:
+            expiry = min(row.expires_at for row in snapshots)
         binding = TreasuryOfflineProofBindingV1(
             treasury_offline_proof_assignment_ref_v1(store._enrollment), TREASURY_DOCUMENT_SET_REF_V1,
             TREASURY_OFFLINE_CANDIDATE_V1, receiver.recipient_ref,
             store._enrollment, task.task_ref, snapshots[0].input_lock_ref, snapshots[0].source_epoch_refs,
-            treasury_offline_proof_packet_digest_v1(task, snapshots), cutoff, min(row.expires_at for row in snapshots),
+            treasury_offline_proof_packet_digest_v1(task, snapshots), cutoff, expiry,
         )
 
         def sign(action, **fields):
@@ -3748,7 +3763,58 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
 
         monkeypatch.setattr(llm_gateway, "_treasury_validate_supplied_response_v1", observe_parse)
 
+        if scenario == "expired":
+            sleep(max(0.0, (expiry - datetime.now(UTC)).total_seconds()) + 0.01)
+            result = execute_treasury_offline_proof_v1(**arguments, receiver=receiver)
+            assert result.reason is ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED
+            assert result.fallback_proof is None and result.dispatch_ref is None and receiver.deliveries == () and not parsed
+            return
+
+        if expiry_read is not None:
+            clock = SimpleNamespace(monotonic_ns=source_policy.time.monotonic_ns, time_ns=source_policy.time.time_ns)
+            monkeypatch.setattr(source_policy, "time", clock)
+            read_numeric = ComputationEvidenceServiceV1.read_treasury_model_numeric_v1
+            completed_reads = 0
+
+            def read_across_expiry(**kwargs):
+                nonlocal completed_reads
+                numeric = read_numeric(**kwargs)
+                completed_reads += 1
+                if completed_reads == expiry_read:
+                    assert datetime.now(UTC) < binding.expires_at < numeric.valid_until
+                    expired_ns = _native_utc_nanoseconds(binding.expires_at.isoformat())
+                    clock.time_ns = lambda: expired_ns
+                return numeric
+
+            monkeypatch.setattr(
+                ComputationEvidenceServiceV1, "read_treasury_model_numeric_v1", staticmethod(read_across_expiry),
+            )
+            result = execute_treasury_offline_proof_v1(**arguments, receiver=receiver)
+            assert completed_reads == expiry_read
+            assert result.reason is ReasonCode.EVIDENCE_SOURCE_PURPOSE_DENIED
+            assert result.claim is None and result.fallback_proof is None and result.dispatch_ref
+            assert result.release_status is TreasuryOfflineProofReleaseV1.WITHHELD
+            dispatch, _, terminal, terminal_body = store._read_treasury_model_dispatch_v1(
+                **keys, reader_context=contexts.reader, evaluated_at=datetime.now(UTC), current=lambda: None,
+            )
+            assert dispatch.record_id == result.dispatch_ref
+            if scenario == "expire_during_delivery_check":
+                assert receiver.deliveries == () and not parsed and result.terminal_ref is None
+                assert terminal is None and terminal_body is None
+            else:
+                assert len(receiver.deliveries) == 1 and parsed == [response]
+                assert terminal.record_id == result.terminal_ref
+                assert terminal_body["disposition"] == "GROUNDED" and terminal_body["release_evidence"] == "VALIDATION_ONLY"
+            return
+
         if scenario == "denied":
+            under_budget = replace(task, policy=replace(task.policy, maximum_local_tool_calls=34))
+            with pytest.raises(ContractValidationError) as budget_denial:
+                treasury_offline_proof_packet_digest_v1(under_budget, snapshots)
+            assert budget_denial.value.reason_code is ReasonCode.LLM_TOOL_NOT_ALLOWED
+            result = execute_treasury_offline_proof_v1(**dict(arguments, task=under_budget), receiver=receiver)
+            assert result.reason is ReasonCode.LLM_TOOL_NOT_ALLOWED and result.dispatch_ref is None
+            assert result.fallback_proof is None and receiver.deliveries == () and not parsed
             second_root = tmp_path / "another-enrollment"
             second_root.mkdir()
             other_store, _ = LP08ResearchStoreV1.for_software_conformance_v1(
@@ -3756,6 +3822,8 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
             )
             with pytest.raises(ComputationControlPlaneError):
                 replace(binding, receipt_destination_ref=other_store._enrollment)
+            with pytest.raises(ComputationControlPlaneError):
+                replace(binding, candidate_arm_ref="TEST::OTHER_CANDIDATE")
             for changed in (
                 dict(execution_grant_ref=endorsement.approval_ref),
                 dict(endorsement_ref="QTT::MISSING_ENDORSEMENT"),
@@ -3763,11 +3831,34 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
                 dict(task=replace(task, task_ref="LP07::WRONG_TASK")),
                 dict(task=replace(task, decision_cutoff=source_cutoff)),
                 dict(task=replace(task, policy=replace(task.policy, maximum_token_estimate=16))),
+                dict(snapshots=(snapshots[1], snapshots[0], snapshots[2])),
+                dict(snapshots=tuple(replace(row, source_epoch_refs=("TEST::OTHER_EPOCH",)) for row in snapshots)),
                 dict(receiver=object()), dict(receiver=alternate), dict(research_store=other_store),
             ):
                 result = execute_treasury_offline_proof_v1(**(dict(arguments, receiver=receiver) | changed))
                 assert result.reason is not None and result.claim is None and result.dispatch_ref is None
-                assert receiver.deliveries == alternate.deliveries == () and not parsed
+                assert result.fallback_proof is None and receiver.deliveries == alternate.deliveries == () and not parsed
+            wrong_lock_gateway = GroundedLLMGatewayV1.for_lp07_admitted_v1(
+                source_use_authority=authority,
+                snapshots=tuple(replace(row, input_lock_ref=alternate_lock) for row in snapshots),
+            )
+            execute_lp07 = llm_gateway._lp07_execute
+
+            def substitute_fallback(actual_gateway, task, evaluated_at, recorded_output, **kwargs):
+                actual = execute_lp07(actual_gateway, task, evaluated_at, recorded_output, **kwargs)
+                other = execute_lp07(wrong_lock_gateway, task, evaluated_at, recorded_output, **kwargs)
+                assert type(other) is TreasuryOfflineFallbackProofV1
+                assert other.receipt.disposition is LP07AdvisoryDispositionV1.DETERMINISTIC_FALLBACK
+                assert other.receipt == actual.receipt and other.receipt.receipt_ref == actual.receipt.receipt_ref
+                assert other.comparison_blake2b_256 != actual.comparison_blake2b_256
+                assert other.receipt_ref != actual.receipt_ref
+                return other
+
+            with monkeypatch.context() as substitute:
+                substitute.setattr(llm_gateway, "_lp07_execute", substitute_fallback)
+                result = execute_treasury_offline_proof_v1(**arguments, receiver=receiver)
+            assert result.reason is ReasonCode.EVIDENCE_ORIGIN_MISMATCH
+            assert result.fallback_proof is None and result.dispatch_ref is None and receiver.deliveries == () and not parsed
             short_attempt = dict(arguments, task=short_task, binding=short_binding,
                                  endorsement_ref=short_endorsement.approval_ref,
                                  execution_grant_ref=short_execution.approval_ref)
@@ -3784,11 +3875,14 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
 
         receive = TreasuryOfflineProofReceiverV1._receive_v1
 
+        held_dispatches = []
+
         def observe_handoff(test_receiver, dispatch_ref, candidate_bytes):
-            held, _, terminal, _ = store._read_treasury_model_dispatch_v1(
+            held, dispatch_body, terminal, _ = store._read_treasury_model_dispatch_v1(
                 **keys, reader_context=contexts.reader, evaluated_at=datetime.now(UTC), current=lambda: None,
             )
             assert held.record_id == dispatch_ref and terminal is None
+            held_dispatches.append(dispatch_body)
             output = receive(test_receiver, dispatch_ref, candidate_bytes)
             if scenario == "revoked":
                 authority.stop_v1()
@@ -3797,6 +3891,16 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
             return output
 
         monkeypatch.setattr(TreasuryOfflineProofReceiverV1, "_receive_v1", observe_handoff)
+        uncertain_attempt_fallbacks = []
+        if scenario == "uncertain":
+            execute_lp07 = llm_gateway._lp07_execute
+
+            def observe_fallback(*args, **kwargs):
+                issued = execute_lp07(*args, **kwargs)
+                uncertain_attempt_fallbacks.append(issued)
+                return issued
+
+            monkeypatch.setattr(llm_gateway, "_lp07_execute", observe_fallback)
         if scenario == "revoked_at_release":
             finish = LP08ResearchStoreV1._finish_treasury_model_dispatch_v1
 
@@ -3836,32 +3940,48 @@ def _assert_treasury_offline_proof_source_permission_and_receipt(tmp_path, monke
         assert result.no_hotpath_proof.provider_calls == result.no_hotpath_proof.model_tokens_consumed == 0
         assert result.no_hotpath_proof.external_tool_calls == 0
         assert alternate.deliveries == () and len(receiver.deliveries) == 1 and duplicate.claim is None
+        assert duplicate.fallback_proof is None
         if scenario == "paired":
             assert result.disposition is LP07AdvisoryDispositionV1.GROUNDED and result.reason is None
             assert result.claim.numeric_quote == "0.160" and result.claim.unit == "PERCENT"
             assert result.claim.basis == "ORIGINAL_FIXED_SPREAD" and result.terminal_ref
             assert duplicate.reason is ReasonCode.IDEMPOTENCY_CONFLICT
             assert result.release_status is TreasuryOfflineProofReleaseV1.RETURNED_BY_OFFLINE_GATE
+            proof = result.fallback_proof
+            assert proof.receipt.disposition is LP07AdvisoryDispositionV1.DETERMINISTIC_FALLBACK
+            assert proof.receipt.reason is ReasonCode.LLM_INFERENCE_FORBIDDEN
+            assert proof.receipt.task_ref == task.task_ref and proof.receipt.decision_cutoff == cutoff
+            assert proof.receipt.annotation is None and proof.receipt.grounded_citations == ()
+            assert proof.receipt.local_tool_calls == len(snapshots)
+            assert held_dispatches[0]["fallback_receipt_ref"] == proof.receipt_ref
+            assert held_dispatches[0]["comparison_blake2b_256"] == proof.comparison_blake2b_256
             assert parsed == [response]
         elif scenario == "bad_quote":
             assert result.reason is ReasonCode.EVIDENCE_NUMERIC_UNCERTIFIED and result.terminal_ref
             assert result.claim is None and duplicate.reason is ReasonCode.IDEMPOTENCY_CONFLICT
             assert result.release_status is TreasuryOfflineProofReleaseV1.WITHHELD
+            assert result.fallback_proof is not None and result.fallback_proof.receipt_ref == held_dispatches[0]["fallback_receipt_ref"]
             assert parsed == [response]
         elif scenario == "revoked_at_release":
-            assert result.reason is not None and result.claim is None and result.terminal_ref
+            assert result.reason is not None and result.claim is None and result.fallback_proof is None and result.terminal_ref
             assert result.release_status is TreasuryOfflineProofReleaseV1.WITHHELD and parsed == [response]
             with store._database_v1(read_only=True) as reader:
                 _, retained = store._read_v1(reader, "TREASURY_MODEL_TERMINAL", result.terminal_ref)
             assert retained["terminal"]["disposition"] == "GROUNDED"
             assert retained["terminal"]["release_evidence"] == "VALIDATION_ONLY"
         else:
-            assert result.reason is not None and result.claim is None and result.terminal_ref is None
+            assert result.reason is not None and result.claim is None and result.fallback_proof is None and result.terminal_ref is None
             assert result.release_status is TreasuryOfflineProofReleaseV1.WITHHELD
             assert not parsed
+            if scenario == "uncertain":
+                assert duplicate.reason is ReasonCode.IDEMPOTENCY_CONFLICT and duplicate.dispatch_ref is None
+                original, later = uncertain_attempt_fallbacks
+                assert later.receipt.evaluated_at > original.receipt.evaluated_at
+                assert later.receipt_ref != original.receipt_ref == held_dispatches[0]["fallback_receipt_ref"]
+                assert later.comparison_blake2b_256 == original.comparison_blake2b_256
 
 
-def _signed_treasury_source_v1(harness, *, consumer=None):
+def _signed_treasury_source_v1(harness, *, consumer=None, additional_input_lock=None):
     """Run real source-use signing and readback with the disposable OS harness."""
     from datetime import UTC, datetime, timedelta
     from time import monotonic_ns
@@ -3912,11 +4032,14 @@ def _signed_treasury_source_v1(harness, *, consumer=None):
             TREASURY_DOCUMENT_TEXT_V1, None, None, "UTC_INSTANT", now.isoformat(),
             TREASURY_DOCUMENT_SET_REF_V1, TREASURY_DOCUMENT_SET_SHA256_V1, now, end,
         )
+        claims = tuple(row.exact_review_claim for row in snapshots)
+        if additional_input_lock is not None:
+            claims += tuple(replace(row, input_lock_ref=additional_input_lock).exact_review_claim for row in snapshots)
         facts = SourceUseReviewFactsV1(
             TREASURY_DOCUMENT_SET_REF_V1, TREASURY_DOCUMENT_SET_SHA256_V1,
             TREASURY_REUSE_TERMS_REF_V1, TREASURY_REUSE_TERMS_VERSION_V1, now, now, now, end,
             ("REVIEWED_PROJECTION_OR_REUSE_TERMS_CHANGED",),
-            (TREASURY_DOCUMENT_SET_REF_V1, *(row.exact_review_claim for row in snapshots)),
+            (TREASURY_DOCUMENT_SET_REF_V1, *claims),
             ("PUBLIC_TEXT_PROJECTIONS", "SOFTWARE_CONFORMANCE"),
         )
         declaration = replace(original, original_text="Admit this exact Treasury set to local LP07 deterministic use.")

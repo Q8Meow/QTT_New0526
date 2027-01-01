@@ -88,11 +88,25 @@ def _treasury_model_digest_v1(value):
     return type(value) is str and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
 
 
-def _treasury_model_dispatch_cutoff_v1(body):
-    _native_require(type(body) is dict and set(body) == {
+def _treasury_model_dispatch_cutoff_v1(body, *, require_comparison=False):
+    legacy_fields = {
         "endorsement_ref", "packet_sha256", "execution_grant_ref", "recipient_ref", "task_ref",
         "advisory_cutoff", "numeric_result_ref", "numeric_review_ref",
-    }, "TREASURY_MODEL_DISPATCH_BODY")
+    }
+    paired_fields = legacy_fields | {"fallback_receipt_ref", "comparison_blake2b_256"}
+    _native_require(
+        type(body) is dict and (set(body) == paired_fields or not require_comparison and set(body) == legacy_fields),
+        "TREASURY_MODEL_DISPATCH_BODY",
+    )
+    if set(body) == paired_fields:
+        fallback_prefix = "LP07::TREASURY_OFFLINE_FALLBACK::"
+        fallback_ref = body["fallback_receipt_ref"]
+        _native_require(
+            type(fallback_ref) is str and fallback_ref.startswith(fallback_prefix)
+            and _treasury_model_digest_v1(fallback_ref[len(fallback_prefix):])
+            and _treasury_model_digest_v1(body["comparison_blake2b_256"]),
+            "TREASURY_MODEL_COMPARISON_BINDING",
+        )
     for name in ("endorsement_ref", "execution_grant_ref", "recipient_ref", "task_ref",
                  "numeric_result_ref", "numeric_review_ref"):
         _native_ident(body[name])
@@ -595,7 +609,7 @@ class LP08ResearchStoreV1:
     ):
         key = _treasury_model_key_v1(assignment_ref, case_ref, candidate_arm_ref)
         ref = _lp08_ref_v1(_TREASURY_MODEL_DISPATCH_V1, key)
-        cutoff = _treasury_model_dispatch_cutoff_v1(body)
+        cutoff = _treasury_model_dispatch_cutoff_v1(body, require_comparison=True)
         expires = _native_utc_nanoseconds(parse_utc(expires_at, field_name="expires_at").isoformat())
         with self._lock:
             _native_require(type(self) is LP08ResearchStoreV1 and owner_context is self._contexts.owner
@@ -625,7 +639,7 @@ class LP08ResearchStoreV1:
         return record, body
 
     def _finish_treasury_model_dispatch_v1(
-        self, *, owner_context, assignment_ref, case_ref, candidate_arm_ref, dispatch_ref, body, current,
+        self, *, owner_context, assignment_ref, case_ref, candidate_arm_ref, dispatch_ref, expected_dispatch, body, current,
     ):
         key = _treasury_model_key_v1(assignment_ref, case_ref, candidate_arm_ref)
         ref = _lp08_ref_v1(_TREASURY_MODEL_TERMINAL_V1, key)
@@ -636,9 +650,10 @@ class LP08ResearchStoreV1:
             current()
             with self._database_v1(read_only=True) as reader:
                 self._require_enrollment_v1(reader)
-                dispatch, _ = self._read_treasury_model_dispatch_record_v1(reader, key)
+                dispatch, dispatch_body = self._read_treasury_model_dispatch_record_v1(reader, key)
+                _treasury_model_dispatch_cutoff_v1(dispatch_body, require_comparison=True)
             expires = dispatch.expires_utc_ns
-            _native_require(dispatch_ref == dispatch.record_id
+            _native_require(dispatch_ref == dispatch.record_id and expected_dispatch == dispatch_body
                             and dispatch.observed_utc_ns <= self._now_v1(expires),
                             "TREASURY_MODEL_TERMINAL_DISPATCH")
             payload = {"key": key, "dispatch_ref": dispatch_ref, "terminal": body}

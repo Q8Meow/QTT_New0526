@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
-from hashlib import sha256
+from hashlib import blake2b, sha256
 import re
 from time import monotonic_ns
 from types import MappingProxyType
@@ -1241,7 +1241,8 @@ def _lp07_annotation(
 
 def _lp07_execute(
     gateway: GroundedLLMGatewayV1, task: LLMGroundedTaskV1, evaluated_at: datetime, recorded_output: bytes | None,
-) -> LLMGroundingAndCitationReceiptV1:
+    *, comparison_custody=None, deadline_ns: int | None = None,
+) -> LLMGroundingAndCitationReceiptV1 | TreasuryOfflineFallbackProofV1:
     _lp07_require(type(task) is LLMGroundedTaskV1, ReasonCode.INVALID_CONTRACT, "typed advisory task is required")
     evidence = gateway._evidence_resolver
     _lp07_require(
@@ -1249,7 +1250,9 @@ def _lp07_execute(
         "LP07 requires current owner readback or the pinned conformance corpus",
     )
     evaluated_at = parse_utc(evaluated_at, field_name="evaluated_at")
-    work = _LP07WorkV1(task.policy, monotonic_ns() + task.policy.maximum_wall_ns)
+    work = _LP07WorkV1(
+        task.policy, monotonic_ns() + task.policy.maximum_wall_ns if deadline_ns is None else deadline_ns,
+    )
 
     def finish(disposition, reason=None, citations=(), annotation=None):
         return LLMGroundingAndCitationReceiptV1(
@@ -1275,7 +1278,12 @@ def _lp07_execute(
             ReasonCode.ST12F_INPUT_LOCK_MISMATCH, "advisory evidence crosses locks or source epochs",
         )
         if recorded_output is None:
-            return finish(LP07AdvisoryDispositionV1.DETERMINISTIC_FALLBACK, ReasonCode.LLM_INFERENCE_FORBIDDEN)
+            receipt = finish(LP07AdvisoryDispositionV1.DETERMINISTIC_FALLBACK, ReasonCode.LLM_INFERENCE_FORBIDDEN)
+            if comparison_custody is not None:
+                return TreasuryOfflineFallbackProofV1(
+                    receipt, _treasury_comparison_digest_v1(comparison_custody, selected.values()),
+                )
+            return receipt
         evidence.require_recorded_annotation_use_v1()
         rows, abstention = _lp07_response_rows(work.read_output(recorded_output))
         if abstention is not None:
@@ -1357,6 +1365,27 @@ class TreasuryOfflineProofReleaseV1(StrEnum):
     RETURNED_BY_OFFLINE_GATE = "RETURNED_BY_OFFLINE_GATE"
 
 
+def _treasury_comparison_digest_v1(custody, admitted_sources) -> str:
+    # The exact review claims commit to the ordered source IDs, byte digests,
+    # spans, visibility intervals, input lock and source epochs.
+    admission = tuple((source.exact_review_claim, use_ref) for source, use_ref in admitted_sources)
+    material = deterministic_json(("TREASURY_OFFLINE_COMPARISON_V1", custody, admission)).encode("utf-8")
+    return blake2b(material, digest_size=32).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryOfflineFallbackProofV1:
+    """An LP07 no-response receipt issued for one admitted offline comparison."""
+
+    receipt: LLMGroundingAndCitationReceiptV1
+    comparison_blake2b_256: str
+
+    @property
+    def receipt_ref(self) -> str:
+        material = deterministic_json((self.receipt.receipt_ref, self.comparison_blake2b_256)).encode("utf-8")
+        return "LP07::TREASURY_OFFLINE_FALLBACK::" + blake2b(material, digest_size=32).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class TreasuryOfflineProofReceiptV1:
     disposition: LP07AdvisoryDispositionV1
@@ -1365,6 +1394,7 @@ class TreasuryOfflineProofReceiptV1:
     terminal_ref: str | None = None
     claim: TreasuryOfflineProofClaimV1 | None = None
     release_status: TreasuryOfflineProofReleaseV1 = TreasuryOfflineProofReleaseV1.NO_DISPATCH
+    fallback_proof: TreasuryOfflineFallbackProofV1 | None = None
     no_hotpath_proof: LLMNoHotpathProofV1 = field(default_factory=LLMNoHotpathProofV1, init=False)
     no_effect_flags: NoEffectFlagsV1 = field(default=NO_EFFECTS_V1, init=False)
 
@@ -1420,7 +1450,7 @@ def _treasury_offline_proof_packet_v1(task, snapshots) -> bytes:
     _lp07_require(len(packet) <= 2_048
                   and len(packet) + min(512, task.policy.maximum_output_bytes) <= task.policy.maximum_token_estimate,
                   ReasonCode.BUDGET_EXCEEDED, "Treasury proof packet exceeds the offline byte envelope")
-    required_reads = _TREASURY_PROOF_EVIDENCE_READS_V1 * (
+    required_reads = len(task.sources) + _TREASURY_PROOF_EVIDENCE_READS_V1 * (
         _TREASURY_PROOF_SOURCE_READS_PER_CHECK_V1 + _TREASURY_PROOF_NUMERIC_RECHECKS_PER_CHECK_V1
     )
     _lp07_require({LP07LocalToolV1.READ_REDACTED_EVIDENCE, LP07LocalToolV1.RECHECK_NUMERIC_EVIDENCE}
@@ -1520,24 +1550,80 @@ def execute_treasury_offline_proof_v1(
             bounded.checkpoint()
             return numeric
 
+        def custody(numeric):
+            return binding, endorsement_ref, execution_grant_ref, numeric
+
+        def require_comparison(fallback, numeric):
+            _lp07_require(type(fallback) is TreasuryOfflineFallbackProofV1,
+                          ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury requires an issued no-response proof")
+            receipt = fallback.receipt
+            _lp07_require(
+                type(receipt) is LLMGroundingAndCitationReceiptV1
+                and receipt.task_ref == task.task_ref and receipt.advisory_task is task.advisory_task
+                and receipt.decision_cutoff == task.decision_cutoff
+                and task.decision_cutoff <= receipt.evaluated_at <= datetime.now(UTC)
+                and receipt.evidence_scope == "ADMITTED_INTERNAL_ADVISORY"
+                and receipt.disposition is LP07AdvisoryDispositionV1.DETERMINISTIC_FALLBACK
+                and receipt.reason is ReasonCode.LLM_INFERENCE_FORBIDDEN
+                and receipt.local_tool_calls == len(snapshots)
+                and receipt.token_estimate_upper_bound == sum(len(source.redacted_bytes) for source in snapshots)
+                and not receipt.grounded_citations and receipt.annotation is None
+                and receipt.no_hotpath_proof == LLMNoHotpathProofV1()
+                and receipt.no_effect_flags == NO_EFFECTS_V1,
+                ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury fallback receipt differs from the admitted no-response arm",
+            )
+            expected = _treasury_comparison_digest_v1(
+                custody(numeric), ((source, numeric.source_use_ref) for source in snapshots),
+            )
+            _lp07_require(
+                fallback.comparison_blake2b_256 == expected,
+                ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury fallback was issued for different admitted evidence",
+            )
+            _lp07_require(
+                current() == (numeric.source_review_ref, numeric.source_use_ref),
+                ReasonCode.EVIDENCE_ORIGIN_MISMATCH, "Treasury proof permissions changed during comparison readback",
+            )
+            _lp07_require(
+                datetime.now(UTC) < min(binding.expires_at, numeric.valid_until),
+                ReasonCode.STALE_CONTEXT, "Treasury comparison authority expired during readback",
+            )
+            bounded.checkpoint()
+
         # The evidence reader takes store then source. Use that same order here.
         with research_store._lock, source_use_authority._lock:
             numeric = read_originals()
+            gateway = GroundedLLMGatewayV1.for_lp07_admitted_v1(
+                source_use_authority=source_use_authority, snapshots=snapshots,
+            )
+            fallback = _lp07_execute(
+                gateway, task, datetime.now(UTC), None,
+                comparison_custody=custody(numeric), deadline_ns=bounded.deadline_ns,
+            )
+            if (type(fallback) is LLMGroundingAndCitationReceiptV1
+                    and fallback.disposition is LP07AdvisoryDispositionV1.ABSTAIN):
+                raise ContractValidationError(fallback.reason, "Treasury no-response source admission failed")
+            require_comparison(fallback, numeric)
+            bounded.use(LP07LocalToolV1.READ_REDACTED_EVIDENCE, fallback.receipt.local_tool_calls)
+            dispatch_body = dict(
+                endorsement_ref=endorsement_ref, packet_sha256=binding.packet_sha256,
+                execution_grant_ref=execution_grant_ref, recipient_ref=binding.recipient_ref,
+                task_ref=task.task_ref, advisory_cutoff=task.decision_cutoff.isoformat(),
+                numeric_result_ref=numeric.result_ref, numeric_review_ref=numeric.review_ref,
+                fallback_receipt_ref=fallback.receipt_ref,
+                comparison_blake2b_256=fallback.comparison_blake2b_256,
+            )
             dispatch, _, created = research_store._consume_treasury_model_dispatch_v1(
                 owner_context=owner_context, **attempt, expires_at=min(binding.expires_at, numeric.valid_until),
-                body=dict(endorsement_ref=endorsement_ref, packet_sha256=binding.packet_sha256,
-                          execution_grant_ref=execution_grant_ref, recipient_ref=binding.recipient_ref,
-                          task_ref=task.task_ref, advisory_cutoff=task.decision_cutoff.isoformat(),
-                          numeric_result_ref=numeric.result_ref, numeric_review_ref=numeric.review_ref),
-                current=current,
+                body=dispatch_body, current=current,
             )
             _lp07_require(created, ReasonCode.IDEMPOTENCY_CONFLICT, "Treasury candidate arm already consumed")
             dispatch_ref = dispatch.record_id
-            read_originals()
+            require_comparison(fallback, read_originals())
             raw = TreasuryOfflineProofReceiverV1._receive_v1(receiver, dispatch_ref, packet)
 
         with research_store._lock, source_use_authority._lock:
             numeric = read_originals()
+            require_comparison(fallback, numeric)
             try:
                 claim, reason = _treasury_validate_supplied_response_v1(bounded, raw, numeric)
             except ComputationControlPlaneError as exc:
@@ -1545,15 +1631,18 @@ def execute_treasury_offline_proof_v1(
             disposition = LP07AdvisoryDispositionV1.GROUNDED if claim is not None else LP07AdvisoryDispositionV1.ABSTAIN
             terminal, _, created = research_store._finish_treasury_model_dispatch_v1(
                 owner_context=owner_context, **attempt, dispatch_ref=dispatch_ref,
+                expected_dispatch=dispatch_body,
                 body=dict(disposition=disposition.value, reason=None if reason is None else reason.value,
                           response_sha256=sha256(raw).hexdigest(), release_evidence="VALIDATION_ONLY"), current=current,
             )
             _lp07_require(created, ReasonCode.IDEMPOTENCY_CONFLICT, "Treasury proof terminal already recorded")
             terminal_ref = terminal.record_id
-            read_originals()
+            require_comparison(fallback, read_originals())
             release_status = (TreasuryOfflineProofReleaseV1.RETURNED_BY_OFFLINE_GATE if claim is not None
                               else TreasuryOfflineProofReleaseV1.WITHHELD)
-            return TreasuryOfflineProofReceiptV1(disposition, reason, dispatch_ref, terminal_ref, claim, release_status)
+            return TreasuryOfflineProofReceiptV1(
+                disposition, reason, dispatch_ref, terminal_ref, claim, release_status, fallback,
+            )
     except ComputationControlPlaneError as exc:
         release_status = (TreasuryOfflineProofReleaseV1.WITHHELD if dispatch_ref is not None
                           else TreasuryOfflineProofReleaseV1.NO_DISPATCH)
