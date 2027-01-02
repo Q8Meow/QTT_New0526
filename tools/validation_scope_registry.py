@@ -51,6 +51,9 @@ from tools.ci_branch_context import (
     L09_DEDICATED_OFFLINE_BRANCH,
     L09_DEDICATED_OFFLINE_GOVERNANCE_BRANCH,
     L09_DEDICATED_OFFLINE_GOVERNANCE_PATHS,
+    L09_TREASURY_DESKTOP_974_BRANCH,
+    L09_TREASURY_DESKTOP_974_GOVERNANCE_BRANCH,
+    L09_TREASURY_DESKTOP_974_GOVERNANCE_PATHS,
     L09_LP08_MATH06_969_BRANCH,
     L09_LP08_MATH06_969_GOVERNANCE_BRANCH,
     L09_LP08_MATH06_969_GOVERNANCE_PATHS,
@@ -347,6 +350,26 @@ L09_LP08_MATH06_969_POSTIMAGES = MappingProxyType({
 })
 
 
+L09_TREASURY_DESKTOP_974_POSTIMAGES = MappingProxyType({
+    "src/qtt/service/owner_source_use.py": ("M", "8c8083217fe0ee152d29c356c53c53f2c4dd69a2"),
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/llm_gateway.py": (
+        "M", "17f03c2259464a77f9314856504c0386c9b02595",
+    ),
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/persistence.py": (
+        "M", "31dcbab9f2560b028388d1348a28a5c5c80129b0",
+    ),
+    "src/qtt/stage1_prediction_markets/qku_computation_control_plane/source_policy.py": (
+        "M", "e1def68d38bf3464bdeb49d04f0f3f37f8d60674",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/test_policy_state_matrix.py": (
+        "M", "5ff31be432eb0bc2ffcc3394169ad67e234d71a0",
+    ),
+    "tests/stage1_prediction_markets/qku_computation_control_plane/tranche_f/test_model_risk_llm_matrix.py": (
+        "M", "aee156aa93d0fbdae1436a2812e72428449f8909",
+    ),
+})
+
+
 _L09_PAIRED_SCOPES = {
     L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_BRANCH: (
         "L09-MAIN-VALIDATION-FIXTURE-REPAIR-921", L09_MAIN_VALIDATION_FIXTURE_REPAIR_921_PATHS,
@@ -412,6 +435,10 @@ _L09_PAIRED_SCOPES = {
     L09_DEDICATED_OFFLINE_BRANCH: ("L09-DEDICATED-OFFLINE", L09_DEDICATED_OFFLINE_POSTIMAGES),
     L09_DEDICATED_OFFLINE_GOVERNANCE_BRANCH: (
         "L09-DEDICATED-OFFLINE-GOVERNANCE", L09_DEDICATED_OFFLINE_GOVERNANCE_PATHS,
+    ),
+    L09_TREASURY_DESKTOP_974_BRANCH: ("L09-TREASURY-DESKTOP-974", L09_TREASURY_DESKTOP_974_POSTIMAGES),
+    L09_TREASURY_DESKTOP_974_GOVERNANCE_BRANCH: (
+        "L09-TREASURY-DESKTOP-974-GOVERNANCE", L09_TREASURY_DESKTOP_974_GOVERNANCE_PATHS,
     ),
     L09_LP08_MATH06_969_BRANCH: ("L09-LP08-MATH06-969", L09_LP08_MATH06_969_POSTIMAGES),
     L09_LP08_MATH06_969_GOVERNANCE_BRANCH: (
